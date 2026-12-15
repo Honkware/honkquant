@@ -1,0 +1,253 @@
+"""Reference-oracle tests for FR1 binary contract, fusion guards, and in-place shard patching."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import torch
+from safetensors.torch import load_file, save_file
+
+from honkquant.contract import (
+    METHOD_ID,
+    allow_global_r1,
+    assert_export_contract,
+    inspect_model_topology,
+    is_safe_new_bias_key,
+    min_cal_seqlen,
+    patch_tensor_in_place,
+    validate_export_contract,
+)
+
+
+def _write_minimal_exl3_dir(root: Path, extra_tensors: dict[str, torch.Tensor] | None = None) -> Path:
+    tensors: dict[str, torch.Tensor] = {
+        "model.layers.0.self_attn.q_proj.trellis": torch.zeros((8, 8, 56), dtype=torch.int16),
+        "model.layers.0.self_attn.q_proj.suh": torch.ones((128,), dtype=torch.float16),
+        "model.layers.0.self_attn.q_proj.svh": torch.ones((128,), dtype=torch.float16),
+        "model.layers.0.self_attn.q_proj.mul1": torch.tensor([1], dtype=torch.int32),
+        "model.layers.0.self_attn.k_proj.trellis": torch.zeros((8, 4, 56), dtype=torch.int16),
+        "model.layers.0.self_attn.k_proj.suh": torch.ones((128,), dtype=torch.float16),
+        "model.layers.0.self_attn.k_proj.svh": torch.ones((64,), dtype=torch.float16),
+        "model.layers.0.self_attn.k_proj.mul1": torch.tensor([1], dtype=torch.int32),
+        "model.layers.0.self_attn.v_proj.trellis": torch.zeros((8, 4, 56), dtype=torch.int16),
+        "model.layers.0.self_attn.v_proj.suh": torch.ones((128,), dtype=torch.float16),
+        "model.layers.0.self_attn.v_proj.svh": torch.ones((64,), dtype=torch.float16),
+        "model.layers.0.self_attn.v_proj.mul1": torch.tensor([1], dtype=torch.int32),
+        "model.layers.0.mlp.gate_proj.trellis": torch.zeros((8, 16, 48), dtype=torch.int16),
+        "model.layers.0.mlp.gate_proj.suh": torch.ones((128,), dtype=torch.float16),
+        "model.layers.0.mlp.gate_proj.svh": torch.ones((256,), dtype=torch.float16),
+        "model.layers.0.mlp.gate_proj.mul1": torch.tensor([1], dtype=torch.int32),
+        "model.layers.0.mlp.up_proj.trellis": torch.zeros((8, 16, 48), dtype=torch.int16),
+        "model.layers.0.mlp.up_proj.suh": torch.ones((128,), dtype=torch.float16),
+        "model.layers.0.mlp.up_proj.svh": torch.ones((256,), dtype=torch.float16),
+        "model.layers.0.mlp.up_proj.mul1": torch.tensor([1], dtype=torch.int32),
+        "model.layers.0.mlp.down_proj.trellis": torch.zeros((16, 8, 56), dtype=torch.int16),
+        "model.layers.0.mlp.down_proj.suh": torch.ones((256,), dtype=torch.float16),
+        "model.layers.0.mlp.down_proj.svh": torch.ones((128,), dtype=torch.float16),
+        "model.layers.0.mlp.down_proj.mul1": torch.tensor([1], dtype=torch.int32),
+    }
+    if extra_tensors:
+        tensors.update(extra_tensors)
+    save_file(tensors, str(root / "model.safetensors"))
+    (root / "quantization_config.json").write_text(
+        json.dumps({"quant_method": "exl3", "honkquant_method": METHOD_ID}),
+        encoding="utf-8",
+    )
+    return root
+
+
+def test_patch_tensor_in_place_preserves_siblings_and_header_cache_base(tmp_path: Path) -> None:
+    shard = tmp_path / "weights.safetensors"
+    orig_a = torch.arange(32, dtype=torch.float16)
+    orig_b = torch.linspace(-2.0, 2.0, 64, dtype=torch.float16)
+    orig_c = torch.arange(16, dtype=torch.int16)
+    save_file({"a": orig_a, "b": orig_b, "c": orig_c}, str(shard))
+
+    cache: dict = {}
+    new_b = torch.full((64,), 3.5, dtype=torch.float16)
+    patch_tensor_in_place(shard, "b", new_b, header_cache=cache)
+    # Second patch reuses cached (header, base) and must NOT corrupt header bytes (base != 0).
+    new_a = torch.full((32,), -1.25, dtype=torch.float16)
+    patch_tensor_in_place(shard, "a", new_a, header_cache=cache)
+
+    reloaded = load_file(str(shard))
+    assert torch.equal(reloaded["a"], new_a)
+    assert torch.equal(reloaded["b"], new_b)
+    assert torch.equal(reloaded["c"], orig_c)
+
+
+def test_contract_passes_valid_mul1_checkpoint_with_safe_biases(tmp_path: Path) -> None:
+    _write_minimal_exl3_dir(
+        tmp_path,
+        extra_tensors={
+            "model.layers.0.self_attn.o_proj.bias": torch.zeros((128,), dtype=torch.float16),
+            "model.layers.0.mlp.down_proj.bias": torch.zeros((128,), dtype=torch.float16),
+        },
+    )
+    assert_export_contract(tmp_path)
+
+
+def test_contract_rejects_forbidden_bias_and_non_mul1_codebook(tmp_path: Path) -> None:
+    _write_minimal_exl3_dir(
+        tmp_path,
+        extra_tensors={
+            "model.layers.0.self_attn.q_proj.bias": torch.zeros((128,), dtype=torch.float16),
+            "model.layers.0.mlp.gate_proj.mcg": torch.tensor([1], dtype=torch.int32),
+        },
+    )
+    # Remove mul1 from gate_proj so codebook resolves to mcg.
+    raw = load_file(str(tmp_path / "model.safetensors"))
+    del raw["model.layers.0.mlp.gate_proj.mul1"]
+    save_file(raw, str(tmp_path / "model.safetensors"))
+
+    errs = validate_export_contract(tmp_path)
+    assert any("q_proj.bias" in e for e in errs)
+    assert any("gate_proj" in e and "mul1" in e for e in errs)
+    with pytest.raises(RuntimeError):
+        assert_export_contract(tmp_path)
+
+
+def test_contract_allows_preexisting_base_bias_and_blocks_fp16_down_proj(tmp_path: Path) -> None:
+    _write_minimal_exl3_dir(
+        tmp_path,
+        extra_tensors={
+            "model.layers.0.self_attn.q_proj.bias": torch.zeros((128,), dtype=torch.float16),
+        },
+    )
+    assert validate_export_contract(
+        tmp_path,
+        base_bias_keys={"model.layers.0.self_attn.q_proj.bias"},
+    ) == []
+
+    # Replace EXL3 down_proj with FP16 weight -> triggers BC_GatedMLP crash guard.
+    raw = load_file(str(tmp_path / "model.safetensors"))
+    for k in list(raw):
+        if "mlp.down_proj." in k:
+            del raw[k]
+    raw["model.layers.0.mlp.down_proj.weight"] = torch.zeros((128, 256), dtype=torch.float16)
+    save_file(raw, str(tmp_path / "model.safetensors"))
+    errs = validate_export_contract(tmp_path, base_bias_keys={"model.layers.0.self_attn.q_proj.bias"})
+    assert any("BC_GatedMLP" in e for e in errs)
+
+
+def test_topology_detection_and_dflash2_r1_guard() -> None:
+    glimmer_cfg = {
+        "architectures": ["MuseGlimmerForCausalLM"],
+        "model_type": "glimmer",
+        "num_hidden_layers": 52,
+        "hidden_size": 5120,
+        "intermediate_size": 14336,
+        "vocab_size": 152064,
+        "num_attention_heads": 40,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "nope_layer_interval": 4,
+    }
+    topo = inspect_model_topology(glimmer_cfg)
+    assert topo.has_dflash2 is True
+    assert allow_global_r1(topo) is False
+    assert len(topo.nope_layers) == 13
+    assert is_safe_new_bias_key("model.layers.0.self_attn.o_proj.bias") is True
+    assert is_safe_new_bias_key("model.layers.0.mlp.experts.3.down_proj.bias") is False
+
+
+def test_nemochonk_and_qwen4_topology_and_qsa_moe_contract_guards(tmp_path: Path) -> None:
+    nemo_cfg = {
+        "dim": 3072,
+        "n_layers": 72,
+        "head_dim": 256,
+        "hidden_dim": 12288,
+        "n_heads": 16,
+        "n_kv_heads": 1,
+        "vocab_size": 262144,
+        "nope": "nope",
+        "dsa": {"topk": 2048, "n_heads": 4, "head_dim": 128},
+        "moe": {"num_experts": 512, "num_experts_per_tok": 10, "num_shared_experts": 1, "expert_hidden_dim": 4096},
+        "wide_residual_num_streams": 3,
+        "ffn_type": "squared_relu",
+        "squared_relu_tanh_clamp_scale": 16.0,
+        "mtp": {"n_layers": 1, "depth": 3},
+        "vision_encoder": {"num_hidden_layers": 30},
+    }
+    topo = inspect_model_topology(nemo_cfg)
+    assert topo.is_moe is True
+    assert topo.num_experts == 512
+    assert topo.num_kv_heads == 1
+    assert topo.has_qsa_indexer is True
+    assert topo.has_mhc is True
+    assert topo.has_mtp is True
+    assert topo.has_vision is True
+    assert topo.activation_fn == "squared_relu"
+    assert min_cal_seqlen(topo) == 4096
+
+    # FP16 index_qk_proj and <6-bit index_qk_proj must fail contract; 8-bit must pass.
+    _write_minimal_exl3_dir(
+        tmp_path,
+        extra_tensors={"model.layers.0.self_attn.index_qk_proj.weight": torch.zeros((128, 128), dtype=torch.float16)},
+    )
+    errs_fp16 = validate_export_contract(tmp_path)
+    assert any("CUDA graphs" in e for e in errs_fp16)
+
+    _write_minimal_exl3_dir(
+        tmp_path,
+        extra_tensors={
+            "model.layers.0.self_attn.index_qk_proj.trellis": torch.zeros((8, 8, 32), dtype=torch.int16),
+            "model.layers.0.self_attn.index_qk_proj.suh": torch.ones((128,), dtype=torch.float16),
+            "model.layers.0.self_attn.index_qk_proj.svh": torch.ones((128,), dtype=torch.float16),
+            "model.layers.0.self_attn.index_qk_proj.mul1": torch.tensor([1], dtype=torch.int32),
+        },
+    )
+    errs_low = validate_export_contract(tmp_path)
+    assert any("index_qk_proj" in e and "< 6.0" in e for e in errs_low)
+
+    # Asymmetric MoE K_gate == K_up != K_down must pass; K_gate != K_up must fail.
+    _write_minimal_exl3_dir(
+        tmp_path,
+        extra_tensors={
+            "model.layers.0.self_attn.q_proj.trellis": torch.zeros((8, 8, 128), dtype=torch.int16),
+            "model.layers.0.self_attn.k_proj.trellis": torch.zeros((8, 8, 128), dtype=torch.int16),
+            "model.layers.0.self_attn.v_proj.trellis": torch.zeros((8, 8, 128), dtype=torch.int16),
+            "model.layers.0.self_attn.indexer.index_qk_proj.trellis": torch.zeros((8, 8, 128), dtype=torch.int16),
+            "model.layers.0.self_attn.indexer.index_qk_proj.suh": torch.ones((128,), dtype=torch.float16),
+            "model.layers.0.self_attn.indexer.index_qk_proj.svh": torch.ones((128,), dtype=torch.float16),
+            "model.layers.0.self_attn.indexer.index_qk_proj.mul1": torch.tensor([1], dtype=torch.int32),
+            "model.layers.0.mlp.experts.0.gate_proj.trellis": torch.zeros((8, 8, 32), dtype=torch.int16),
+            "model.layers.0.mlp.experts.0.gate_proj.suh": torch.ones((128,), dtype=torch.float16),
+            "model.layers.0.mlp.experts.0.gate_proj.svh": torch.ones((128,), dtype=torch.float16),
+            "model.layers.0.mlp.experts.0.gate_proj.mul1": torch.tensor([1], dtype=torch.int32),
+            "model.layers.0.mlp.experts.0.up_proj.trellis": torch.zeros((8, 8, 32), dtype=torch.int16),
+            "model.layers.0.mlp.experts.0.up_proj.suh": torch.ones((128,), dtype=torch.float16),
+            "model.layers.0.mlp.experts.0.up_proj.svh": torch.ones((128,), dtype=torch.float16),
+            "model.layers.0.mlp.experts.0.up_proj.mul1": torch.tensor([1], dtype=torch.int32),
+            "model.layers.0.mlp.experts.0.down_proj.trellis": torch.zeros((8, 8, 48), dtype=torch.int16),
+            "model.layers.0.mlp.experts.0.down_proj.suh": torch.ones((128,), dtype=torch.float16),
+            "model.layers.0.mlp.experts.0.down_proj.svh": torch.ones((128,), dtype=torch.float16),
+            "model.layers.0.mlp.experts.0.down_proj.mul1": torch.tensor([1], dtype=torch.int32),
+        },
+    )
+    assert validate_export_contract(tmp_path) == []
+
+    # Mismatched index_qk_proj vs q/k/v bitrate must fail multi_qkv_bc fusion guard.
+    raw = load_file(str(tmp_path / "model.safetensors"))
+    raw["model.layers.0.self_attn.indexer.index_qk_proj.trellis"] = torch.zeros((8, 8, 96), dtype=torch.int16)
+    save_file(raw, str(tmp_path / "model.safetensors"))
+    assert any("multi_qkv_bc" in e for e in validate_export_contract(tmp_path))
+
+    # Mismatched MoE gate_proj vs up_proj must fail.
+    raw["model.layers.0.self_attn.indexer.index_qk_proj.trellis"] = torch.zeros((8, 8, 128), dtype=torch.int16)
+    raw["model.layers.0.mlp.experts.0.up_proj.trellis"] = torch.zeros((8, 8, 48), dtype=torch.int16)
+    save_file(raw, str(tmp_path / "model.safetensors"))
+    errs_moe = validate_export_contract(tmp_path)
+    assert any("gate_proj vs up_proj" in e for e in errs_moe)
+
+    # Paired synthesized intermediate + output bias on the same block triggers CUDA-graph OOB guard.
+    raw["model.layers.0.mlp.experts.0.up_proj.trellis"] = torch.zeros((8, 8, 32), dtype=torch.int16)
+    raw["model.layers.0.self_attn.q_proj.bias"] = torch.zeros((128,), dtype=torch.float16)
+    raw["model.layers.0.self_attn.o_proj.bias"] = torch.zeros((128,), dtype=torch.float16)
+    save_file(raw, str(tmp_path / "model.safetensors"))
+    errs_oob = validate_export_contract(tmp_path)
+    assert any("CUDA-graph OOB" in e for e in errs_oob)
+
+
