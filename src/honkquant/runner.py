@@ -41,6 +41,7 @@ class ConvertConfig:
     vision_bits: int = 6
     mtp_bits: float = 3.0
     ngram_bits: int | None = None
+    ngram_file: Path | None = None
     embed_bits: int = 16
     cal_rows: int = 250
     cal_cols: int = 2048
@@ -436,6 +437,7 @@ def _format_yaml_recipe(
     entries: list[tuple[str, float]],
     *,
     head_bits: float,
+    target_bpw: float | None = None,
     mtp_bits: float | None = None,
     vision_bits: int | None = None,
     comment_header: str = "",
@@ -444,6 +446,8 @@ def _format_yaml_recipe(
     if comment_header:
         for line in comment_header.splitlines():
             lines.append(f"# {line}")
+    if target_bpw is not None:
+        lines.append(f"target_bpw: {target_bpw:g}")
     lines.append(f"head_bits: {head_bits:g}")
     if mtp_bits is not None:
         lines.append(f"mtp_bits: {mtp_bits:g}")
@@ -451,7 +455,7 @@ def _format_yaml_recipe(
         lines.append(f"vision_bits: {vision_bits}")
     lines.append("tensors:")
     for key, b in entries:
-        lines.append(f"  {key}: {b:g}")
+        lines.append(f'  "{key}": {b:g}')
     return "\n".join(lines) + "\n"
 
 
@@ -596,11 +600,11 @@ def build_surgical_launch_recipe(
         # gate/up vs down with hot-layer promotions on L0,1,2,6,7,22,23,26,31,38,39.
         hb = 8.0 if head_bits is None else head_bits
         if target_bpw >= 4.75:
-            gu_b, dn_b = 4.5, 5.0
+            gu_b, dn_b = 4.0, 5.0
             hot_gu, hot_dn = 5.0, 6.0
         elif target_bpw >= 4.00:
-            gu_b, dn_b = 4.0, 4.5
-            hot_gu, hot_dn = 4.5, 5.0
+            gu_b, dn_b = 3.5, 4.0
+            hot_gu, hot_dn = 4.0, 5.0
         elif target_bpw >= 3.10:
             gu_b, dn_b = 2.5, 3.5
             hot_gu, hot_dn = 3.5, 4.0
@@ -656,13 +660,14 @@ def build_surgical_launch_recipe(
     if "glimmer" in arch_low or "muse" in arch_low:
         # Dense hybrid sliding/NoPE (52 layers, full-attn NoPE every 4th layer: 3,7,...,51).
         # Fused Q/K/V/G attention parity preserved; NoPE full-attn pinned >=5.0 for long-context stability.
+        # Only stock mul1 bitrates allowed: {1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 8}.
         hb = 6.0 if head_bits is None else head_bits
-        mlp_gu = max(2.0, round((target_bpw - 0.5) * 2.0) / 2.0)
-        mlp_dn = min(6.0, round(target_bpw * 2.0) / 2.0)
-        slide_b = min(6.0, max(4.0, round((target_bpw + 0.5) * 2.0) / 2.0))
-        nope_b = min(8.0, max(5.0, round((target_bpw + 1.0) * 2.0) / 2.0))
+        mlp_gu = 3.5 if target_bpw >= 3.85 else 3.0
+        mlp_dn = 4.0 if target_bpw >= 3.85 else 3.5
+        slide_b = 4.0 if target_bpw <= 4.1 else 5.0
+        nope_b = 5.0 if target_bpw <= 4.1 else 6.0
         entries = [
-            ("*", target_bpw),
+            ("*", round(target_bpw)),
             ("*.self_attn.*", slide_b),
             ("*.mlp.gate_proj", mlp_gu),
             ("*.mlp.up_proj", mlp_gu),
@@ -719,14 +724,16 @@ def build_convert_argv(cfg: ConvertConfig, topo: ModelTopology) -> list[str]:
     if cfg.no_swap:
         argv.append("--no_swap")
     if cfg.recipe_path is not None:
-        argv.extend(["-rcp", str(cfg.recipe_path)])
+        argv.extend(["-b", f"{cfg.target_bpw:g}", "-rcp", str(cfg.recipe_path)])
     else:
         argv.extend(["-b", f"{cfg.target_bpw:g}", "-hb", f"{cfg.head_bits:g}"])
     if topo.has_vision:
         argv.extend(["-vb", str(cfg.vision_bits)])
     if topo.has_mtp:
         argv.extend(["-mb", f"{cfg.mtp_bits:g}"])
-    if cfg.ngram_bits is not None:
+    if cfg.ngram_file is not None:
+        argv.extend(["-ngf", str(cfg.ngram_file)])
+    elif cfg.ngram_bits is not None:
         argv.extend(["-ngb", str(cfg.ngram_bits)])
     if cfg.cal_data is not None:
         argv.extend(["-cd", str(cfg.cal_data)])
@@ -784,6 +791,7 @@ def run_honkquant_convert(
         vision_bits=cfg.vision_bits,
         mtp_bits=cfg.mtp_bits,
         ngram_bits=cfg.ngram_bits,
+        ngram_file=cfg.ngram_file,
         embed_bits=cfg.embed_bits,
         cal_rows=cfg.cal_rows,
         cal_cols=cfg.cal_cols,

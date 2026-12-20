@@ -183,11 +183,11 @@ def test_surgical_recipes_sc_milp_recipe_and_mocked_convert_pipeline(tmp_path: P
     )
     nemo_yaml = build_surgical_launch_recipe(nemo_topo, 2.40)
     assert "head_bits: 6" in nemo_yaml
-    assert "*.ffn.routed_expert_down_proj: 8" in nemo_yaml
-    assert "*.ffn.routed_expert_up_proj: 8" in nemo_yaml
-    assert "*.ffn.experts.*.w1: 2" in nemo_yaml
-    assert "*.ffn.experts.*.w2: 2.5" in nemo_yaml
-    assert "*.layers.10.ffn.experts.*.w2: 3" in nemo_yaml
+    assert '"*.ffn.routed_expert_down_proj": 8' in nemo_yaml
+    assert '"*.ffn.routed_expert_up_proj": 8' in nemo_yaml
+    assert '"*.ffn.experts.*.w1": 2' in nemo_yaml
+    assert '"*.ffn.experts.*.w2": 2.5' in nemo_yaml
+    assert '"*.layers.10.ffn.experts.*.w2": 3' in nemo_yaml
 
     # 2. SC-measure JSON -> HiGHS MILP recipe pins index_qk_proj=8 and couples gate/up.
     sc_path = tmp_path / "sc.json"
@@ -246,7 +246,7 @@ def test_surgical_recipes_sc_milp_recipe_and_mocked_convert_pipeline(tmp_path: P
     assert bits_map["model.layers.0.self_attn.index_qk_proj"] == 8.0
     assert bits_map["model.layers.0.mlp.experts.gate_proj"] == bits_map["model.layers.0.mlp.experts.up_proj"]
     assert bits_map["model.layers.0.mlp.experts.down_proj"] > bits_map["model.layers.0.mlp.experts.gate_proj"]
-    assert "model.layers.0.self_attn.index_qk_proj: 8" in yaml_sc
+    assert '"model.layers.0.self_attn.index_qk_proj": 8' in yaml_sc
 
     # 3. End-to-end mocked run_honkquant_convert enforces cal_cols >= 4096, mul1, provenance, and contract.
     in_dir = tmp_path / "base"
@@ -291,6 +291,7 @@ def test_surgical_recipes_sc_milp_recipe_and_mocked_convert_pipeline(tmp_path: P
     mock_parser.add_argument("-cc", "--cal_cols", type=int)
     mock_parser.add_argument("-d", "--devices")
     mock_parser.add_argument("-eb", "--embed_bits", type=int)
+    mock_parser.add_argument("-b", "--bits", type=float)
     mock_parser.add_argument("-rcp", "--recipe")
     mock_parser.add_argument("-vb", "--vision_bits", type=int)
     mock_parser.add_argument("-mb", "--mtp_bits", type=float)
