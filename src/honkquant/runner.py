@@ -578,16 +578,11 @@ def build_surgical_launch_recipe(
             ("*.layers.12.ffn.experts.*.w2", min(3.5, w2_b + 0.5)),
             ("*.layers.13.ffn.experts.*.w2", min(3.5, w2_b + 0.5)),
             ("*.layers.14.ffn.experts.*.w2", min(3.5, w2_b + 0.5)),
-            ("mtp.*", mtp_bits),
-            ("mtp.*.mixer.q_proj", 6.0),
-            ("mtp.*.mixer.k_proj", 6.0),
-            ("mtp.*.mixer.v_proj", 6.0),
-            ("mtp.*.mixer.o_proj", 6.0),
-            ("mtp.*.fc*", 6.0),
         ]
         return _format_yaml_recipe(
             entries,
             head_bits=hb,
+            target_bpw=target_bpw,
             mtp_bits=mtp_bits,
             vision_bits=vision_bits,
             comment_header=f"HonkQuant surgical NemoChonk recipe (target={target_bpw:g} bpw, K_w1={w1_b}, K_w2={w2_b})",
@@ -637,21 +632,10 @@ def build_surgical_launch_recipe(
                     (f"*.layers.{hot_l}.mlp.experts.*.down_proj", hot_dn),
                 ]
             )
-        entries.extend(
-            [
-                ("mtp.*", mtp_bits),
-                ("mtp.fc_hidden", 16.0),
-                ("mtp.fc_embedding", 16.0),
-                ("mtp.*.self_attn.q_proj", 8.0),
-                ("mtp.*.self_attn.k_proj", 8.0),
-                ("mtp.*.self_attn.v_proj", 8.0),
-                ("mtp.*.self_attn.o_proj", 8.0),
-                ("mtp.*.self_attn.indexer.index_qk_proj", 8.0),
-            ]
-        )
         return _format_yaml_recipe(
             entries,
             head_bits=hb,
+            target_bpw=target_bpw,
             mtp_bits=mtp_bits,
             vision_bits=vision_bits,
             comment_header=f"HonkQuant surgical Qwen4 recipe (target={target_bpw:g} bpw, K_gu={gu_b}, K_dn={dn_b})",
