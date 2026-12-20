@@ -1,0 +1,250 @@
+"""Tests for Stage 4 encode.py: V<->O equivalence, LPT, (e/h)^(1/4) + guards, hot-first, KronRefit, hooks."""
+
+from __future__ import annotations
+
+import types
+
+import torch
+
+from pack_llama.encode import (
+    FP16_OVERFLOW_LIMIT,
+    Exl3HookConfig,
+    compute_block16_hot_first_order,
+    compute_eh14_scales_with_guards,
+    compute_lpt_permutation,
+    compute_vo_equivalence_transform,
+    install_exl3_hooks,
+    refit_scales_kronecker_fp16,
+    remove_exl3_hooks,
+)
+from pack_llama.hessian import compute_kronecker_coreq
+from pack_llama.specs import ArchTrait
+
+
+def test_vo_equivalence_transform_three_way_dispatch_and_invariance() -> None:
+    g = torch.Generator().manual_seed(17)
+    t_count, d_in, d_out = 128, 32, 32
+    n_q, n_kv, d_h = 4, 2, 16
+    w_v = torch.randn((d_in, n_kv * d_h), generator=g)
+    w_o = torch.randn((n_q * d_h, d_out), generator=g)
+    x = torch.randn((t_count, d_in), generator=g)
+    # Create anisotropic V activations to test spectral whitening compression.
+    scale = torch.linspace(0.2, 8.0, d_h)
+    v_cal = (x @ w_v).reshape(t_count, n_kv, d_h) * scale.view(1, 1, d_h)
+    h_out = torch.eye(d_out)
+
+    # 1. HAS_V_NORM -> skip.
+    wv_skip, wo_skip, info_skip = compute_vo_equivalence_transform(
+        w_v, w_o, v_cal, h_out, n_q, n_kv, d_h, None, ArchTrait.HAS_V_NORM
+    )
+    assert info_skip["mode"] == "skip_v_norm"
+    assert torch.equal(wv_skip, w_v)
+    assert torch.equal(wo_skip, w_o)
+
+    # 2. HAS_ATTN_GATE -> diagonal M = diag(d) with exact functional equivalence.
+    wv_diag, wo_diag, info_diag = compute_vo_equivalence_transform(
+        w_v, w_o, v_cal, h_out, n_q, n_kv, d_h, None, ArchTrait.HAS_ATTN_GATE
+    )
+    assert info_diag["mode"] == "diagonal_attn_gate"
+    for kv in range(n_kv):
+        for qh in range(kv * 2, (kv + 1) * 2):
+            orig = w_v[:, kv * d_h : (kv + 1) * d_h] @ w_o[qh * d_h : (qh + 1) * d_h, :]
+            new = wv_diag[:, kv * d_h : (kv + 1) * d_h] @ wo_diag[qh * d_h : (qh + 1) * d_h, :]
+            assert torch.allclose(new, orig, atol=1e-5)
+
+    # 3. Default -> Spectral Whitening D U lam^-1/4 R with exact functional equivalence.
+    wv_sw, wo_sw, info_sw = compute_vo_equivalence_transform(
+        w_v, w_o, v_cal, h_out, n_q, n_kv, d_h, None, ArchTrait.NONE
+    )
+    assert info_sw["mode"] == "spectral_whitening"
+    for kv in range(n_kv):
+        for qh in range(kv * 2, (kv + 1) * 2):
+            orig = w_v[:, kv * d_h : (kv + 1) * d_h] @ w_o[qh * d_h : (qh + 1) * d_h, :]
+            new = wv_sw[:, kv * d_h : (kv + 1) * d_h] @ wo_sw[qh * d_h : (qh + 1) * d_h, :]
+            assert torch.allclose(new, orig, atol=1e-4)
+
+    # Order A composition: transform V<->O before quantizing V and running Kronecker-CoreQ on O.
+    v_clean = (x @ wv_sw).reshape(t_count, n_kv, d_h)
+    v_clean_q = v_clean.repeat_interleave(n_q // n_kv, dim=1).reshape(t_count, n_q * d_h)
+    v_quant_q = v_clean_q * 0.95 + 0.01 * torch.randn_like(v_clean_q)
+    wo_corr, alpha, _ = compute_kronecker_coreq(v_quant_q, v_clean_q, wo_sw, h_out)
+    assert wo_corr.shape == wo_sw.shape
+    assert 0.0 < alpha <= 1.0
+
+
+def test_compute_lpt_permutation_gating_and_balancing() -> None:
+    g = torch.Generator().manual_seed(23)
+    w = torch.randn((256, 64), generator=g)
+    # Cluster heavy neurons into block 0.
+    w[:32] *= 12.0
+
+    # Below threshold -> exact identity.
+    perm_id, inv_id = compute_lpt_permutation(w, block_energy_ratio=1.8)
+    assert torch.equal(perm_id, torch.arange(256))
+    assert torch.equal(inv_id, torch.arange(256))
+
+    # Above threshold -> valid bijection reducing block energy imbalance.
+    perm, inv_perm = compute_lpt_permutation(w, block_energy_ratio=5.0, block_size=128)
+    assert torch.equal(perm[inv_perm], torch.arange(256))
+    w_perm = w[perm]
+    e_before = torch.tensor([(w[:128] ** 2).sum().item(), (w[128:] ** 2).sum().item()])
+    e_after = torch.tensor([(w_perm[:128] ** 2).sum().item(), (w_perm[128:] ** 2).sum().item()])
+    ratio_before = float((e_before.max() / e_before.min()).item())
+    ratio_after = float((e_after.max() / e_after.min()).item())
+    assert ratio_after < ratio_before
+
+
+def test_compute_eh14_scales_with_guards_overflow_dead_gdn_and_vit() -> None:
+    g = torch.Generator().manual_seed(31)
+    in_dim, out_dim = 64, 48
+    w = torch.randn((in_dim, out_dim), generator=g)
+    w[:, 0] = 0.0  # Exact zero column.
+    h = torch.diag(torch.linspace(0.1, 10.0, in_dim))
+    h[0, 0] = 0.0  # Dead input row.
+    su_sign = torch.where(torch.randn(in_dim, generator=g) >= 0, 1.0, -1.0)
+    sv_sign = torch.where(torch.randn(out_dim, generator=g) >= 0, 1.0, -1.0)
+    x_max = torch.ones(in_dim) * 10.0
+    x_max[5] = 50000.0  # Extreme outlier activation triggering FP16 overflow guard.
+
+    # Default (e/h)^(1/4) + overflow clamp + exact sv=0 on zero col.
+    su, sv, meta = compute_eh14_scales_with_guards(
+        w, h, None, su_sign, sv_sign, None, x_max_abs=x_max
+    )
+    assert su.dtype == torch.float16
+    assert sv.dtype == torch.float16
+    assert meta["branch"] == "eh14_global"
+    assert meta["overflow_clamped_count"] >= 1
+    assert float(sv[0].item()) == 0.0
+    assert float((su.abs().to(torch.float32) * x_max).max().item()) < FP16_OVERFLOW_LIMIT
+
+    # GDN out_proj branch sets out_scales_mode="always".
+    _, _, meta_gdn = compute_eh14_scales_with_guards(
+        w, h, None, su_sign, sv_sign, None, role="gdn_out"
+    )
+    assert meta_gdn["branch"] == "gdn_out_rms_equalize"
+    assert meta_gdn["out_scales_mode"] == "always"
+
+    # ViT Damped SINQ gated strictly on SPIKY_VIT and block_energy_ratio >= 2.0, never on SPARSE_MOE.
+    _, _, meta_vit_low = compute_eh14_scales_with_guards(
+        w, h, None, su_sign, sv_sign, None, traits=ArchTrait.SPIKY_VIT, block_energy_ratio=1.5
+    )
+    assert meta_vit_low["branch"] == "eh14_global"
+
+    _, _, meta_vit_hi = compute_eh14_scales_with_guards(
+        w, h, None, su_sign, sv_sign, None, traits=ArchTrait.SPIKY_VIT, block_energy_ratio=3.0
+    )
+    assert meta_vit_hi["branch"] == "vit_damped_sinq"
+
+    _, _, meta_moe = compute_eh14_scales_with_guards(
+        w,
+        h,
+        None,
+        su_sign,
+        sv_sign,
+        None,
+        traits=ArchTrait.SPIKY_VIT | ArchTrait.SPARSE_MOE,
+        block_energy_ratio=4.0,
+    )
+    assert meta_moe["branch"] == "eh14_global"
+
+
+def test_compute_block16_hot_first_order_gdn_identity_and_descending() -> None:
+    diag = torch.cat([torch.full((16,), 1.0), torch.full((16,), 9.0), torch.full((16,), 4.0)])
+    h = torch.diag(diag)
+
+    # GDN out_proj saturation rule: must return identity.
+    perm_gdn, inv_gdn = compute_block16_hot_first_order(h, role="gdn_out")
+    assert torch.equal(perm_gdn, torch.arange(48))
+    assert torch.equal(inv_gdn, torch.arange(48))
+
+    # Normal layer: descending block-16 energy order (block 1 -> block 2 -> block 0).
+    perm, inv = compute_block16_hot_first_order(h, role="down_proj")
+    assert torch.equal(perm[inv], torch.arange(48))
+    reordered = diag[perm].reshape(3, 16).sum(dim=1)
+    assert float(reordered[0].item()) > float(reordered[1].item()) > float(reordered[2].item())
+
+
+def test_refit_scales_kronecker_fp16_improves_loss_and_respects_guards() -> None:
+    g = torch.Generator().manual_seed(55)
+    in_dim, out_dim = 32, 24
+    q = torch.randn((in_dim, out_dim), generator=g)
+    true_su = torch.linspace(0.5, 2.0, in_dim)
+    true_sv = torch.linspace(0.5, 1.5, out_dim)
+    true_sv[0] = 0.0
+    w_tgt = (true_su.unsqueeze(1) * q) * true_sv.unsqueeze(0) + 0.05 * torch.randn((in_dim, out_dim), generator=g)
+
+    a_in = torch.randn((in_dim, in_dim), generator=g)
+    h_in = (a_in.T @ a_in) / in_dim + 0.1 * torch.eye(in_dim)
+    a_out = torch.randn((out_dim, out_dim), generator=g)
+    h_out = (a_out.T @ a_out) / out_dim + 0.1 * torch.eye(out_dim)
+
+    init_su = torch.ones(in_dim, dtype=torch.float16)
+    init_sv = torch.ones(out_dim, dtype=torch.float16)
+    zero_v = torch.zeros(out_dim, dtype=torch.bool)
+    zero_v[0] = True
+    su_cap = torch.full((in_dim,), 1.75)
+
+    su_refit, sv_refit = refit_scales_kronecker_fp16(
+        w_tgt, q, h_in, h_out, init_su, init_sv, rounds=2, su_max_abs=su_cap, zero_v=zero_v
+    )
+    assert su_refit.dtype == torch.float16
+    assert sv_refit.dtype == torch.float16
+    assert float(sv_refit[0].item()) == 0.0
+    assert float(su_refit.abs().to(torch.float32).max().item()) <= 1.75 + 1e-3
+
+    e0 = (init_su.to(torch.float64).unsqueeze(1) * q.to(torch.float64)) * init_sv.to(torch.float64).unsqueeze(0) - w_tgt.to(torch.float64)
+    e1 = (su_refit.to(torch.float64).unsqueeze(1) * q.to(torch.float64)) * sv_refit.to(torch.float64).unsqueeze(0) - w_tgt.to(torch.float64)
+    l0 = float(((h_in.to(torch.float64) @ e0) * (e0 @ h_out.to(torch.float64))).sum().item())
+    l1 = float(((h_in.to(torch.float64) @ e1) * (e1 @ h_out.to(torch.float64))).sum().item())
+    assert l1 < 0.25 * l0
+
+
+def test_install_and_remove_exl3_hooks_thread_safe_and_idempotent() -> None:
+    mock_mod = types.SimpleNamespace()
+    called: dict[str, object] = {}
+
+    def orig_regularize(*args, **kwargs):
+        called["regularize"] = (args, kwargs)
+        return torch.ones(16, dtype=torch.float16), torch.ones(16, dtype=torch.float16)
+
+    def orig_refit_scales(*args, **kwargs):
+        called["refit_scales"] = (args, kwargs)
+        return args
+
+    def orig_quantize_tiles(*args, **kwargs):
+        called["quantize_tiles"] = kwargs.get("bpw_map")
+        return "ok"
+
+    mock_mod.regularize = orig_regularize
+    mock_mod.refit_scales = orig_refit_scales
+    mock_mod.quantize_tiles = orig_quantize_tiles
+
+    status1 = install_exl3_hooks(Exl3HookConfig(), target_module=mock_mod)
+    assert status1["regularize"] is True
+    assert status1["refit_scales"] is True
+    assert status1["quantize_tiles"] is True
+
+    # Idempotent re-install does not double-wrap.
+    status2 = install_exl3_hooks(Exl3HookConfig(refit_rounds=2), target_module=mock_mod)
+    assert status2["regularize"] is True
+
+    # Verify K_gate == K_up lockstep enforcement in quantize_tiles hook.
+    mock_mod.quantize_tiles(bpw_map={"layers.0.mlp.gate_proj": 3.0, "layers.0.mlp.up_proj": 4.0})
+    assert called["quantize_tiles"] == {"layers.0.mlp.gate_proj": 4.0, "layers.0.mlp.up_proj": 4.0}
+
+    # Verify (e/h)^(1/4) + overflow guard via regularize hook.
+    w = torch.randn((16, 16))
+    h = torch.eye(16)
+    su, sv, meta = mock_mod.regularize(
+        W=w, H=h, su_sign=torch.ones(16), sv_sign=torch.ones(16), role="gdn_out"
+    )
+    assert su.dtype == torch.float16
+    assert sv.dtype == torch.float16
+    assert meta["branch"] == "gdn_out_rms_equalize"
+
+    # Remove hooks cleanly restores exact original functions.
+    assert remove_exl3_hooks(target_module=mock_mod) is True
+    assert mock_mod.regularize is orig_regularize
+    assert mock_mod.refit_scales is orig_refit_scales
+    assert mock_mod.quantize_tiles is orig_quantize_tiles
+    assert remove_exl3_hooks(target_module=mock_mod) is False

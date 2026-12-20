@@ -1,292 +1,234 @@
-"""Reference-oracle tests for FR6 polish.py (lumped-tail KL grad, frozen EXL3 bwd, GGN-L-BFGS, PV-EXL3)."""
+"""Reference-oracle tests for Stage 5 polish.py (Synergy X3) and Stage 6 verify.py additions."""
 
 from __future__ import annotations
 
+import warnings
+
+import pytest
 import torch
 import torch.nn.functional as F
 
-from honkquant.calibrate import pack_dual_tau_teacher
-from honkquant.kernels.dispatch import fwht_128
-from honkquant.polish import (
-    GaugeFreeScaleParams,
-    ProgressiveGGNLBFGS,
-    TVQEXL3LatentLinear,
-    dense_moe_router_kl,
-    draft_polish_loss,
-    estimate_mc_ggn_diag,
-    exl3_frozen_linear,
-    fake_kv_group32_ste,
-    lumped_tail_kl_chunked_grad,
-    micro_chunked_moe_forward,
-    mtp_polish_loss,
-    pv_exl3_newton_target,
-    pv_exl3_rank_score,
-    qsa_indexer_kl_loss,
-    rmsnorm_hidden_loss,
-    select_fp16_polish_param_names,
+from pack_llama.polish import (
+    DiagonalFisherTrustRegion,
+    EXL3SvhAutograd,
+    _fwht_128,
+    apply_roco_projection,
+    chunked_skewed_fkl,
+    evaluate_polish_rollback,
+    exl3_svh_linear,
+    should_run_polish,
+    validate_reconstruct_slice_args,
+)
+from pack_llama.verify import (
+    check_super_weight_preservation,
+    compute_divergence_64,
+    compute_tempquant_table,
+    detect_reasoning_loop,
+    fit_global_tempquant,
 )
 
 
-def test_lumped_tail_kl_chunked_grad_matches_autograd_oracle_exact() -> None:
-    torch.manual_seed(20)
-    n_tok, h_dim, vocab = 12, 16, 128
-    h = torch.randn((n_tok, h_dim), dtype=torch.float32, requires_grad=True)
-    w_head = torch.randn((h_dim, vocab), dtype=torch.float32) * 0.3
-    teacher_logits = torch.randn((n_tok, vocab), dtype=torch.float32) * 2.0
-    packed = pack_dual_tau_teacher(teacher_logits, top_k=16, tau_hi=1.5)
+def test_should_run_polish_auto_gate_and_hard_disable() -> None:
+    assert should_run_polish(1.5) is True
+    assert should_run_polish(2.5) is True
+    assert should_run_polish(3.0) is True
+    assert should_run_polish(3.25) is False
+    assert should_run_polish(3.5) is False
+    assert should_run_polish(4.0) is False
+    assert should_run_polish(6.0) is False
 
-    for skew in (0.0, 0.1):
-        loss_an, grad_an = lumped_tail_kl_chunked_grad(
-            h,
-            w_head,
-            packed["topk_ids"],
-            packed["topk_logprobs_t1"],
-            packed["tail_logprob_t1"],
-            chunk_tokens=4,
-            skew_alpha=skew,
+    # 3.0 < bpw < 4.0 with force=True emits a warning and allows opt-in.
+    with warnings.catch_warnings(record=True) as w_mid:
+        warnings.simplefilter("always")
+        assert should_run_polish(3.5, force=True) is True
+        assert len(w_mid) == 1
+
+    # bpw >= 4.0 is hard-disabled even with force=True.
+    with warnings.catch_warnings(record=True) as w_hi:
+        warnings.simplefilter("always")
+        assert should_run_polish(4.0, force=True) is False
+        assert should_run_polish(5.0, force=True) is False
+        assert len(w_hi) == 2
+
+
+def test_exl3_svh_autograd_matches_explicit_oracle_and_enforces_reconstruct_checks() -> None:
+    torch.manual_seed(42)
+    k_dim, n_dim = 128, 256
+    x = torch.randn((6, k_dim), dtype=torch.float32, requires_grad=True)
+    # Exact FP16-representable scales so STE FP16 matches continuous oracle to machine precision.
+    suh = (torch.rand((k_dim,)) * 0.5 + 0.75).half().float().requires_grad_(True)
+    svh = (torch.rand((n_dim,)) * 0.5 + 0.75).half().float().requires_grad_(True)
+    w_rot = torch.randn((k_dim, n_dim), dtype=torch.float32) * 0.2
+    bias = torch.zeros((n_dim,), dtype=torch.float32, requires_grad=True)
+
+    # Use slice_cols=128 to exercise multi-slice reconstruction + Python-side svh slicing.
+    y = exl3_svh_linear(x, svh, suh, w_rot, bias, slice_cols=128)
+    loss = (y.pow(2).sum()) * 0.5
+    loss.backward()
+
+    assert suh.grad is None  # suh is strictly frozen in Synergy X3 polish
+    dx_got = x.grad.clone()
+    dsvh_got = svh.grad.clone()
+    dbias_got = bias.grad.clone()
+
+    x_ref = x.detach().clone().requires_grad_(True)
+    svh_ref = svh.detach().clone().requires_grad_(True)
+    bias_ref = bias.detach().clone().requires_grad_(True)
+    y_ref = _fwht_128(_fwht_128(x_ref * suh.detach()) @ w_rot) * svh_ref + bias_ref
+    ((y_ref.pow(2).sum()) * 0.5).backward()
+
+    assert float((y.detach() - y_ref.detach()).abs().max().item()) < 1e-4
+    assert float((dx_got - x_ref.grad).abs().max().item()) < 1e-4
+    assert float((dsvh_got - svh_ref.grad).abs().max().item()) < 1e-4
+    assert float((dbias_got - bias_ref.grad).abs().max().item()) < 1e-4
+
+    # Non-128-aligned slice_cols or dimensions must be rejected.
+    with pytest.raises(ValueError):
+        EXL3SvhAutograd.apply(x.detach(), svh.detach(), suh.detach(), w_rot, None, 64, 0, None)
+    with pytest.raises(ValueError):
+        validate_reconstruct_slice_args(
+            torch.empty((128, 128), dtype=torch.float32),
+            w_rot,
+            suh.detach().half(),
+            svh.detach()[:128].half(),
+            0,
+            128,
+            k_dim=128,
+            n_dim=256,
         )
 
-        # Brute-force PyTorch autograd oracle on the exact same lumped-tail objective.
-        h_ref = h.detach().clone().requires_grad_(True)
-        logits = h_ref @ w_head
-        lp_q = F.log_softmax(logits, dim=-1)
-        idx = packed["topk_ids"].long()
-        lp_qk = torch.gather(lp_q, dim=-1, index=idx)
-        q_k = torch.exp(lp_qk)
-        q_tail = (1.0 - q_k.sum(dim=-1)).clamp(min=1e-12)
-        p_k = torch.exp(packed["topk_logprobs_t1"].float())
-        p_tail = torch.exp(packed["tail_logprob_t1"].float())
-        if skew > 0.0:
-            m_k = (skew * p_k + (1.0 - skew) * q_k).clamp(min=1e-12)
-            m_t = (skew * p_tail + (1.0 - skew) * q_tail).clamp(min=1e-12)
-            loss_ref = (
-                (p_k * (packed["topk_logprobs_t1"].float() - torch.log(m_k))).sum(dim=-1)
-                + p_tail * (packed["tail_logprob_t1"].float() - torch.log(m_t))
-            ).mean()
-        else:
-            loss_ref = (
-                (p_k * (packed["topk_logprobs_t1"].float() - lp_qk)).sum(dim=-1)
-                + p_tail * (packed["tail_logprob_t1"].float() - torch.log(q_tail))
-            ).mean()
-        (grad_ref,) = torch.autograd.grad(loss_ref, h_ref)
 
-        assert abs(loss_an - float(loss_ref.item())) < 1e-6
-        assert float((grad_an - grad_ref).abs().max().item()) < 1e-6
+def test_chunked_skewed_fkl_matches_full_vocab_autograd_exact() -> None:
+    torch.manual_seed(43)
+    n_tok, d_model, vocab = 10, 32, 137  # non-multiple of chunk_size to test tail chunk
+    h_s = torch.randn((n_tok, d_model), dtype=torch.float32, requires_grad=True)
+    h_t = torch.randn((n_tok, d_model), dtype=torch.float32)
+    w_vd = torch.randn((vocab, d_model), dtype=torch.float32) * 0.3
 
+    for alpha in (0.0, 0.1, 0.25):
+        for temp in (1.0, 1.5):
+            h_c = h_s.detach().clone().requires_grad_(True)
+            loss_c = chunked_skewed_fkl(h_c, h_t, w_vd, alpha=alpha, temperature=temp, chunk_size=19)
+            (grad_c,) = torch.autograd.grad(loss_c, h_c)
 
-def test_exl3_frozen_linear_backward_matches_explicit_autograd() -> None:
-    torch.manual_seed(21)
-    x = torch.randn((8, 16), dtype=torch.float32, requires_grad=True)
-    w_rot = torch.randn((16, 16), dtype=torch.float32)
-    suh = torch.ones((16,), dtype=torch.float32, requires_grad=True)
-    svh = torch.ones((16,), dtype=torch.float32, requires_grad=True)
-    bias = torch.zeros((16,), dtype=torch.float32, requires_grad=True)
+            h_ref = h_s.detach().clone().requires_grad_(True)
+            ls = (h_ref @ w_vd.T) / temp
+            lt = (h_t @ w_vd.T) / temp
+            p = F.softmax(lt, dim=-1)
+            lp = F.log_softmax(lt, dim=-1)
+            q = F.softmax(ls, dim=-1)
+            lq = F.log_softmax(ls, dim=-1)
+            if alpha > 0.0:
+                mix = (alpha * p + (1.0 - alpha) * q).clamp(min=1e-12)
+                loss_ref = (p * (lp - torch.log(mix))).sum(dim=-1).mean()
+            else:
+                loss_ref = (p * (lp - lq)).sum(dim=-1).mean()
+            (grad_ref,) = torch.autograd.grad(loss_ref, h_ref)
 
-    y = exl3_frozen_linear(x, w_rot, suh, svh, bias, block_size=16)
-    (y.pow(2).sum()).backward()
-    dx_got, dsu_got, dsv_got, db_got = x.grad.clone(), suh.grad.clone(), svh.grad.clone(), bias.grad.clone()
+            assert abs(float(loss_c.item()) - float(loss_ref.item())) < 1e-5
+            assert float((grad_c - grad_ref).abs().max().item()) < 1e-5
 
-    x2 = x.detach().clone().requires_grad_(True)
-    su2 = suh.detach().clone().requires_grad_(True)
-    sv2 = svh.detach().clone().requires_grad_(True)
-    b2 = bias.detach().clone().requires_grad_(True)
-    y_ref = fwht_128(fwht_128(x2 * su2, block_size=16) @ w_rot, block_size=16) * sv2 + b2
-    (y_ref.pow(2).sum()).backward()
-
-    assert float((dx_got - x2.grad).abs().max().item()) < 1e-4
-    assert float((dsu_got - su2.grad).abs().max().item()) < 1e-4
-    assert float((dsv_got - sv2.grad).abs().max().item()) < 1e-4
-    assert float((db_got - b2.grad).abs().max().item()) < 1e-4
+    # Also verify [D, V] orientation auto-detection matches [V, D].
+    h_dv = h_s.detach().clone().requires_grad_(True)
+    loss_vd = chunked_skewed_fkl(h_s.detach(), h_t, w_vd, alpha=0.1, chunk_size=19)
+    loss_dv = chunked_skewed_fkl(h_dv, h_t, w_vd.T.contiguous(), alpha=0.1, chunk_size=19)
+    assert abs(float(loss_vd.item()) - float(loss_dv.item())) < 1e-6
 
 
-def test_gauge_free_params_ggn_lbfgs_pv_exl3_and_draft_polish() -> None:
-    torch.manual_seed(22)
-    gparams = GaugeFreeScaleParams(
-        delta_norm=torch.zeros(16),
-        delta_su_perp=[torch.randn(16) * 0.1 for _ in range(3)],
-        delta_mlp=torch.randn(32) * 0.1,
-        delta_vo_plus=torch.zeros(16),
-        delta_vo_minus=torch.randn(16) * 0.2,
-    )
-    gparams.project_in_place()
-    assert float(sum(gparams.delta_su_perp).abs().max().item()) < 1e-6
-    for du in gparams.delta_su_perp:
-        assert abs(float(du.mean().item())) < 1e-6
+def test_diagonal_fisher_tr_roco_projection_and_rollback_gate() -> None:
+    torch.manual_seed(44)
+    # 1. RoCo projection annihilates router Jacobian component to machine precision.
+    j_router = torch.randn((8, 64), dtype=torch.float32)
+    g_raw = torch.randn((64,), dtype=torch.float32)
+    g_proj = apply_roco_projection(g_raw, j_router)
+    assert float((j_router @ g_proj).abs().max().item()) < 1e-5
+    assert float(torch.linalg.norm(g_proj).item()) > 0.1
 
-    # delta_vo_minus changes V and O inversely -> product v_sv * o_su stays exact 1.0.
-    mat = gparams.materialize(
-        torch.ones(16), [torch.ones(16)] * 3, torch.ones(32), torch.ones(32), torch.ones(16), torch.ones(16)
-    )
-    assert float((mat["v_sv"] * mat["o_su"] - 1.0).abs().max().item()) < 1e-6
-
-    # ProgressiveGGNLBFGS converges cleanly on a toy quantized scale alignment problem.
+    # 2. DiagonalFisherTrustRegion reduces KL, enforces trust radius, and stores exact FP16 values.
     x = torch.randn((16, 16))
-    w_true = torch.randn((16, 32))
-    target_logits = x @ w_true
-    scale = torch.nn.Parameter(torch.full((32,), 0.7))
-    ggn = estimate_mc_ggn_diag(lambda: (x @ w_true) * scale, [scale], n_samples=4, seed=1)
-    assert float(ggn[0].min().item()) >= 0.0
+    w = torch.randn((16, 32)) * 0.4
+    target_logits = x @ w
+    svh = torch.nn.Parameter(torch.full((32,), 0.75))
+    opt = DiagonalFisherTrustRegion([svh], damp=5e-3, tr_radius=0.03, ste_fp16_round=True)
 
-    opt = ProgressiveGGNLBFGS([scale], ggn, history=6, damping=1e-2, l2_anchor=1e-4)
     p_t = F.softmax(target_logits, dim=-1)
     lp_t = F.log_softmax(target_logits, dim=-1)
-
-    def _closure() -> torch.Tensor:
-        lp_s = F.log_softmax((x @ w_true) * scale, dim=-1)
-        return (p_t * (lp_t - lp_s)).sum(dim=-1).mean()
-
-    loss0 = float(_closure().item())
-    loss_last = loss0
-    for _ in range(6):
-        loss_last = opt.step(_closure)
-    assert loss_last < loss0 * 0.25
-
-    # Auxiliary losses & PV-EXL3 trust-region check.
-    assert float(rmsnorm_hidden_loss(x * 1.2, x).item()) > 0.0
-    assert float(dense_moe_router_kl(target_logits * 0.9, target_logits).item()) >= 0.0
-    kv_q = fake_kv_group32_ste(torch.randn((4, 32), requires_grad=True), bits=4)
-    kv_q.sum().backward()
-
-    q0 = torch.randn((16, 16))
-    g_rot = torch.randn((16, 16))
-    hi = torch.eye(16) * 2.0
-    ho = torch.eye(16) * 1.5
-    assert pv_exl3_rank_score(g_rot, hi, ho) > 0.0
-    w_tgt = pv_exl3_newton_target(q0, g_rot, hi, ho, eta=10.0, trust_rho=0.10)
-    assert float(torch.linalg.norm(w_tgt - q0) / torch.linalg.norm(q0)) <= 0.1001
-
-    # DFlash-2 draft polish loss decreases when draft logits match target logits.
-    t_blk = torch.randn((2, 4, 64))
-    p_blk = pack_dual_tau_teacher(t_blk, top_k=16)
-    l_bad = draft_polish_loss(torch.zeros_like(t_blk), p_blk["topk_ids"], p_blk["topk_logprobs_t1"], p_blk["tail_logprob_t1"])
-    l_good = draft_polish_loss(t_blk, p_blk["topk_ids"], p_blk["topk_logprobs_t1"], p_blk["tail_logprob_t1"])
-    assert float(l_good.item()) < 1e-3 and float(l_good.item()) < float(l_bad.item())
-
-
-def test_tvq_exl3_ste_micro_chunk_moe_qsa_mtp_and_fp16_selector() -> None:
-    torch.manual_seed(23)
-    # TVQEXL3LatentLinear reduces nonlinear block MSE via STE + scheduled trellis snap.
-    x = torch.randn((16, 128), dtype=torch.float32)
-    w_true = torch.randn((128, 128), dtype=torch.float32) * 0.25
-    su0 = torch.ones((128,), dtype=torch.float32)
-    sv0 = torch.ones((128,), dtype=torch.float32)
-    y_target = F.silu(fwht_128(fwht_128(x * su0) @ w_true) * sv0)
-
-    def _snap_2bit(mat: torch.Tensor) -> torch.Tensor:
-        step = 0.2
-        return torch.round(mat / step).clamp(-2.0, 2.0) * step
-
-    w_init = w_true + 0.25 * torch.randn_like(w_true)
-    tvq = TVQEXL3LatentLinear(w_init, su0, sv0, _snap_2bit, update_interval=4, block_size=128)
-    loss0 = float(F.mse_loss(F.silu(tvq(x)), y_target).item())
-    opt = torch.optim.Adam(tvq.parameters(), lr=5e-2)
-    snaps = 0
-    for _ in range(16):
+    loss0 = float((p_t * (lp_t - F.log_softmax((x @ w) * svh, dim=-1))).sum(dim=-1).mean().item())
+    for _ in range(15):
         opt.zero_grad()
-        loss = F.mse_loss(F.silu(tvq(x)), y_target)
+        prev = svh.detach().clone()
+        loss = (p_t * (lp_t - F.log_softmax((x @ w) * svh, dim=-1))).sum(dim=-1).mean()
         loss.backward()
         opt.step()
-        if tvq.maybe_snap():
-            snaps += 1
-    assert snaps == 4
-    loss1 = float(F.mse_loss(F.silu(tvq(x)), y_target).item())
-    assert loss1 < loss0 * 0.50
+        # Verify exact FP16 representability and trust-region bound.
+        assert torch.equal(svh.detach(), svh.detach().half().float())
+        step_rel = float(torch.linalg.norm(svh.detach() - prev).item()) / max(float(torch.linalg.norm(prev).item()), 1e-6)
+        assert step_rel <= 0.035
 
-    # micro_chunked_moe_forward matches brute-force MoE forward to <1e-6 and backprops expert_gains.
-    n_exp, d_m = 6, 16
-    xm = torch.randn((8, d_m), dtype=torch.float32)
-    exp_w = [torch.randn((d_m, d_m), dtype=torch.float32) * 0.3 for _ in range(n_exp)]
-    topk_idx = torch.tensor([[0, 3], [1, 5], [2, 3], [0, 4], [1, 2], [4, 5], [0, 1], [3, 5]], dtype=torch.long)
-    topk_w = F.softmax(torch.randn((8, 2), dtype=torch.float32), dim=-1)
-    gains = torch.nn.Parameter(torch.linspace(0.8, 1.3, n_exp))
+    loss1 = float((p_t * (lp_t - F.log_softmax((x @ w) * svh, dim=-1))).sum(dim=-1).mean().item())
+    assert loss1 < loss0 * 0.4
 
-    y_chunk = micro_chunked_moe_forward(
-        xm,
-        topk_idx,
-        topk_w,
-        lambda eid, xe: xe @ exp_w[eid],
-        expert_gains=gains,
-        chunk_experts=2,
-    )
-    y_ref = torch.zeros_like(xm)
-    for t in range(8):
-        for s in range(2):
-            eid = int(topk_idx[t, s].item())
-            y_ref[t] = y_ref[t] + topk_w[t, s] * gains[eid] * (xm[t] @ exp_w[eid])
-    assert float((y_chunk - y_ref).abs().max().item()) < 1e-6
-    y_chunk.pow(2).mean().backward()
-    assert gains.grad is not None and float(gains.grad.abs().sum().item()) > 0.0
+    # 3. Held-out Mean + Med + p99 rollback gate.
+    before = {"mean": 0.020, "med": 0.008, "p99": 0.100}
+    ok, msg = evaluate_polish_rollback(before, {"mean": 0.017, "med": 0.007, "p99": 0.102})
+    assert ok is True and "accepted" in msg
 
-    # QSA indexer KL, MTP polish loss, and FP16 parameter selector.
-    idx_t = torch.randn((4, 32))
-    assert float(qsa_indexer_kl_loss(idx_t, idx_t).item()) < 1e-6
-    assert float(qsa_indexer_kl_loss(idx_t * 0.5, idx_t).item()) > 1e-3
+    ok_p99, msg_p99 = evaluate_polish_rollback(before, {"mean": 0.017, "med": 0.007, "p99": 0.105}, max_p99_regress=0.03)
+    assert ok_p99 is False and "p99" in msg_p99
 
-    t_mtp = torch.randn((4, 3, 64))
-    p_mtp = pack_dual_tau_teacher(t_mtp, top_k=16)
-    m_good = mtp_polish_loss(t_mtp, p_mtp["topk_ids"], p_mtp["topk_logprobs_t1"], p_mtp["tail_logprob_t1"])
-    m_bad = mtp_polish_loss(torch.zeros_like(t_mtp), p_mtp["topk_ids"], p_mtp["topk_logprobs_t1"], p_mtp["tail_logprob_t1"])
-    assert float(m_good.item()) < 1e-3 and float(m_good.item()) < float(m_bad.item())
+    ok_med, msg_med = evaluate_polish_rollback(before, {"mean": 0.018, "med": 0.009, "p99": 0.095})
+    assert ok_med is False and "median" in msg_med
 
-    names = [
-        "model.layers.0.attention_connection.weight",
-        "model.layers.0.mixer.A_log",
-        "model.layers.0.mixer.dt_bias",
-        "model.layers.0.mlp.gate.weight",
-        "model.layers.0.mlp.experts.0.w1.trellis",
-        "model.layers.0.mlp.experts.0.w1.suh",
-    ]
-    picked = select_fp16_polish_param_names(names)
-    assert picked == names[:4]
-
-    # SignSGD-TVQ sliding window (exact w_lat = w_q warm start + best-snap rollback).
-    from honkquant.polish import (
-        cald_on_policy_loss,
-        dual_temp_fkl_ghost_loss,
-        run_sign_sgd_tvq_window,
-    )
-
-    x_tvq = torch.randn((16, 128), dtype=torch.float32)
-    w_true = torch.randn((128, 128), dtype=torch.float32) * 0.2
-    y_true = x_tvq @ w_true
-
-    def _snap(wt: torch.Tensor) -> torch.Tensor:
-        return torch.round(wt * 8.0) / 8.0
-
-    tvq_mod = TVQEXL3LatentLinear(
-        w_true + 0.15 * torch.randn_like(w_true),
-        torch.ones(128),
-        torch.ones(128),
-        _snap,
-        update_interval=8,
-    )
-    assert torch.allclose(tvq_mod.w_lat.detach(), tvq_mod.w_q)
-    l0, l1 = run_sign_sgd_tvq_window(
-        [tvq_mod],
-        lambda: F.mse_loss(tvq_mod(x_tvq), y_true),
-        steps=24,
-        lr_w=1e-2,
-        lr_scale=3e-3,
-        proximal=5e-3,
-    )
-    assert l1 <= l0
-
-    # DualTemp(1+2) FKL + Ghost-Token Top-128 and DistiLLM-2 CALD on-policy losses.
-    lt = torch.randn((8, 256), dtype=torch.float32)
-    ls_same = lt.clone().requires_grad_(True)
-    assert float(dual_temp_fkl_ghost_loss(ls_same, lt, top_k=64).item()) < 1e-6
-    ls_diff = (lt * 0.7 + 0.2 * torch.randn_like(lt)).requires_grad_(True)
-    dt_loss = dual_temp_fkl_ghost_loss(ls_diff, lt, top_k=64)
-    assert float(dt_loss.item()) > 1e-3
-    dt_loss.backward()
-    assert ls_diff.grad is not None and bool(torch.isfinite(ls_diff.grad).all())
-
-    assert float(cald_on_policy_loss(lt, lt, lt, lt, skew_alpha=0.1).item()) < 1e-6
-    ls_tgo = (lt + 0.3 * torch.randn_like(lt)).requires_grad_(True)
-    ls_sgo = (lt - 0.3 * torch.randn_like(lt)).requires_grad_(True)
-    c_loss = cald_on_policy_loss(ls_tgo, lt, ls_sgo, lt, skew_alpha=0.1)
-    assert float(c_loss.item()) > 1e-3
-    c_loss.backward()
-    assert ls_tgo.grad is not None and ls_sgo.grad is not None
+    ok_nan, _ = evaluate_polish_rollback(before, {"mean": float("nan"), "med": 0.007, "p99": 0.095})
+    assert ok_nan is False
 
 
+def test_verify_super_weight_tempquant_divergence64_and_loop_detector() -> None:
+    torch.manual_seed(45)
+    # 1. Super-weight preservation gate.
+    w_ref = torch.randn((128, 128), dtype=torch.float32)
+    w_ref[7, 13] = 25.0  # super-weight outlier
+    w_good = w_ref + 0.01 * torch.randn_like(w_ref)
+    res_good = check_super_weight_preservation(w_ref, w_good)
+    assert res_good["passed"] is True
+    assert res_good["r"] >= 0.99
+    assert res_good["j50"] >= 0.90
+    assert res_good["delta_1"] <= 0.15
+
+    w_clipped = w_good.clone()
+    w_clipped[7, 13] = 15.0  # 40% error on #1 super-weight
+    res_bad = check_super_weight_preservation(w_ref, w_clipped)
+    assert res_bad["passed"] is False
+    assert any("delta_1" in v for v in res_bad["violations"])
+
+    # 2. Global TempQuant recovers shifted temperature scale and reduces FKL.
+    u_cal = torch.randn((32, 128), dtype=torch.float32) * 2.5
+    z_cal = 0.65 * u_cal + 0.05 * torch.randn_like(u_cal)
+    tau_opt, rho_opt = fit_global_tempquant(u_cal, z_cal, tau_req=0.6, rho_req=0.95)
+    assert abs(tau_opt - 0.6 * 0.65) < 0.08
+    assert 0.50 <= rho_opt <= 1.0
+
+    table = compute_tempquant_table(u_cal, z_cal)
+    assert set(table.keys()) == {"t0.6_p0.95", "t1.0_p0.95"}
+    for entry in table.values():
+        assert entry["fkl_after"] < entry["fkl_before"]
+        assert entry["fkl_reduction_pct"] > 20.0
+
+    # 3. Divergence-64 and reasoning loop detection.
+    t_seq = list(range(100, 164))
+    q_exact = list(t_seq)
+    q_div40 = list(t_seq)
+    q_div40[40] = 999
+    div_exact = compute_divergence_64(t_seq, q_exact)
+    assert div_exact["first_divergence_idx"] == 64.0
+    assert div_exact["exact_match_32"] == 1.0
+    assert div_exact["exact_match_64"] == 1.0
+
+    div_40 = compute_divergence_64(t_seq, q_div40)
+    assert div_40["first_divergence_idx"] == 40.0
+    assert div_40["exact_match_32"] == 1.0
+    assert div_40["exact_match_64"] == 0.0
+
+    assert detect_reasoning_loop(list(range(64)), ngram=8, min_repeats=3) is False
+    loop_seq = [1, 2, 3, 4, 5, 6, 7, 8] * 4
+    assert detect_reasoning_loop(loop_seq, ngram=8, min_repeats=3) is True

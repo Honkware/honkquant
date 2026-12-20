@@ -1,73 +1,157 @@
-"""Tests for deterministic stock exllamav3 v1.7.5 CUDA Viterbi FP16 min-cost shift patcher and Rollout@32."""
+"""Tests for PACK_LLAMA_VITERBI_V2 deterministic CUDA header patcher and verifier."""
 
 from __future__ import annotations
 
 import shutil
 from pathlib import Path
 
-from honkquant.cuda_patch import patch_exl3_viterbi_min_shift
-from honkquant.verify import score_unseen_rollout_agreement
+import pytest
+
+from pack_llama.cuda_patch import (
+    CURVATURE_MARKER,
+    PATCH_MARKER,
+    patch_exllamav3_cuda,
+    verify_cuda_patch,
+)
+
+_SYNTHETIC_GROUPED = """    enum Stage { cost_only, fixed_start, trace };
+    auto advance = [&](Stage mode, int begin, int end, int roll, int pre_state)
+    {
+        const bool track_branch = mode != cost_only;
+        #pragma unroll 1
+        for (int i = begin; i < end; ++i)
+        {
+            const int ri = i ^ roll;
+                    half2 base = __half2half2(old[pred]);
+                        half2 d = __hsub2(values[g][c][j], w);
+                    if constexpr (K <= 4)
+                    {
+                        static_assert(lanes == 1 && 2 * V * groups * K <= 32);
+                        constexpr int mask = (1 << K) - 1;
+                        word |= ((lo[j] & mask) | ((hi[j] & mask) << K)) << (2 * (g * V + j) * K);
+                        if constexpr (K == 1) pending[g] = pair;
+                        else reinterpret_cast<uint32_t*>(next + out)[j] = pair;
+                    }
+                    else if (lane == j % lanes)
+                    {
+                        reinterpret_cast<uint32_t*>(next + out)[j] = pair;
+                        if (write_history)
+                            reinterpret_cast<uint16_t*>(history + ri * edges + out)[j] =
+                                (lo[j] & 255) | ((hi[j] & 255) << 8);
+                    }
+            __syncthreads();
+        }
+    };
+"""
+
+_SYNTHETIC_FRAC_OPT = """template <int KIN, int KOUT, int V, bool TRACE>
+__device__ __forceinline__ uint32_t qt_frac_opt_transition(
+    half2 x, const half* __restrict__ costs, half* __restrict__ next, const half2 (&values)[32])
+{
+            half2 old = __half2half2(costs[(b * edges + edge) >> KIN]);
+                half2 d = __hsub2(values[(b * groups + g) * V + j], x);
+            reinterpret_cast<uint32_t*>(next + edge)[j] = pair;
+}
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        const int start = pass ? (int) shared[0] : 0;
+        #pragma unroll 2
+        for (int i = 0; i < 256; ++i)
+        {
+            const int r = i ^ (pass ? 0 : 128);
+            half2 x = __half2half2(__float2half_rn(in[base + r]));
+            if (pass || i >= 128)
+                history[r * NT + t] = (i & 1)
+                    ? qt_frac_opt_transition<K + 1, K, V, true>(x, narrow, wide, values)
+                    : qt_frac_opt_transition<K, K + 1, V, true>(x, wide, narrow, values);
+            else if (i & 1)
+                qt_frac_opt_transition<K + 1, K, V, false>(x, narrow, wide, values);
+            else
+                qt_frac_opt_transition<K, K + 1, V, false>(x, wide, narrow, values);
+            __syncthreads();
+        }
+    }
+"""
+
+_SYNTHETIC_KERNEL = """    auto argmin_cost = [&]()
+    {
+        return best >= 0x7c000000u ? 0 : (int) (((rank & 31) << 10) | v);
+    };
+"""
+
+_SYNTHETIC_OPTIMIZED = """    auto argmin_cost = [&]()
+    {
+        return best >= 0x7c000000u ? 0 : (int)(((rank & 31) << 10) | v);
+    };
+"""
 
 
-def test_viterbi_cuda_patcher_applies_cleanly_and_is_idempotent(tmp_path: Path) -> None:
-    grouped_src = Path("/tmp/quantize_tiles_grouped.cuh")
-    frac_src = Path("/tmp/quantize_tiles_frac_opt.cuh")
-    if grouped_src.exists() and frac_src.exists():
-        shutil.copy2(grouped_src, tmp_path / "quantize_tiles_grouped.cuh")
-        shutil.copy2(frac_src, tmp_path / "quantize_tiles_frac_opt.cuh")
-    else:
-        # Minimal synthetic fixture mirroring stock exllamav3 v1.7.5 anchors when /tmp cache is absent.
-        (tmp_path / "quantize_tiles_grouped.cuh").write_text(
-            "    enum Stage { cost_only, fixed_start, trace };\n"
-            "    auto advance = [&](Stage mode, int begin, int end, int roll, int pre_state)\n"
-            "    {\n"
-            "        const bool track_branch = mode != cost_only;\n"
-            "        #pragma unroll 1\n"
-            "        for (int i = begin; i < end; ++i)\n"
-            "        {\n"
-            "            const int ri = i ^ roll;\n"
-            "                    half2 base = __half2half2(old[pred]);\n"
-            "                    if constexpr (K <= 4)\n"
-            "                    {\n"
-            "                        static_assert(lanes == 1 && 2 * V * groups * K <= 32);\n"
-            "                        constexpr int mask = (1 << K) - 1;\n"
-            "                        word |= ((lo[j] & mask) | ((hi[j] & mask) << K)) << (2 * (g * V + j) * K);\n"
-            "                        if constexpr (K == 1) pending[g] = pair;\n"
-            "                        else reinterpret_cast<uint32_t*>(next + out)[j] = pair;\n"
-            "                    }\n"
-            "                    else if (lane == j % lanes)\n"
-            "                    {\n"
-            "                        reinterpret_cast<uint32_t*>(next + out)[j] = pair;\n"
-            "                        if (write_history)\n"
-            "                            reinterpret_cast<uint16_t*>(history + ri * edges + out)[j] =\n"
-            "                                (lo[j] & 255) | ((hi[j] & 255) << 8);\n"
-            "                    }\n"
-            "            __syncthreads();\n"
-            "        }\n"
-            "    };\n",
-            encoding="utf-8",
-        )
+def _populate_headers(dst: Path) -> None:
+    real_files = [
+        "quantize_tiles_grouped.cuh",
+        "quantize_tiles_frac_opt.cuh",
+        "quantize_tiles_kernel.cuh",
+        "quantize_tiles_optimized.cuh",
+        "quantize_tiles_frac_kernel.cuh",
+    ]
+    copied = 0
+    for fname in real_files:
+        src = Path("/tmp") / fname
+        if src.exists():
+            shutil.copy2(src, dst / fname)
+            copied += 1
+    if copied == 0:
+        (dst / "quantize_tiles_grouped.cuh").write_text(_SYNTHETIC_GROUPED, encoding="utf-8")
+        (dst / "quantize_tiles_frac_opt.cuh").write_text(_SYNTHETIC_FRAC_OPT, encoding="utf-8")
+        (dst / "quantize_tiles_kernel.cuh").write_text(_SYNTHETIC_KERNEL, encoding="utf-8")
+        (dst / "quantize_tiles_optimized.cuh").write_text(_SYNTHETIC_OPTIMIZED, encoding="utf-8")
+        (dst / "quantize_tiles_frac_kernel.cuh").write_text(_SYNTHETIC_KERNEL, encoding="utf-8")
 
-    res1 = patch_exl3_viterbi_min_shift(tmp_path)
+
+def test_patch_exllamav3_cuda_applies_cleanly_and_is_idempotent(tmp_path: Path) -> None:
+    _populate_headers(tmp_path)
+
+    before = verify_cuda_patch(tmp_path)
+    assert before and not any(before.values())
+
+    res1 = patch_exllamav3_cuda(tmp_path)
     assert res1["quantize_tiles_grouped.cuh"] == "patched"
-    patched_txt = (tmp_path / "quantize_tiles_grouped.cuh").read_text(encoding="utf-8")
-    assert "HONKQUANT_FP16_MIN_SHIFT_V1" in patched_txt
-    assert "__hsub(hq_old, hq_shift)" in patched_txt
+    assert res1["quantize_tiles_frac_opt.cuh"] == "patched"
+    assert res1["quantize_tiles_kernel.cuh"] == "patched"
+    assert res1["quantize_tiles_optimized.cuh"] == "patched"
+    assert res1["quantize_tiles_frac_kernel.cuh"] == "patched"
 
-    res2 = patch_exl3_viterbi_min_shift(tmp_path)
-    assert res2["quantize_tiles_grouped.cuh"] == "already_patched"
-    if "quantize_tiles_frac_opt.cuh" in res1:
-        assert res1["quantize_tiles_frac_opt.cuh"] == "patched"
-        assert res2["quantize_tiles_frac_opt.cuh"] == "already_patched"
+    after = verify_cuda_patch(tmp_path)
+    assert all(after.values())
+
+    grouped_txt = (tmp_path / "quantize_tiles_grouped.cuh").read_text(encoding="utf-8")
+    assert PATCH_MARKER in grouped_txt
+    assert "__hsub(pl_old, pl_shift)" in grouped_txt
+
+    kernel_txt = (tmp_path / "quantize_tiles_kernel.cuh").read_text(encoding="utf-8")
+    assert "pl_edge >= edges ? (edges - 1) : pl_edge" in kernel_txt
+
+    res2 = patch_exllamav3_cuda(tmp_path)
+    assert all(v == "already_patched" for v in res2.values())
+    assert (tmp_path / "quantize_tiles_grouped.cuh").read_text(encoding="utf-8") == grouped_txt
 
 
-def test_score_unseen_rollout_agreement_matches_horizon_and_loops() -> None:
-    ref = [list(range(32)), list(range(100, 132))]
-    # Prompt 0 matches all 32 tokens; Prompt 1 matches first 16 then diverges into a loop.
-    loop_tail = [7, 8, 9, 10, 11, 12, 13, 14] * 3
-    quant = [list(range(32)), list(range(100, 116)) + loop_tail]
-    res = score_unseen_rollout_agreement(ref, quant, horizon=32)
-    assert abs(res["rollout_exact_match"] - 0.5) < 1e-12
-    assert abs(res["rollout_mean_prefix"] - 24.0) < 1e-12
-    assert abs(res["rollout_token_agree"] - 48.0 / 64.0) < 1e-12
-    assert abs(res["rollout_loop_rate"] - 0.5) < 1e-12
+def test_patch_exllamav3_cuda_optional_2sided_weights(tmp_path: Path) -> None:
+    _populate_headers(tmp_path)
+
+    res = patch_exllamav3_cuda(tmp_path, use_2sided_weights=True)
+    assert res["quantize_tiles_grouped.cuh"] == "patched"
+    assert res["quantize_tiles_frac_opt.cuh"] == "patched"
+
+    verified = verify_cuda_patch(tmp_path, require_2sided_weights=True)
+    assert all(verified.values())
+
+    grouped_txt = (tmp_path / "quantize_tiles_grouped.cuh").read_text(encoding="utf-8")
+    assert CURVATURE_MARKER in grouped_txt
+
+
+def test_patch_and_verify_raise_on_empty_dir(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        patch_exllamav3_cuda(tmp_path)
+    with pytest.raises(FileNotFoundError):
+        verify_cuda_patch(tmp_path)
