@@ -14,8 +14,11 @@ import torch
 
 from .specs import ModelTopology
 
-METHOD_ID = "honkquant_v1"
+METHOD_ID = "pack_llama_v2"
+LEGACY_METHOD_IDS: frozenset[str] = frozenset({"honkquant_v1"})
+SUPPORTED_METHOD_IDS: frozenset[str] = frozenset({METHOD_ID, *LEGACY_METHOD_IDS})
 CODEBOOK_LOCK = "mul1"
+GLIMMER_EOS_TOKEN_ID = 200008
 # Exact std of the 65,536-state mul1 Irwin-Hall codebook (stock quantize.py uses 3inst's 1.24371).
 MUL1_CODEBOOK_STD = 1.00031
 VALID_EXL3_BITS: tuple[float, ...] = (1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0, 16.0)
@@ -293,6 +296,31 @@ def _infer_exl3_bits(trellis_shape: list[int]) -> float:
     return round(trellis_shape[2] / 16.0, 2)
 
 
+def check_glimmer_eos(config: dict[str, Any]) -> bool:
+    """Verify that a Glimmer config includes required EOS token id 200008."""
+    eos = config.get("eos_token_id")
+    if isinstance(eos, int):
+        return eos == GLIMMER_EOS_TOKEN_ID
+    if isinstance(eos, (list, tuple)):
+        return GLIMMER_EOS_TOKEN_ID in eos
+    return False
+
+
+def _is_glimmer_checkpoint(root: Path, topo: ModelTopology | None) -> bool:
+    if topo is not None and "glimmer" in topo.arch.lower():
+        return True
+    cfg_path = root / "config.json"
+    if not cfg_path.exists():
+        return False
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    mtype = str(raw.get("model_type", "")).lower()
+    archs = " ".join(str(a).lower() for a in (raw.get("architectures") or []))
+    return "glimmer" in mtype or "glimmer" in archs
+
+
 def validate_export_contract(
     out_dir: Path | str,
     topo: ModelTopology | None = None,
@@ -309,9 +337,11 @@ def validate_export_contract(
             errors.append("missing quantization_config.json")
         else:
             qcfg = json.loads(qcfg_path.read_text(encoding="utf-8"))
-            if qcfg.get("honkquant_method") != METHOD_ID:
+            method_tag = qcfg.get("pack_llama_method") or qcfg.get("honkquant_method")
+            if method_tag not in SUPPORTED_METHOD_IDS:
                 errors.append(
-                    f"quantization_config.json honkquant_method={qcfg.get('honkquant_method')!r}, expected {METHOD_ID!r}"
+                    f"quantization_config.json method={method_tag!r}, "
+                    f"expected one of {sorted(SUPPORTED_METHOD_IDS)}"
                 )
 
     shards = sorted(root.glob("*.safetensors"))
@@ -376,7 +406,7 @@ def validate_export_contract(
         if "suh" not in info or "svh" not in info:
             errors.append(f"{prefix}: missing suh or svh tensor alongside trellis")
 
-    # Verify fused sibling parity: (k_proj, v_proj), (gate_proj, up_proj), and MoE expert groups.
+    # Verify fused sibling parity: (k_proj, v_proj), (gate_proj, up_proj), (w1, w3), and MoE expert groups.
     layer_groups: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
     for prefix, info in modules.items():
         if "trellis" not in info or "ngram_embedding" in prefix:
@@ -388,6 +418,7 @@ def validate_export_contract(
         for a, b in (
             ("k_proj", "v_proj"),
             ("gate_proj", "up_proj"),
+            ("w1", "w3"),
             ("in_proj_qkv", "in_proj_z"),
         ):
             if (
@@ -397,6 +428,18 @@ def validate_export_contract(
                 and leaves[a].get("codebook") != leaves[b].get("codebook")
             ):
                 errors.append(f"{parent}.{a}/{b}: codebook mismatch breaks MultiLinear fusion")
+
+        # Hard K_gate == K_up lockstep constraint (exllamav3 MultiLinear / Issue #502).
+        for g_leaf, u_leaf in (("gate_proj", "up_proj"), ("w1", "w3")):
+            if (
+                g_leaf in leaves
+                and u_leaf in leaves
+                and leaves[g_leaf].get("bits") != leaves[u_leaf].get("bits")
+            ):
+                errors.append(
+                    f"{parent}.{g_leaf}/{u_leaf}: K_gate ({leaves[g_leaf].get('bits')}) != "
+                    f"K_up ({leaves[u_leaf].get('bits')}) violates MultiLinear lockstep (Issue #502)"
+                )
 
         # GDP3 / GatedDeltaNet split fusion requires {q_proj, k_proj, v_proj, o_gate_proj} to share identical EXL3 K.
         if "o_gate_proj" in leaves:
@@ -415,7 +458,7 @@ def validate_export_contract(
                     f"{down_fp}: FP16 down_proj paired with EXL3 gate/up crashes stock BC_GatedMLP (use 8-bit EXL3)"
                 )
 
-        # QSA/DSA index_qk_proj double-trap: FP16 disables BC_Attention CUDA graphs; <6-bit collapses sparse selection;
+        # QSA/DSA index_qk_proj double-trap: FP16 disables BC_Attention CUDA graphs; K != 8 risks sparse collapse;
         # and stock attn.py:554 multi_qkv_bc fuses {q_proj, k_proj, v_proj, indexer.index_qk_proj} when bitrates match.
         for idx_fp in (f"{parent}.index_qk_proj.weight", f"{parent}.indexer.index_qk_proj.weight"):
             if idx_fp in all_meta and any(k in leaves for k in ("q_proj", "k_proj", "v_proj", "o_proj")):
@@ -425,9 +468,9 @@ def validate_export_contract(
         idx_leaf = leaves.get("index_qk_proj") or layer_groups.get(f"{parent}.indexer", {}).get("index_qk_proj")
         if idx_leaf is not None and not parent.startswith("mtp."):
             idx_bits = idx_leaf.get("bits", 0.0)
-            if idx_bits < 6.0:
+            if idx_bits != 8.0:
                 errors.append(
-                    f"{parent}.index_qk_proj: quantized at {idx_bits} bpw (< 6.0 risks sparse-indexer collapse; pin to 8-bit EXL3)"
+                    f"{parent}.index_qk_proj: quantized at {idx_bits} bpw (must be K=8 EXL3 to prevent sparse-indexer collapse)"
                 )
             if all(k in leaves for k in ("q_proj", "k_proj", "v_proj")):
                 qkv_bits = {leaves[k].get("bits") for k in ("q_proj", "k_proj", "v_proj")}
@@ -475,6 +518,28 @@ def validate_export_contract(
         qcfg = json.loads(qcfg_path.read_text(encoding="utf-8"))
         if qcfg.get("spinquant_r1_applied"):
             errors.append("spinquant_r1_applied=True on DFlash-2 target breaks stock DFlash-2 drafter taps")
+
+    # Enforce Glimmer EOS 200008 when checkpoint config or topology identifies Glimmer.
+    if _is_glimmer_checkpoint(root, topo):
+        checked_any = False
+        eos_ok = False
+        for fname in ("generation_config.json", "config.json"):
+            fpath = root / fname
+            if fpath.exists():
+                checked_any = True
+                data = json.loads(fpath.read_text(encoding="utf-8"))
+                if "eos_token_id" in data:
+                    if check_glimmer_eos(data):
+                        eos_ok = True
+                    else:
+                        errors.append(
+                            f"{fname}: Glimmer checkpoint missing required EOS token id {GLIMMER_EOS_TOKEN_ID} "
+                            f"(got {data.get('eos_token_id')!r})"
+                        )
+        if checked_any and not eos_ok and not any("EOS token id" in e for e in errors):
+            errors.append(
+                f"Glimmer checkpoint missing required eos_token_id={GLIMMER_EOS_TOKEN_ID} in config.json/generation_config.json"
+            )
 
     return errors
 

@@ -85,7 +85,7 @@ def _read_numa_node(pci_bdf: str) -> int:
 
 
 def probe_host(work_dir: Path | str = ".") -> HostProfile:
-    """Query local NVIDIA GPUs, NUMA affinity, host RAM, /dev/shm, Mojo, and Xet availability."""
+    """Query local NVIDIA GPUs, NUMA affinity, host RAM, /dev/shm, and Xet availability."""
     gpus: list[GpuInfo] = []
     smi = shutil.which("nvidia-smi")
     if smi:
@@ -148,14 +148,12 @@ def probe_host(work_dir: Path | str = ".") -> HostProfile:
         target = target.parent
     disk_free_gb = round(shutil.disk_usage(target).free / (1024.0 ** 3), 2)
 
-    has_mojo = bool(shutil.which("mojo")) or importlib.util.find_spec("max") is not None
     has_xet = importlib.util.find_spec("hf_xet") is not None
     return HostProfile(
         gpus=tuple(gpus),
         ram_gb=ram_gb,
         shm_free_gb=shm_free_gb,
         disk_free_gb=disk_free_gb,
-        has_mojo=has_mojo,
         has_xet=has_xet,
     )
 
@@ -181,7 +179,7 @@ def build_ladder_tasks(
     max_gpus_per_rung: int = 2,
 ) -> tuple[PoolTask, ...]:
     """Create LPT-ordered quant -> polish -> verify -> draft_polish DAG with zero wave barriers."""
-    pbits = polish_bits if polish_bits is not None else {b for b in bits_list if b <= 3.5}
+    pbits = polish_bits if polish_bits is not None else {b for b in bits_list if b <= 3.0}
     tasks: list[PoolTask] = []
     sorted_bits = sorted(bits_list)
     quant_ids: list[str] = []

@@ -1,4 +1,4 @@
-"""Reference-oracle tests for FR1 binary contract, fusion guards, and in-place shard patching."""
+"""Reference-oracle tests for stock exllamav3 contract, provenance, fusion guards, and shard patching."""
 
 from __future__ import annotations
 
@@ -9,10 +9,12 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from honkquant.contract import (
+from pack_llama.contract import (
+    GLIMMER_EOS_TOKEN_ID,
     METHOD_ID,
     allow_global_r1,
     assert_export_contract,
+    check_glimmer_eos,
     inspect_model_topology,
     is_safe_new_bias_key,
     min_cal_seqlen,
@@ -21,7 +23,11 @@ from honkquant.contract import (
 )
 
 
-def _write_minimal_exl3_dir(root: Path, extra_tensors: dict[str, torch.Tensor] | None = None) -> Path:
+def _write_minimal_exl3_dir(
+    root: Path,
+    extra_tensors: dict[str, torch.Tensor] | None = None,
+    qcfg_override: dict | None = None,
+) -> Path:
     tensors: dict[str, torch.Tensor] = {
         "model.layers.0.self_attn.q_proj.trellis": torch.zeros((8, 8, 56), dtype=torch.int16),
         "model.layers.0.self_attn.q_proj.suh": torch.ones((128,), dtype=torch.float16),
@@ -51,11 +57,26 @@ def _write_minimal_exl3_dir(root: Path, extra_tensors: dict[str, torch.Tensor] |
     if extra_tensors:
         tensors.update(extra_tensors)
     save_file(tensors, str(root / "model.safetensors"))
-    (root / "quantization_config.json").write_text(
-        json.dumps({"quant_method": "exl3", "honkquant_method": METHOD_ID}),
-        encoding="utf-8",
-    )
+    qcfg = qcfg_override if qcfg_override is not None else {"quant_method": "exl3", "pack_llama_method": METHOD_ID}
+    (root / "quantization_config.json").write_text(json.dumps(qcfg), encoding="utf-8")
     return root
+
+
+def test_provenance_supports_pack_llama_v2_and_legacy_honkquant_v1(tmp_path: Path) -> None:
+    assert METHOD_ID == "pack_llama_v2"
+
+    # Default pack_llama_v2 write tag passes.
+    _write_minimal_exl3_dir(tmp_path, qcfg_override={"quant_method": "exl3", "pack_llama_method": "pack_llama_v2"})
+    assert validate_export_contract(tmp_path) == []
+
+    # Legacy honkquant_v1 read-compatibility passes.
+    _write_minimal_exl3_dir(tmp_path, qcfg_override={"quant_method": "exl3", "honkquant_method": "honkquant_v1"})
+    assert validate_export_contract(tmp_path) == []
+
+    # Unknown method tag fails provenance check.
+    _write_minimal_exl3_dir(tmp_path, qcfg_override={"quant_method": "exl3", "pack_llama_method": "unknown_v0"})
+    errs = validate_export_contract(tmp_path)
+    assert any("quantization_config.json method=" in e for e in errs)
 
 
 def test_patch_tensor_in_place_preserves_siblings_and_header_cache_base(tmp_path: Path) -> None:
@@ -68,7 +89,6 @@ def test_patch_tensor_in_place_preserves_siblings_and_header_cache_base(tmp_path
     cache: dict = {}
     new_b = torch.full((64,), 3.5, dtype=torch.float16)
     patch_tensor_in_place(shard, "b", new_b, header_cache=cache)
-    # Second patch reuses cached (header, base) and must NOT corrupt header bytes (base != 0).
     new_a = torch.full((32,), -1.25, dtype=torch.float16)
     patch_tensor_in_place(shard, "a", new_a, header_cache=cache)
 
@@ -89,15 +109,16 @@ def test_contract_passes_valid_mul1_checkpoint_with_safe_biases(tmp_path: Path) 
     assert_export_contract(tmp_path)
 
 
-def test_contract_rejects_forbidden_bias_and_non_mul1_codebook(tmp_path: Path) -> None:
+def test_contract_rejects_dense_gate_up_mismatch_forbidden_bias_and_non_mul1(tmp_path: Path) -> None:
     _write_minimal_exl3_dir(
         tmp_path,
         extra_tensors={
             "model.layers.0.self_attn.q_proj.bias": torch.zeros((128,), dtype=torch.float16),
             "model.layers.0.mlp.gate_proj.mcg": torch.tensor([1], dtype=torch.int32),
+            # Dense K_gate (3.0) != K_up (4.0) violates Issue #502 / MultiLinear lockstep.
+            "model.layers.0.mlp.up_proj.trellis": torch.zeros((8, 16, 64), dtype=torch.int16),
         },
     )
-    # Remove mul1 from gate_proj so codebook resolves to mcg.
     raw = load_file(str(tmp_path / "model.safetensors"))
     del raw["model.layers.0.mlp.gate_proj.mul1"]
     save_file(raw, str(tmp_path / "model.safetensors"))
@@ -105,6 +126,7 @@ def test_contract_rejects_forbidden_bias_and_non_mul1_codebook(tmp_path: Path) -
     errs = validate_export_contract(tmp_path)
     assert any("q_proj.bias" in e for e in errs)
     assert any("gate_proj" in e and "mul1" in e for e in errs)
+    assert any("Issue #502" in e for e in errs)
     with pytest.raises(RuntimeError):
         assert_export_contract(tmp_path)
 
@@ -121,7 +143,6 @@ def test_contract_allows_preexisting_base_bias_and_blocks_fp16_down_proj(tmp_pat
         base_bias_keys={"model.layers.0.self_attn.q_proj.bias"},
     ) == []
 
-    # Replace EXL3 down_proj with FP16 weight -> triggers BC_GatedMLP crash guard.
     raw = load_file(str(tmp_path / "model.safetensors"))
     for k in list(raw):
         if "mlp.down_proj." in k:
@@ -132,7 +153,7 @@ def test_contract_allows_preexisting_base_bias_and_blocks_fp16_down_proj(tmp_pat
     assert any("BC_GatedMLP" in e for e in errs)
 
 
-def test_topology_detection_and_dflash2_r1_guard() -> None:
+def test_topology_detection_glimmer_eos_200008_and_dflash2_r1_guard(tmp_path: Path) -> None:
     glimmer_cfg = {
         "architectures": ["MuseGlimmerForCausalLM"],
         "model_type": "glimmer",
@@ -144,6 +165,7 @@ def test_topology_detection_and_dflash2_r1_guard() -> None:
         "num_key_value_heads": 8,
         "head_dim": 128,
         "nope_layer_interval": 4,
+        "eos_token_id": [151645, GLIMMER_EOS_TOKEN_ID],
     }
     topo = inspect_model_topology(glimmer_cfg)
     assert topo.has_dflash2 is True
@@ -151,9 +173,20 @@ def test_topology_detection_and_dflash2_r1_guard() -> None:
     assert len(topo.nope_layers) == 13
     assert is_safe_new_bias_key("model.layers.0.self_attn.o_proj.bias") is True
     assert is_safe_new_bias_key("model.layers.0.mlp.experts.3.down_proj.bias") is False
+    assert check_glimmer_eos(glimmer_cfg) is True
+    assert check_glimmer_eos({"eos_token_id": 151645}) is False
+
+    _write_minimal_exl3_dir(tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps(glimmer_cfg), encoding="utf-8")
+    assert validate_export_contract(tmp_path, topo=topo) == []
+
+    bad_cfg = dict(glimmer_cfg, eos_token_id=151645)
+    (tmp_path / "config.json").write_text(json.dumps(bad_cfg), encoding="utf-8")
+    errs = validate_export_contract(tmp_path, topo=topo)
+    assert any("200008" in e for e in errs)
 
 
-def test_nemochonk_and_qwen4_topology_and_qsa_moe_contract_guards(tmp_path: Path) -> None:
+def test_nemochonk_and_qwen4_topology_and_qsa_k8_moe_contract_guards(tmp_path: Path) -> None:
     nemo_cfg = {
         "dim": 3072,
         "n_layers": 72,
@@ -182,7 +215,7 @@ def test_nemochonk_and_qwen4_topology_and_qsa_moe_contract_guards(tmp_path: Path
     assert topo.activation_fn == "squared_relu"
     assert min_cal_seqlen(topo) == 4096
 
-    # FP16 index_qk_proj and <6-bit index_qk_proj must fail contract; 8-bit must pass.
+    # FP16 index_qk_proj and non-K=8 index_qk_proj must fail contract; K=8 must pass.
     _write_minimal_exl3_dir(
         tmp_path,
         extra_tensors={"model.layers.0.self_attn.index_qk_proj.weight": torch.zeros((128, 128), dtype=torch.float16)},
@@ -193,14 +226,14 @@ def test_nemochonk_and_qwen4_topology_and_qsa_moe_contract_guards(tmp_path: Path
     _write_minimal_exl3_dir(
         tmp_path,
         extra_tensors={
-            "model.layers.0.self_attn.index_qk_proj.trellis": torch.zeros((8, 8, 32), dtype=torch.int16),
+            "model.layers.0.self_attn.index_qk_proj.trellis": torch.zeros((8, 8, 96), dtype=torch.int16),
             "model.layers.0.self_attn.index_qk_proj.suh": torch.ones((128,), dtype=torch.float16),
             "model.layers.0.self_attn.index_qk_proj.svh": torch.ones((128,), dtype=torch.float16),
             "model.layers.0.self_attn.index_qk_proj.mul1": torch.tensor([1], dtype=torch.int32),
         },
     )
-    errs_low = validate_export_contract(tmp_path)
-    assert any("index_qk_proj" in e and "< 6.0" in e for e in errs_low)
+    errs_non_k8 = validate_export_contract(tmp_path)
+    assert any("index_qk_proj" in e and "K=8" in e for e in errs_non_k8)
 
     # Asymmetric MoE K_gate == K_up != K_down must pass; K_gate != K_up must fail.
     _write_minimal_exl3_dir(
@@ -249,5 +282,3 @@ def test_nemochonk_and_qwen4_topology_and_qsa_moe_contract_guards(tmp_path: Path
     save_file(raw, str(tmp_path / "model.safetensors"))
     errs_oob = validate_export_contract(tmp_path)
     assert any("CUDA-graph OOB" in e for e in errs_oob)
-
-

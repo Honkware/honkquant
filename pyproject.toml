@@ -3,9 +3,9 @@ requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
 
 [project]
-name = "honkquant"
-version = "0.1.0"
-description = "Zero-fork NVIDIA-accelerated EXL3 quantization, minimax Auto-SC, PV-EXL3 polish, and self-healing verification"
+name = "pack-llama"
+version = "2.0.0"
+description = "Stock-compatible EXL3 quantization, optimal bit allocation, Kronecker-CoreQ encoding, and verification"
 license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
@@ -19,14 +19,13 @@ dependencies = [
 
 [project.optional-dependencies]
 xet = ["hf-xet>=1.1"]
-mojo = ["modular>=26.0"]
 dev = ["pytest>=8.3", "ruff>=0.8"]
 
 [project.scripts]
-honkquant = "honkquant.cli:main"
+pack-llama = "pack_llama.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/honkquant"]
+packages = ["src/pack_llama"]
 
 [tool.ruff]
 target-version = "py312"

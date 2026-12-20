@@ -1,19 +1,20 @@
-"""Seeded deterministic simulation tests (DST) for FR2 All-GPU pool, Tail-Split, and ShmLayerRing."""
+"""Seeded deterministic simulation tests (DST) for All-GPU pool, Tail-Split, and ShmLayerRing."""
 
 from __future__ import annotations
 
 import random
 from pathlib import Path
 
-from honkquant.pool import (
+from pack_llama.pool import (
     PoolEvent,
     ShmLayerRing,
     build_ladder_tasks,
     init_pool,
     min_gpus_for_layer,
+    probe_host,
     step_pool,
 )
-from honkquant.specs import GpuInfo
+from pack_llama.specs import GpuInfo
 
 
 def _make_gpus(specs: list[tuple[str, float, float]]) -> tuple[GpuInfo, ...]:
@@ -32,10 +33,20 @@ def _assert_pool_invariants(state) -> None:
     assert set(seen) == live, f"GPU leak detected: accounted={set(seen)}, live={live}"
 
 
+def test_probe_host_has_no_mojo_and_ladder_gates_polish_at_3bpw(tmp_path: Path) -> None:
+    profile = probe_host(tmp_path)
+    assert not hasattr(profile, "has_mojo")
+    assert profile.disk_free_gb >= 0.0
+
+    tasks = build_ladder_tasks([2.0, 3.0, 3.5, 4.0], enable_verify=True)
+    polish_ids = {t.task_id for t in tasks if t.stage == "polish"}
+    assert polish_ids == {"polish:2.00", "polish:3.00"}
+
+
 def test_tail_split_donates_freed_gpus_on_8gpu_7rung_ladder() -> None:
     gpus = _make_gpus([("RTX 5090", 32.0, 1.6)] * 8)
     tasks = build_ladder_tasks([2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0], enable_verify=True)
-    state, effects = step_pool(init_pool(gpus, tasks), PoolEvent(kind="tick", now=0.0))
+    state, _ = step_pool(init_pool(gpus, tasks), PoolEvent(kind="tick", now=0.0))
     _assert_pool_invariants(state)
 
     # 8 GPUs on 7 rungs -> 1 GPU immediately boosts the heaviest rung (2.0 bpw).

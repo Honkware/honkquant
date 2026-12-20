@@ -1,14 +1,45 @@
-"""Single source of truth for HonkQuant hardware, topology, planning, and diagnostic schemas."""
+"""Single source of truth for pack-llama hardware, topology, traits, planning, and diagnostic schemas."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import IntFlag
 from pathlib import Path
 from typing import Any, Literal
 
-MethodTag = Literal["honkquant_v1"]
+MethodTag = Literal["pack_llama_v2", "honkquant_v1"]
 AllocMode = Literal["auto", "sc", "flat"]
 PolishMode = Literal["off", "fast", "full", "deep"]
+
+
+class ArchTrait(IntFlag):
+    NONE = 0
+    DENSE_GLOBAL_SLID = 1 << 0
+    SPARSE_MOE = 1 << 1
+    RECURRENT_SSM = 1 << 2
+    MLA_DSA = 1 << 3
+    SPIKY_VIT = 1 << 4
+    SPECULATIVE_HEAD = 1 << 5
+    HAS_ATTN_GATE = 1 << 6
+    HAS_V_NORM = 1 << 7
+    HAS_ONE_PLUS_W = 1 << 8
+    HAS_THINK_TOKENS = 1 << 9
+
+
+@dataclass(frozen=True, slots=True)
+class LayerGeometry:
+    name: str
+    role: str
+    layer_idx: int
+    in_dim: int
+    out_dim: int
+    r_max: float = 1.0
+    block_energy_ratio: float = 1.0
+    diag_ratio: float = 0.0
+    dead_frac: float = 0.0
+    nsds: float = 0.0
+    row_skew: float = 0.0
+    force_bf16: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,7 +60,6 @@ class HostProfile:
     ram_gb: float
     shm_free_gb: float
     disk_free_gb: float
-    has_mojo: bool = False
     has_xet: bool = False
 
     @property
@@ -76,11 +106,15 @@ class ModelTopology:
     has_qsa_indexer: bool = False
     has_mtp: bool = False
     has_vision: bool = False
+    num_vision_layers: int = 0
+    has_think_tokens: bool = False
+    has_one_plus_w: bool = False
     act_limit: float = 0.0
     activation_fn: str = "silu"
     nope_layers: tuple[int, ...] = ()
     sliding_layers: tuple[int, ...] = ()
     partial_rotary_factor: float = 1.0
+    traits: ArchTrait = ArchTrait.NONE
 
     @property
     def is_moe(self) -> bool:
