@@ -358,9 +358,9 @@ def validate_export_contract(
         elif key.endswith(".bias") and key not in known_base_biases and _FORBIDDEN_NEW_BIAS_RE.search(key):
             errors.append(f"{key}: synthesized bias on fused projection disables stock v1.7.5 fast paths")
 
-    # Verify every EXL3 linear uses mul1 and has matching suh/svh.
+    # Verify every EXL3 linear uses mul1 and has matching suh/svh (stock NG8 n-gram PLE shards use trellis-only layout).
     for prefix, info in modules.items():
-        if "trellis" not in info:
+        if "trellis" not in info or "ngram_embedding" in prefix:
             continue
         cb = info.get("codebook", "3inst")
         if cb != CODEBOOK_LOCK:
@@ -371,7 +371,7 @@ def validate_export_contract(
     # Verify fused sibling parity: (k_proj, v_proj), (gate_proj, up_proj), and MoE expert groups.
     layer_groups: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
     for prefix, info in modules.items():
-        if "trellis" not in info:
+        if "trellis" not in info or "ngram_embedding" in prefix:
             continue
         parent, _, leaf = prefix.rpartition(".")
         layer_groups[parent][leaf] = info
@@ -415,7 +415,7 @@ def validate_export_contract(
                     f"{idx_fp}: FP16 index_qk_proj disables stock BC_Attention CUDA graphs on QSA/DSA layers (pin to 8-bit EXL3)"
                 )
         idx_leaf = leaves.get("index_qk_proj") or layer_groups.get(f"{parent}.indexer", {}).get("index_qk_proj")
-        if idx_leaf is not None:
+        if idx_leaf is not None and not parent.startswith("mtp."):
             idx_bits = idx_leaf.get("bits", 0.0)
             if idx_bits < 6.0:
                 errors.append(
