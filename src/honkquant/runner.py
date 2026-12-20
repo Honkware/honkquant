@@ -558,8 +558,9 @@ def build_surgical_launch_recipe(
         w2_b = 2.5 if target_bpw <= 2.55 else 3.0
         if target_bpw <= 2.05:
             w1_b, w2_b = 1.5, 2.0
+        fallback_b = 4.0 if target_bpw <= 2.55 else 5.0
         entries = [
-            ("*", max(3.5, min(6.0, target_bpw + 1.5))),
+            ("*", fallback_b),
             ("*.mixer.q_proj", 6.0),
             ("*.mixer.k_proj", 6.0),
             ("*.mixer.v_proj", 6.0),
