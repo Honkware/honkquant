@@ -352,26 +352,29 @@ def refit_scales_2hess(
     eps: float = 1e-6,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Alternating exact two-sided scale refit solving ((Q^T H_in Q) * H_out) c = diag(Q^T H_in W H_out)."""
-    w64 = w.detach().to(torch.float64)
-    q64 = q.detach().to(torch.float64)
-    hi = h_in.detach().to(torch.float64)
-    k, n = w64.shape
-    ho = torch.eye(n, dtype=torch.float64, device=w64.device) if h_out is None else h_out.detach().to(torch.float64)
+    dt = torch.float32 if w.is_cuda else torch.float64
+    wf = w.detach().to(dt)
+    qf = q.detach().to(dt)
+    hi = h_in.detach().to(dt)
+    k, n = wf.shape
+    ho = torch.eye(n, dtype=dt, device=wf.device) if h_out is None else h_out.detach().to(dt)
 
-    r = torch.ones(k, dtype=torch.float64, device=w64.device)
-    c = torch.ones(n, dtype=torch.float64, device=w64.device)
-    eye_k = torch.eye(k, dtype=torch.float64, device=w64.device)
-    eye_n = torch.eye(n, dtype=torch.float64, device=w64.device)
+    r = torch.ones(k, dtype=dt, device=wf.device)
+    c = torch.ones(n, dtype=dt, device=wf.device)
+    eye_k = torch.eye(k, dtype=dt, device=wf.device)
+    eye_n = torch.eye(n, dtype=dt, device=wf.device)
 
     for _ in range(n_iters):
-        qr = q64 * r.unsqueeze(1)
-        a_c = (qr.T @ hi @ qr) * ho + eps * eye_n
-        b_c = torch.sum((qr.T @ hi @ w64) * ho.T, dim=1)
+        qr = qf * r.unsqueeze(1)
+        qr_hi = qr.T @ hi
+        a_c = (qr_hi @ qr) * ho + eps * eye_n
+        b_c = torch.sum((qr_hi @ wf) * ho.T, dim=1)
         c = pcg_solve(a_c, b_c, x0=c, max_iters=pcg_iters)
 
-        qc = q64 * c.unsqueeze(0)
-        a_r = (qc @ ho @ qc.T) * hi + eps * eye_k
-        b_r = torch.sum((qc @ ho @ w64.T) * hi.T, dim=1)
+        qc = qf * c.unsqueeze(0)
+        qc_ho = qc @ ho
+        a_r = (qc_ho @ qc.T) * hi + eps * eye_k
+        b_r = torch.sum((qc_ho @ wf.T) * hi.T, dim=1)
         r = pcg_solve(a_r, b_r, x0=r, max_iters=pcg_iters)
 
     return r.to(w.dtype), c.to(w.dtype)
@@ -817,28 +820,30 @@ def moe_eb_affinity_hessian(
     Shrinks noisy cold-expert covariance toward h_shared with weight alpha = neff / (neff + prior_mult * d_in),
     eliminating cold-expert overfitting without degrading hot experts.
     """
-    x64 = x.detach().to(torch.float64).reshape(-1, x.shape[-1])
-    hs64 = 0.5 * (h_shared.detach().to(torch.float64) + h_shared.detach().to(torch.float64).T)
-    d_in = x64.shape[1]
-    rw = router_weights.detach().to(torch.float64).reshape(-1).clamp(min=0.0)
+    dt = torch.float32 if x.is_cuda else torch.float64
+    x_flat = x.detach().reshape(-1, x.shape[-1])
+    hs = h_shared.detach().to(dt)
+    hs = 0.5 * (hs + hs.T)
+    d_in = x_flat.shape[1]
+    rw = router_weights.detach().to(dt).reshape(-1).clamp(min=0.0)
     nz = rw > 0.0
     if not bool(nz.any()):
-        return hs64.clone(), 0.0, 0.0
+        return hs.clone(), 0.0, 0.0
 
     rw_nz = rw[nz]
-    x_nz = x64[nz]
+    x_nz = x_flat[nz].to(dt)
     if rw_nz.numel() >= 8 and 0.0 < winsor_q < 1.0:
         cap = float(torch.quantile(rw_nz, winsor_q).item())
         rw_nz = rw_nz.clamp(max=max(cap, eps))
     w = rw_nz * rw_nz
-    w_sum = max(float(w.sum().item()), eps)
-    w_sq_sum = max(float((w * w).sum().item()), eps)
+    w_sum = max(float(w.sum(dtype=torch.float64).item()), eps)
+    w_sq_sum = max(float((w * w).sum(dtype=torch.float64).item()), eps)
     n_eff = (w_sum * w_sum) / w_sq_sum
 
     xw = x_nz * w.sqrt().unsqueeze(-1)
     h_exp = (xw.T @ xw) / w_sum
     alpha = n_eff / (n_eff + max(prior_mult, 0.0) * d_in)
-    h_blend = alpha * h_exp + (1.0 - alpha) * hs64
+    h_blend = alpha * h_exp + (1.0 - alpha) * hs
     return 0.5 * (h_blend + h_blend.T), alpha, n_eff
 
 

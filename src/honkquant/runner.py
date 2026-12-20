@@ -62,6 +62,7 @@ class ConvertConfig:
     enable_fastkron_2hess: bool = False
     enable_ungated_moe_affinity: bool = True
     sigma_reg_out_floor: float = 0.05
+    resume: bool = False
 
 
 def _clamp_slab_scales(scales: torch.Tensor, slab_size: int = 128) -> torch.Tensor:
@@ -318,7 +319,8 @@ def install_honkquant_hooks(
             active_hout["H_out"] = None
             if enable_two_sided_refit and ho is not None and ho.shape[0] == weight.shape[1]:
                 # Fix stock quantize.py:2182 bug: refit_scales ignores H_out and degrades 2-sided MSE +30.6%.
-                r_f, c_f = refit_scales_2hess(weight, weight_q, H, ho.to(weight.device))
+                ho_dev = ho.to(device=weight.device, dtype=weight.dtype)
+                r_f, c_f = refit_scales_2hess(weight, weight_q, H, ho_dev)
                 wq_new = weight_q * r_f.view(-1, 1) * c_f.view(1, -1)
                 su_f = su.reshape(-1) * r_f.reshape(-1)
                 sv_f = sv.reshape(-1) * c_f.reshape(-1)
@@ -326,8 +328,8 @@ def install_honkquant_hooks(
                     su_f, sv_f = balance_su_sv_fp16_gauge(su_f, sv_f)
                     stats["fp16_gauge_balance_calls"] += 1
                 stats["two_sided_refit_calls"] += 1
-                e_b = float(((H @ (weight - weight_q)) * ((weight - weight_q) @ ho.to(weight.device))).sum().item())
-                e_a = float(((H @ (weight - wq_new)) * ((weight - wq_new) @ ho.to(weight.device))).sum().item())
+                e_b = float(((H @ (weight - weight_q)) * ((weight - weight_q) @ ho_dev)).sum().item())
+                e_a = float(((H @ (weight - wq_new)) * ((weight - wq_new) @ ho_dev)).sum().item())
                 return wq_new, su_f, sv_f, e_b, e_a
 
             res = orig_refit(weight, weight_q, H, su, sv, *args, **kwargs)
@@ -707,6 +709,8 @@ def build_convert_argv(cfg: ConvertConfig, topo: ModelTopology) -> list[str]:
     ]
     if cfg.no_swap:
         argv.append("--no_swap")
+    if cfg.resume:
+        argv.append("-r")
     if cfg.recipe_path is not None:
         argv.extend(["-b", f"{cfg.target_bpw:g}", "-rcp", str(cfg.recipe_path)])
     else:
