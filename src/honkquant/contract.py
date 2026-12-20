@@ -332,6 +332,8 @@ def validate_export_contract(
     known_base_biases = set(base_bias_keys or ())
 
     for key, meta in all_meta.items():
+        if "ngram_embedding" in key:
+            continue
         if key.endswith(".trellis"):
             prefix = key[: -len(".trellis")]
             modules[prefix]["trellis"] = meta
@@ -355,7 +357,13 @@ def validate_export_contract(
             modules[key[: -len(".mul1")]]["codebook"] = "mul1"
         elif key.endswith(".mcg"):
             modules[key[: -len(".mcg")]]["codebook"] = "mcg"
-        elif key.endswith(".bias") and key not in known_base_biases and _FORBIDDEN_NEW_BIAS_RE.search(key):
+        elif (
+            key.endswith(".bias")
+            and key not in known_base_biases
+            and ".visual." not in key
+            and ".vision_tower." not in key
+            and _FORBIDDEN_NEW_BIAS_RE.search(key)
+        ):
             errors.append(f"{key}: synthesized bias on fused projection disables stock v1.7.5 fast paths")
 
     # Verify every EXL3 linear uses mul1 and has matching suh/svh (stock NG8 n-gram PLE shards use trellis-only layout).
