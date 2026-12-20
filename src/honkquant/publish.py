@@ -514,6 +514,8 @@ def render_honkware_model_card(
     collection_url: str = "https://huggingface.co/collections/Honkware/honkquant",
     pipeline_tag: str = "image-text-to-text",
     include_chart: bool = False,
+    min_exl3_version: str = "1.7.5",
+    tabby_note: str = "OpenAI&#8209;compatible HTTP server with native MTP speculative decoding.",
 ) -> str:
     """Render the unified Honkware-style HonkQuant HuggingFace model card (score-ordered, zero em dashes)."""
     ordered = sort_variants_by_score(variants)
@@ -637,7 +639,7 @@ def render_honkware_model_card(
             "  <tbody>",
             "    <tr>",
             '      <td><a href="https://github.com/theroyallab/tabbyAPI"><b>TabbyAPI</b></a></td>',
-            "      <td>OpenAI&#8209;compatible HTTP server with native MTP speculative decoding.</td>",
+            f"      <td>{tabby_note}</td>",
             "    </tr>",
             "    <tr>",
             '      <td><a href="https://github.com/oobabooga/text-generation-webui"><b>text&#8209;generation&#8209;webui</b></a></td>',
@@ -645,7 +647,7 @@ def render_honkware_model_card(
             "    </tr>",
             "    <tr>",
             '      <td><a href="https://github.com/turboderp-org/exllamav3"><b>ExLlamaV3</b></a></td>',
-            "      <td>Direct Python API (stock <code>exllamav3 &gt;= 1.7.5</code>).</td>",
+            f"      <td>Direct Python API (stock <code>exllamav3 &gt;= {min_exl3_version}</code>).</td>",
             "    </tr>",
             "  </tbody>",
             "</table>",
