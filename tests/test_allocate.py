@@ -1,18 +1,33 @@
-"""Reference-oracle tests for FR3b allocate.py (Adjoint law, AV-CV, James-Stein minimax, HiGHS MILP)."""
+"""Tests for Tier 3 allocate.py (GA-EB, NatScale, 2D SwiGLU, Balas-Zemel HiGHS MILP, AF-QContext, floors, recipes)."""
 
 from __future__ import annotations
 
-import numpy as np
+import math
+from pathlib import Path
 
-from honkquant.allocate import (
+import numpy as np
+import yaml
+
+from pack_llama.allocate import (
     TensorGroupSens,
+    af_qcontext_alpha,
     antithetic_cv_estimate,
+    apply_af_qcontext_adjoint,
+    build_swiglu_2d_candidates,
+    compute_structural_floors,
     decide_sc_auto,
     exl3_adjoint_kl_second_order,
+    ga_eb_anchor,
+    generate_recipe,
     james_stein_shrink,
+    natscale_calibrate_weights,
+    plan_rung,
     solve_joint_milp,
+    solve_mckp_highs_pruned,
+    write_recipe_yaml,
 )
-from honkquant.contract import inspect_model_topology
+from pack_llama.specs import LayerGeometry
+from pack_llama.traits import inspect_topology
 
 
 def test_exl3_adjoint_law_matches_direct_hessian_trace() -> None:
@@ -20,7 +35,7 @@ def test_exl3_adjoint_law_matches_direct_hessian_trace() -> None:
     sv = rng.uniform(0.5, 2.0, size=(32,))
     g_out = rng.uniform(0.1, 3.0, size=(32,))
     kl = exl3_adjoint_kl_second_order(0.04, 0.85, 12.5, sv * sv, g_out)
-    oracle = 0.5 * 0.04 * 0.85 * 12.5 * float(np.sum((sv ** 2) * g_out))
+    oracle = 0.5 * 0.04 * 0.85 * 12.5 * float(np.sum((sv**2) * g_out))
     assert abs(kl - oracle) < 1e-12
 
 
@@ -41,24 +56,131 @@ def test_antithetic_cv_slashes_odd_order_noise_variance() -> None:
 
 def test_james_stein_prevents_winners_curse_on_flat_noisy_dense_model() -> None:
     rng = np.random.default_rng(31)
-    # True sensitivity is flat; observed numbers have heavy measurement noise.
     n = 24
     true_sens = np.full(n, 1e-4)
     rel_var = np.full(n, 0.25)
     obs = true_sens * np.exp(rng.normal(0.0, 0.5, size=n))
     shrunk, snr = james_stein_shrink(obs, rel_var, np.ones(n))
     assert snr < 2.0
-    # Shrunk estimates have strictly lower log-MSE than raw noisy estimates.
     raw_err = float(np.mean((np.log(obs) - np.log(true_sens)) ** 2))
     shrunk_err = float(np.mean((np.log(shrunk) - np.log(true_sens)) ** 2))
     assert shrunk_err < raw_err
 
 
-def test_highs_milp_and_minimax_auto_gate_behavior() -> None:
-    topo_moe = inspect_model_topology(
+def test_ga_eb_kills_front_heavy_prompt_kl_illusion() -> None:
+    layers = np.arange(20)
+    geom_prior = np.full(20, 1.0)
+    sc_kl = np.full(20, 2.0)
+    # Inject a 17x front-heavy prompt-KL illusion on layers 0-2.
+    sc_kl[:3] = 34.0
+
+    anchored = ga_eb_anchor(sc_kl, geom_prior, layers, interior_min_layer=5, huber_delta=0.85)
+    # Interior layers stay anchored at 2.0.
+    assert np.allclose(anchored[5:], 2.0, rtol=1e-9)
+    # Front-heavy layers are Huber-clipped to 2.0 * exp(0.85) ~= 4.68, not 34.0.
+    assert np.allclose(anchored[:3], 2.0 * math.exp(0.85), rtol=1e-6)
+
+
+def test_natscale_jeffreys_calibration_and_exact_kl_bypass() -> None:
+    g = np.array([0.01, 0.05, 0.2, 1.0, 5.0, 20.0], dtype=np.float64)
+    cal, p_star = natscale_calibrate_weights(g, tau=1.0, is_exact_kl=False)
+    assert p_star != 1.0
+    # Verify achieved Jeffreys divergence to uniform matches tau=1.0.
+    q = cal / np.sum(cal)
+    u = 1.0 / len(q)
+    j_div = float(np.sum((q - u) * (np.log(q) - np.log(u))))
+    assert abs(j_div - 1.0) < 1e-4
+
+    # Exact KL probe bypasses calibration.
+    exact, p_exact = natscale_calibrate_weights(g, tau=1.0, is_exact_kl=True)
+    assert p_exact == 1.0
+    assert np.allclose(exact, g)
+
+
+def test_af_qcontext_strict_zero_above_3bpw_and_smooth_below() -> None:
+    assert af_qcontext_alpha(3.0) == 0.0
+    assert af_qcontext_alpha(3.5) == 0.0
+    assert af_qcontext_alpha(4.0) == 0.0
+    assert 0.0 < af_qcontext_alpha(2.5) < af_qcontext_alpha(2.0) < af_qcontext_alpha(1.5)
+
+    base = np.ones(16, dtype=np.float64)
+    layers = np.arange(16)
+    out_hi = apply_af_qcontext_adjoint(base, layers, num_layers=16, target_bpw=3.0)
+    assert np.array_equal(out_hi, base)
+
+    out_lo = apply_af_qcontext_adjoint(base, layers, num_layers=16, target_bpw=2.0)
+    assert out_lo[0] > out_lo[-1]
+    assert abs(float(np.mean(out_lo)) - 1.0) < 1e-9
+
+
+def test_solve_mckp_highs_pruned_and_2d_swiglu_coupling() -> None:
+    # 1. Exact 2D SwiGLU candidates enforce K_gate == K_up while K_down varies.
+    bits = (2.0, 2.5, 3.0, 3.5, 4.0)
+    gate_kl = {b: 0.02 * (4.0 ** (-(b - 2.0))) for b in bits}
+    up_kl = {b: 0.03 * (4.0 ** (-(b - 2.0))) for b in bits}
+    down_kl = {b: 0.40 * (4.0 ** (-(b - 2.0))) for b in bits}
+    pairs, c2d, s2d = build_swiglu_2d_candidates(gate_kl, up_kl, down_kl, 1000, 1000, 1000, bits)
+    assert len(pairs) == len(bits) * len(bits)
+
+    # Solve 30 SwiGLU blocks (exceeds 2 * core_radius = 24 to exercise Balas-Zemel core reduction).
+    rng = np.random.default_rng(7)
+    costs = [c2d * rng.uniform(0.5, 2.0) for _ in range(30)]
+    sizes = [s2d.copy() for _ in range(30)]
+    budget = 30 * 3000 * 3.0
+    chosen = solve_mckp_highs_pruned(costs, sizes, budget, core_radius=12)
+    assert chosen.shape == (30,)
+    used = sum(float(sizes[i][chosen[i]]) for i in range(30))
+    assert used <= budget * (1.0 + 1e-6)
+    # Down projection is 8x more sensitive than gate+up, so mean K_down must exceed mean K_gu.
+    mean_k_gu = float(np.mean([pairs[int(idx)][0] for idx in chosen]))
+    mean_k_down = float(np.mean([pairs[int(idx)][1] for idx in chosen]))
+    assert mean_k_down > mean_k_gu
+
+
+def test_structural_floors_glimmer_hybrid_nope_and_spiky_vit() -> None:
+    topo = inspect_topology(
         {
-            "architectures": ["Qwen3MoeForCausalLM"],
-            "model_type": "qwen3_moe",
+            "architectures": ["GenericHybridVLM"],
+            "model_type": "generic_vlm",
+            "num_hidden_layers": 52,
+            "hidden_size": 2048,
+            "intermediate_size": 4096,
+            "vocab_size": 32000,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 4,
+            "layer_types": [
+                "full_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in range(52)
+            ],
+            "vision_config": {"depth": 16},
+            "index_n_heads": 4,
+        }
+    )
+    geoms = [
+        LayerGeometry("lm_head.weight", "lm_head", -1, 2048, 32000),
+        LayerGeometry("model.layers.3.self_attn.q_proj.weight", "attn_q", 3, 2048, 2048),
+        LayerGeometry("model.layers.0.linear_attn.out_proj.weight", "gdn_out", 0, 2048, 2048),
+        LayerGeometry("model.layers.0.input_layernorm.weight", "norm", 0, 1, 2048, force_bf16=True),
+        LayerGeometry("v.blk.0.attn.qkv.weight", "vit_qkv", 0, 1024, 3072),
+        LayerGeometry("v.blk.3.mlp.fc1.weight", "vit_fc1", 3, 1024, 4096),
+        LayerGeometry("v.blk.6.mlp.fc1.weight", "vit_fc1", 6, 1024, 4096),
+        LayerGeometry("v.blk.14.mlp.fc2.weight", "vit_fc2", 14, 4096, 1024),
+    ]
+    floors = compute_structural_floors(topo, geoms, target_bpw=3.0)
+    assert floors["lm_head.weight"] == 8.0
+    assert floors["model.layers.3.self_attn.q_proj.weight"] == 4.0  # NoPE +1.0 over 3.0 bpw
+    assert "model.layers.0.linear_attn.out_proj.weight" not in floors
+    assert floors["model.layers.0.input_layernorm.weight"] == 16.0
+    assert floors["v.blk.0.attn.qkv.weight"] == 8.0
+    assert floors["v.blk.3.mlp.fc1.weight"] == 8.0
+    assert floors["v.blk.6.mlp.fc1.weight"] == 6.0
+    assert floors["v.blk.14.mlp.fc2.weight"] == 4.5
+
+
+def test_highs_milp_minimax_auto_gate_and_recipe_yaml(tmp_path: Path) -> None:
+    topo_moe = inspect_topology(
+        {
+            "architectures": ["GenericMoE"],
+            "model_type": "generic_moe",
             "num_hidden_layers": 8,
             "hidden_size": 1024,
             "intermediate_size": 2048,
@@ -70,14 +192,24 @@ def test_highs_milp_and_minimax_auto_gate_behavior() -> None:
     )
 
     def _curve(base_kl: float) -> dict[float, float]:
-        return {b: base_kl * (1.96 ** (-2.0 * (b - 3.0))) for b in (1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 8.0)}
+        return {
+            b: base_kl * (1.96 ** (-2.0 * (b - 3.0)))
+            for b in (1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 8.0)
+        }
 
-    # Skewed MoE-like sensitivities (attention 50x denser sensitivity than experts).
     groups = [
-        TensorGroupSens(name="attn_0", numel=100, kl_by_bits=_curve(0.05), long_kl_by_bits=_curve(0.08), row_rel_var=0.002),
-        TensorGroupSens(name="attn_1", numel=100, kl_by_bits=_curve(0.04), long_kl_by_bits=_curve(0.07), row_rel_var=0.002),
-        TensorGroupSens(name="exp_0", numel=2000, kl_by_bits=_curve(0.01), long_kl_by_bits=_curve(0.005), row_rel_var=0.002),
-        TensorGroupSens(name="exp_1", numel=2000, kl_by_bits=_curve(0.01), long_kl_by_bits=_curve(0.005), row_rel_var=0.002),
+        TensorGroupSens(
+            name="attn_0", numel=100, kl_by_bits=_curve(0.05), long_kl_by_bits=_curve(0.08), row_rel_var=0.002
+        ),
+        TensorGroupSens(
+            name="attn_1", numel=100, kl_by_bits=_curve(0.04), long_kl_by_bits=_curve(0.07), row_rel_var=0.002
+        ),
+        TensorGroupSens(
+            name="exp_0", numel=2000, kl_by_bits=_curve(0.01), long_kl_by_bits=_curve(0.005), row_rel_var=0.002
+        ),
+        TensorGroupSens(
+            name="exp_1", numel=2000, kl_by_bits=_curve(0.01), long_kl_by_bits=_curve(0.005), row_rel_var=0.002
+        ),
         TensorGroupSens(
             name="lm_head",
             numel=200,
@@ -86,7 +218,7 @@ def test_highs_milp_and_minimax_auto_gate_behavior() -> None:
             is_head=True,
         ),
     ]
-    sol = solve_joint_milp(groups, target_bpw=3.0, default_head_bits=6, long_nonreg_eps=0.02)
+    sol = solve_joint_milp(groups, target_bpw=3.0, default_head_bits=8, long_nonreg_eps=0.02)
     assert sol.bits_by_group["attn_0"] > sol.bits_by_group["exp_0"]
     assert sol.rel_gain > 0.25
 
@@ -96,11 +228,11 @@ def test_highs_milp_and_minimax_auto_gate_behavior() -> None:
     assert plan_moe.polish_mode == "full"
     assert len(plan_moe.polish_mask) >= 1
 
-    # Flat high-noise dense model at 5.0 bpw must cleanly pick "flat" and enable H_ref.
-    topo_dense = inspect_model_topology(
+    # Flat noisy dense model at 5.0 bpw must pick "flat" and disable polish.
+    topo_dense = inspect_topology(
         {
-            "architectures": ["LlamaForCausalLM"],
-            "model_type": "llama",
+            "architectures": ["GenericDense"],
+            "model_type": "generic_dense",
             "num_hidden_layers": 8,
             "hidden_size": 1024,
             "intermediate_size": 2048,
@@ -110,7 +242,9 @@ def test_highs_milp_and_minimax_auto_gate_behavior() -> None:
         }
     )
     flat_groups = [
-        TensorGroupSens(name=f"mlp_{i}", numel=1000, kl_by_bits=_curve(0.01 * (1.0 + 0.02 * i)), row_rel_var=0.15)
+        TensorGroupSens(
+            name=f"mlp_{i}", numel=1000, kl_by_bits=_curve(0.01 * (1.0 + 0.02 * i)), row_rel_var=0.15
+        )
         for i in range(6)
     ]
     dec_flat, plan_flat = decide_sc_auto(flat_groups, target_bpw=5.0, topo=topo_dense)
@@ -118,10 +252,37 @@ def test_highs_milp_and_minimax_auto_gate_behavior() -> None:
     assert plan_flat.use_h_ref is True
     assert plan_flat.polish_mode == "off"
 
+    # plan_rung + generate_recipe + write_recipe_yaml roundtrip with K_gate == K_up lockstep.
+    rung = plan_rung(topo_moe, target_bpw=3.0)
+    assert rung.head_bits == 8
+    assert rung.codebook == "mul1"
+
+    recipe = generate_recipe(
+        {
+            "model.layers.0.mlp.gate_proj": 2.5,
+            "model.layers.0.mlp.up_proj": 3.5,
+            "model.layers.0.mlp.down_proj": 4.0,
+        },
+        head_bits=8,
+        target_bpw=3.0,
+    )
+    assert recipe["overrides"]["model.layers.0.mlp.gate_proj"] == 3.5
+    assert recipe["overrides"]["model.layers.0.mlp.up_proj"] == 3.5
+    assert recipe["overrides"]["model.layers.0.mlp.down_proj"] == 4.0
+
+    out_yaml = write_recipe_yaml(recipe, tmp_path / "recipe.yml")
+    loaded = yaml.safe_load(out_yaml.read_text(encoding="utf-8"))
+    assert loaded["head_bits"] == 8
+    assert loaded["codebook"] == "mul1"
+    assert loaded["overrides"]["model.layers.0.mlp.gate_proj"] == 3.5
+
 
 def test_milp_pinned_qsa_and_asymmetric_moe_gate_up_coupling() -> None:
     def _rd(scale: float) -> dict[float, float]:
-        return {b: scale * (4.0 ** (-(b - 2.0))) for b in (1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 8.0)}
+        return {
+            b: scale * (4.0 ** (-(b - 2.0)))
+            for b in (1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 8.0)
+        }
 
     groups = [
         TensorGroupSens(
@@ -149,8 +310,7 @@ def test_milp_pinned_qsa_and_asymmetric_moe_gate_up_coupling() -> None:
             kl_by_bits=_rd(0.30),
         ),
     ]
-    sol = solve_joint_milp(groups, target_bpw=2.5, default_head_bits=6)
+    sol = solve_joint_milp(groups, target_bpw=2.5, default_head_bits=8)
     assert sol.bits_by_group["l0.index_qk_proj"] == 8.0
     assert sol.bits_by_group["l0.experts.gate_proj"] == sol.bits_by_group["l0.experts.up_proj"]
     assert sol.bits_by_group["l0.experts.down_proj"] > sol.bits_by_group["l0.experts.gate_proj"]
-
