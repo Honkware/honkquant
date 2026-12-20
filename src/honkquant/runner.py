@@ -58,7 +58,7 @@ class ConvertConfig:
     enable_hot_first: bool = True
     enable_two_sided_refit: bool = True
     enable_fp16_gauge_balance: bool = True
-    enable_fastkron_2hess: bool = True
+    enable_fastkron_2hess: bool = False
     enable_ungated_moe_affinity: bool = True
     sigma_reg_out_floor: float = 0.05
 
@@ -595,7 +595,13 @@ def build_surgical_launch_recipe(
         # multi_qkv_bc fusion across {q,k,v,indexer.index_qk_proj} and {in_proj_qkv,in_proj_z}); split
         # gate/up vs down with hot-layer promotions on L0,1,2,6,7,22,23,26,31,38,39.
         hb = 8.0 if head_bits is None else head_bits
-        if target_bpw >= 3.10:
+        if target_bpw >= 4.75:
+            gu_b, dn_b = 4.5, 5.0
+            hot_gu, hot_dn = 5.0, 6.0
+        elif target_bpw >= 4.00:
+            gu_b, dn_b = 4.0, 4.5
+            hot_gu, hot_dn = 4.5, 5.0
+        elif target_bpw >= 3.10:
             gu_b, dn_b = 2.5, 3.5
             hot_gu, hot_dn = 3.5, 4.0
         elif target_bpw >= 2.65:
@@ -630,6 +636,8 @@ def build_surgical_launch_recipe(
         entries.extend(
             [
                 ("mtp.*", mtp_bits),
+                ("mtp.fc_hidden", 16.0),
+                ("mtp.fc_embedding", 16.0),
                 ("mtp.*.self_attn.q_proj", 8.0),
                 ("mtp.*.self_attn.k_proj", 8.0),
                 ("mtp.*.self_attn.v_proj", 8.0),
@@ -643,6 +651,31 @@ def build_surgical_launch_recipe(
             mtp_bits=mtp_bits,
             vision_bits=vision_bits,
             comment_header=f"HonkQuant surgical Qwen4 recipe (target={target_bpw:g} bpw, K_gu={gu_b}, K_dn={dn_b})",
+        )
+
+    if "glimmer" in arch_low or "muse" in arch_low:
+        # Dense hybrid sliding/NoPE (52 layers, full-attn NoPE every 4th layer: 3,7,...,51).
+        # Fused Q/K/V/G attention parity preserved; NoPE full-attn pinned >=5.0 for long-context stability.
+        hb = 6.0 if head_bits is None else head_bits
+        mlp_gu = max(2.0, round((target_bpw - 0.5) * 2.0) / 2.0)
+        mlp_dn = min(6.0, round(target_bpw * 2.0) / 2.0)
+        slide_b = min(6.0, max(4.0, round((target_bpw + 0.5) * 2.0) / 2.0))
+        nope_b = min(8.0, max(5.0, round((target_bpw + 1.0) * 2.0) / 2.0))
+        entries = [
+            ("*", target_bpw),
+            ("*.self_attn.*", slide_b),
+            ("*.mlp.gate_proj", mlp_gu),
+            ("*.mlp.up_proj", mlp_gu),
+            ("*.mlp.down_proj", mlp_dn),
+        ]
+        for l_idx in range(3, max(topo.num_layers, 52), 4):
+            entries.append((f"*.layers.{l_idx}.self_attn.*", nope_b))
+        return _format_yaml_recipe(
+            entries,
+            head_bits=hb,
+            mtp_bits=None,
+            vision_bits=vision_bits if topo.has_vision else None,
+            comment_header=f"HonkQuant surgical hybrid NoPE recipe ({topo.arch}, target={target_bpw:g} bpw)",
         )
 
     hb = 6.0 if head_bits is None else head_bits
