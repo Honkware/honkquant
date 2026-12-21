@@ -285,3 +285,36 @@ def test_install_exl3_hooks_stock_positional_regularize() -> None:
     finally:
         remove_exl3_hooks(target_module=mock_mod)
 
+
+def test_apply_block_vo_diagonal_transform_invariance() -> None:
+    """Diagonal V <-> O transform preserves exact GQA product and transforms H_o consistently."""
+    from pack_llama.encode import apply_block_vo_diagonal_transform
+
+    torch.manual_seed(7)
+    d_model, n_kv_dim, n_q_dim = 64, 128, 256  # GQA 2:1, head_dim=128
+    w_v_orig = torch.randn((d_model, n_kv_dim), dtype=torch.float32)
+    w_o_orig = torch.randn((n_q_dim, d_model), dtype=torch.float32)
+    # Give H_o strong channel imbalance so d_kv is nontrivial
+    scales = torch.linspace(0.2, 5.0, n_q_dim)
+    x_o = torch.randn((32, n_q_dim), dtype=torch.float32) * scales.unsqueeze(0)
+    h_o_orig = (x_o.T @ x_o) / 32.0
+
+    v_lin = types.SimpleNamespace(key="layers.0.self_attn.v_proj", inner=types.SimpleNamespace(weight=w_v_orig.clone(), bias=None))
+    o_lin = types.SimpleNamespace(key="layers.0.self_attn.o_proj", qmap="block.attn.o", inner=types.SimpleNamespace(weight=w_o_orig.clone(), bias=None))
+    capture_h = {"block.attn.o": {"H": h_o_orig.clone()}}
+
+    ok = apply_block_vo_diagonal_transform([v_lin, o_lin], capture_h, traits=ArchTrait.HAS_ATTN_GATE)
+    assert ok is True
+
+    # Check exact functional invariance on GQA expanded V -> O
+    x_in = torch.randn((8, d_model), dtype=torch.float32)
+    v_ref = (x_in @ w_v_orig).view(8, 1, 1, 128).expand(8, 1, 2, 128).reshape(8, n_q_dim)
+    v_new = (x_in @ v_lin.inner.weight).view(8, 1, 1, 128).expand(8, 1, 2, 128).reshape(8, n_q_dim)
+    y_ref = v_ref @ w_o_orig
+    y_new = v_new @ o_lin.inner.weight
+    assert torch.allclose(y_ref, y_new, atol=1e-5, rtol=1e-4)
+
+    # Verify HAS_V_NORM skips cleanly
+    assert apply_block_vo_diagonal_transform([v_lin, o_lin], capture_h, traits=ArchTrait.HAS_V_NORM) is False
+
+

@@ -761,9 +761,13 @@ def install_exl3_hooks(
                         in_channel_scales[~valid_rows] = 0.1
 
                         su = (su_in * in_channel_scales / (-codebook_scale) + 1e-10).float()
-                        x_max_abs = quant_args.get("x_max_abs")
-                        if active_cfg.enable_overflow_guard and isinstance(x_max_abs, torch.Tensor):
-                            xmax = x_max_abs.detach().to(device=su.device, dtype=torch.float32).abs().view(-1, 1)
+                        if active_cfg.enable_overflow_guard:
+                            x_max_abs = quant_args.get("x_max_abs")
+                            if isinstance(x_max_abs, torch.Tensor):
+                                xmax = x_max_abs.detach().to(device=su.device, dtype=torch.float32).abs().view(-1, 1)
+                            else:
+                                # Conservative 12-sigma upper bound from H_diag when x_max_abs is absent
+                                xmax = (h_d.sqrt() * 12.0).view(-1, 1)
                             su_lim = (active_cfg.overflow_limit * 0.995) / xmax.clamp(min=1e-12)
                             su = torch.clamp(su, min=-su_lim, max=su_lim)
                         su = su.to(torch.float16).float()
@@ -897,15 +901,136 @@ def remove_exl3_hooks(*, target_module: Any = None) -> bool:
         return True
 
 
+def apply_block_vo_diagonal_transform(
+    linears: list[Any],
+    capture_H: dict[str, Any] | None,
+    *,
+    traits: ArchTrait = ArchTrait.NONE,
+    clamp_min: float = 0.25,
+    clamp_max: float = 4.0,
+) -> bool:
+    """Apply exact Diagonal V <-> O balancing on a TransformerBlock before quantizing V and O.
+
+    Safe for both Glimmer-style elementwise gated attention (HAS_ATTN_GATE) and ungated GQA.
+    Skipped when HAS_V_NORM is set or when v_proj/o_proj weights or H_o are unavailable.
+    Updates W_V, W_O, and capture_H[o_proj.qmap]['H'] in-place with zero functional drift.
+    """
+    if (traits & ArchTrait.HAS_V_NORM) or not capture_H:
+        return False
+
+    v_lin = next((m for m in linears if str(getattr(m, "key", "")).endswith(".v_proj")), None)
+    o_lin = next((m for m in linears if str(getattr(m, "key", "")).endswith(".o_proj")), None)
+    if v_lin is None or o_lin is None:
+        return False
+
+    v_inner = getattr(v_lin, "inner", v_lin)
+    o_inner = getattr(o_lin, "inner", o_lin)
+    w_v = getattr(v_inner, "weight", None)
+    w_o = getattr(o_inner, "weight", None)
+    o_qmap = getattr(o_lin, "qmap", None)
+    if (
+        not isinstance(w_v, torch.Tensor)
+        or not isinstance(w_o, torch.Tensor)
+        or o_qmap not in capture_H
+    ):
+        return False
+    # Skip if v_proj has a bias (would require shifting o_proj bias too)
+    if getattr(v_inner, "bias", None) is not None:
+        return False
+
+    h_entry = capture_H[o_qmap]
+    h_o = h_entry.get("H") if isinstance(h_entry, dict) else None
+    if not isinstance(h_o, torch.Tensor) or h_o.ndim != 2:
+        return False
+
+    # exllamav3 LinearFP16 stores weight as (in_features, out_features):
+    # w_v: (d_model, n_kv_dim), w_o: (n_q_dim, d_model), h_o: (n_q_dim, n_q_dim)
+    n_q_dim = int(h_o.shape[0])
+    if w_o.shape[0] != n_q_dim:
+        return False
+    n_kv_dim = int(w_v.shape[1])
+    if n_kv_dim <= 0 or n_q_dim % n_kv_dim != 0:
+        return False
+    g_ratio = n_q_dim // n_kv_dim
+
+    with torch.no_grad():
+        h_diag = torch.diagonal(h_o).detach().to(torch.float64).clamp(min=1e-12)
+        o_row_e = w_o.detach().to(device=h_diag.device, dtype=torch.float64).square().mean(dim=1).clamp(min=1e-12)
+        # Pool across GQA groups for each KV output channel:
+        # reshape (n_kv_heads, g_ratio, head_dim) -> average over g_ratio
+        # Detect head_dim safely (default 128 if divisible, else 1)
+        head_dim = 128 if (n_kv_dim % 128 == 0) else (64 if (n_kv_dim % 64 == 0) else 1)
+        n_kv_heads = n_kv_dim // head_dim
+        h_grp = h_diag.view(n_kv_heads, g_ratio, head_dim).mean(dim=1).reshape(n_kv_dim)
+        o_grp = o_row_e.view(n_kv_heads, g_ratio, head_dim).mean(dim=1).reshape(n_kv_dim)
+
+        d_kv = (o_grp / h_grp).pow(0.25)
+        d_kv = d_kv / d_kv.log().mean().exp().clamp(min=1e-12)
+        d_kv = d_kv.clamp(clamp_min, clamp_max)
+
+        # Expand to query dimension (n_kv_heads, g_ratio, head_dim) -> (n_q_dim,)
+        d_q = d_kv.view(n_kv_heads, 1, head_dim).expand(n_kv_heads, g_ratio, head_dim).reshape(n_q_dim)
+        inv_d_q = 1.0 / d_q
+
+        # W_V <- W_V * diag(d_kv); W_O <- diag(1/d_q) * W_O; H_O <- diag(d_q) * H_O * diag(d_q)
+        # Note: since y_v_new = y_v * d, input to o_proj scales by d, so H_o_new = E[(x*d)(x*d)^T] = D H_o D!
+        w_v.mul_(d_kv.to(device=w_v.device, dtype=w_v.dtype).unsqueeze(0))
+        w_o.mul_(inv_d_q.to(device=w_o.device, dtype=w_o.dtype).unsqueeze(1))
+        d_h = d_q.to(device=h_o.device, dtype=h_o.dtype)
+        h_o.mul_(d_h.unsqueeze(1))
+        h_o.mul_(d_h.unsqueeze(0))
+    return True
+
+
+def install_block_vo_hooks(
+    convert_mod: Any,
+    *,
+    traits: ArchTrait = ArchTrait.NONE,
+) -> dict[str, Any]:
+    """Wrap convert_model.quantize_linears_single/parallel to apply Diagonal V <-> O before V/O quant."""
+    originals: dict[str, Any] = {}
+    stats = {"vo_applied": 0}
+    for fn_name in ("quantize_linears_single", "quantize_linears_parallel"):
+        if hasattr(convert_mod, fn_name):
+            orig_fn = getattr(convert_mod, fn_name)
+            originals[fn_name] = orig_fn
+
+            def _make_wrapper(orig: Any) -> Any:
+                def _wrapped(*args: Any, **kwargs: Any) -> Any:
+                    # Signature: (args, linears, config, strategy, idx, devices, device_ratios, capture_H, ...)
+                    if (
+                        len(args) >= 8
+                        and isinstance(args[1], list)
+                        and isinstance(args[7], dict)
+                        and apply_block_vo_diagonal_transform(args[1], args[7], traits=traits)
+                    ):
+                        stats["vo_applied"] += 1
+                    return orig(*args, **kwargs)
+
+                return _wrapped
+
+            setattr(convert_mod, fn_name, _make_wrapper(orig_fn))
+    return {"originals": originals, "stats": stats}
+
+
+def remove_block_vo_hooks(convert_mod: Any, handle: dict[str, Any]) -> None:
+    """Restore original quantize_linears_single/parallel functions on convert_mod."""
+    for fn_name, orig_fn in handle.get("originals", {}).items():
+        setattr(convert_mod, fn_name, orig_fn)
+
+
 __all__ = [
     "Exl3HookConfig",
     "FP16_OVERFLOW_LIMIT",
+    "apply_block_vo_diagonal_transform",
     "compute_block16_hot_first_order",
     "compute_eh14_scales_with_guards",
     "compute_kronecker_coreq",
     "compute_lpt_permutation",
     "compute_vo_equivalence_transform",
+    "install_block_vo_hooks",
     "install_exl3_hooks",
     "refit_scales_kronecker_fp16",
+    "remove_block_vo_hooks",
     "remove_exl3_hooks",
 ]

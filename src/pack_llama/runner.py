@@ -1110,6 +1110,10 @@ def run_quant_job(
         except ModuleNotFoundError:
             encode_hook_status = {}
 
+    vo_handle: dict[str, Any] | None = None
+    if encode_mod is not None and hasattr(encode_mod, "install_block_vo_hooks"):
+        vo_handle = encode_mod.install_block_vo_hooks(convert_mod, traits=topo.traits)
+
     try:
         with install_pack_llama_hooks(
             exl3_quant_mod=exl3_quant_mod,
@@ -1131,6 +1135,8 @@ def run_quant_job(
                 raise RuntimeError(f"exllamav3 prepare failed: {err}")
             convert_mod.main(in_args, job_state)
     finally:
+        if vo_handle is not None and encode_mod is not None and hasattr(encode_mod, "remove_block_vo_hooks"):
+            encode_mod.remove_block_vo_hooks(convert_mod, vo_handle)
         if encode_hook_status and encode_mod is not None and hasattr(encode_mod, "remove_exl3_hooks"):
             encode_mod.remove_exl3_hooks(target_module=exl3_quant_mod)
 
