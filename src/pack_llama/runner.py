@@ -690,10 +690,11 @@ def compile_recipe_from_sc_measure(
     return yaml_text, sol.bits_by_group
 
 
-def _snap_valid_exl3_bit(bits: float) -> float:
-    """Snap any bitrate to the nearest valid stock exllamav3 mul1 rate (1-8, 16, or 1.5/2.5/3.5)."""
+def _snap_valid_exl3_bit(bits: float) -> int | float:
+    """Snap any bitrate to the nearest valid stock exllamav3 mul1 rate (int 1-8/16, or 1.5/2.5/3.5)."""
     valid = (1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0, 16.0)
-    return min(valid, key=lambda v: (abs(v - float(bits)), -v))
+    best = min(valid, key=lambda v: (abs(v - float(bits)), -v))
+    return int(best) if best.is_integer() else best
 
 
 def build_launch_recipe(
