@@ -604,7 +604,11 @@ class Exl3HookConfig:
 def _resolve_exl3_convert_module(target_module: Any) -> Any:
     if target_module is not None:
         return target_module
-    for mod_name in ("exllamav3.conversion.convert", "exllamav3.conversion.quantize"):
+    for mod_name in (
+        "exllamav3.modules.quant.exl3_lib.quantize",
+        "exllamav3.conversion.convert",
+        "exllamav3.conversion.quantize",
+    ):
         try:
             return importlib.import_module(mod_name)
         except ModuleNotFoundError:
