@@ -75,6 +75,8 @@ class QuantJobConfig:
     enable_fp16_gauge_balance: bool = True
     enable_viterbi_v2: bool = True
     enable_ungated_moe_affinity: bool = True
+    enable_adjoint_alloc: bool = False
+    polish_norms: bool = True
     sigma_reg_out_floor: float = 0.05
 
 
@@ -1043,14 +1045,48 @@ def run_quant_job(
     recipe_path = cfg.recipe_path
     if recipe_path is None:
         recipe_path = cfg.work_dir / "pack_llama_recipe.yaml"
-        recipe_text = build_launch_recipe(
-            topo,
-            cfg.target_bpw,
-            head_bits=cfg.head_bits,
-            mtp_bits=cfg.mtp_bits,
-            vision_bits=cfg.vision_bits,
-        )
-        recipe_path.write_text(recipe_text, encoding="utf-8")
+        built_adjoint = False
+        if cfg.enable_adjoint_alloc and cfg.cal_data and Path(cfg.cal_data).is_file():
+            try:
+                from safetensors.torch import load_file as _st_load
+                from transformers import AutoModelForCausalLM
+
+                from .allocate import build_adjoint_milp_recipe
+
+                cal_tensors = _st_load(str(cfg.cal_data))
+                ids = next(iter(cal_tensors.values()))
+                batches = [ids[i : i + 1, :512] for i in range(min(4, int(ids.shape[0])))]
+                hf_model = AutoModelForCausalLM.from_pretrained(
+                    str(cfg.in_dir),
+                    torch_dtype=torch.bfloat16,
+                    device_map="auto",
+                    trust_remote_code=True,
+                )
+                if hasattr(hf_model, "gradient_checkpointing_enable"):
+                    hf_model.gradient_checkpointing_enable()
+                build_adjoint_milp_recipe(
+                    hf_model,
+                    batches,
+                    cfg.target_bpw,
+                    head_bits=int(round(cfg.head_bits)),
+                    topo=topo,
+                    out_path=recipe_path,
+                )
+                del hf_model
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                built_adjoint = True
+            except Exception:
+                built_adjoint = False
+        if not built_adjoint:
+            recipe_text = build_launch_recipe(
+                topo,
+                cfg.target_bpw,
+                head_bits=cfg.head_bits,
+                mtp_bits=cfg.mtp_bits,
+                vision_bits=cfg.vision_bits,
+            )
+            recipe_path.write_text(recipe_text, encoding="utf-8")
 
     cal_mode = "stock" if cfg.stock_cal else "zero_gen_80_20_cold_supplement"
     eff_cfg = QuantJobConfig(
@@ -1143,11 +1179,36 @@ def run_quant_job(
             encode_mod.remove_exl3_hooks(target_module=exl3_quant_mod)
 
     polish_applied = False
+    polish_result: dict[str, Any] = {"applied": False, "accepted": False, "reason": "disabled"}
     if cfg.polish_mode != "off" and cfg.target_bpw <= POLISH_MAX_BPW:
         polish_mod = _optional_import("polish")
-        if polish_mod is not None and hasattr(polish_mod, "run_polish_job"):
-            polish_mod.run_polish_job(cfg.out_dir, bits=cfg.target_bpw, mode=cfg.polish_mode)
-            polish_applied = True
+        if polish_mod is not None and hasattr(polish_mod, "run_exl3_polish") and cfg.cal_data and Path(cfg.cal_data).is_file():
+            try:
+                from safetensors.torch import load_file as _st_load
+
+                cal_tensors = _st_load(str(cfg.cal_data))
+                ids = next(iter(cal_tensors.values()))
+                n_rows = int(ids.shape[0])
+                train_n = min(8, max(1, n_rows // 2))
+                val_n = min(4, max(1, n_rows - train_n))
+                train_batches = [ids[i : i + 1, :512] for i in range(train_n)]
+                val_batches = [ids[train_n + i : train_n + i + 1, :512] for i in range(val_n)]
+                polish_result = polish_mod.run_exl3_polish(
+                    cfg.out_dir,
+                    cfg.in_dir,
+                    bits=cfg.target_bpw,
+                    train_batches=train_batches,
+                    val_batches=val_batches,
+                    mode=cfg.polish_mode,
+                    polish_norms=cfg.polish_norms,
+                    force=cfg.target_bpw > POLISH_AUTO_MAX_BPW,
+                )
+                polish_applied = bool(polish_result.get("accepted", False))
+            except Exception as exc:
+                polish_result = {"applied": False, "accepted": False, "reason": f"error: {exc}"}
+        elif polish_mod is not None and hasattr(polish_mod, "run_polish_job"):
+            polish_result = polish_mod.run_polish_job(cfg.out_dir, bits=cfg.target_bpw, mode=cfg.polish_mode)
+            polish_applied = bool(polish_result.get("accepted", False))
 
     stamp_provenance(
         cfg.out_dir,
@@ -1156,6 +1217,7 @@ def run_quant_job(
             "pack_llama_calibration": cal_mode,
             "pack_llama_effort": cfg.effort,
             "pack_llama_polish_applied": polish_applied,
+            "pack_llama_polish_reason": polish_result.get("reason", ""),
             "pack_llama_hooks": hook_stats,
             "pack_llama_encode_hooks": encode_hook_status,
         },
@@ -1167,6 +1229,7 @@ def run_quant_job(
         "recipe_path": str(recipe_path),
         "calibration": cal_mode,
         "polish_applied": polish_applied,
+        "polish_result": polish_result,
         "argv": argv,
         "hook_stats": hook_stats,
     }

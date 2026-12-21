@@ -232,3 +232,15 @@ def test_verify_super_weight_tempquant_divergence64_and_loop_detector() -> None:
     assert detect_reasoning_loop(list(range(64)), ngram=8, min_repeats=3) is False
     loop_seq = [1, 2, 3, 4, 5, 6, 7, 8] * 4
     assert detect_reasoning_loop(loop_seq, ngram=8, min_repeats=3) is True
+
+
+def test_load_shard_map_from_index(tmp_path) -> None:
+    import json
+
+    from pack_llama.polish import load_shard_map
+
+    idx = {"weight_map": {"model.layers.0.self_attn.q_proj.svh": "model-00001-of-00002.safetensors"}}
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(idx), encoding="utf-8")
+    smap = load_shard_map(tmp_path)
+    assert smap["model.layers.0.self_attn.q_proj.svh"] == "model-00001-of-00002.safetensors"
+

@@ -314,3 +314,57 @@ def test_milp_pinned_qsa_and_asymmetric_moe_gate_up_coupling() -> None:
     assert sol.bits_by_group["l0.index_qk_proj"] == 8.0
     assert sol.bits_by_group["l0.experts.gate_proj"] == sol.bits_by_group["l0.experts.up_proj"]
     assert sol.bits_by_group["l0.experts.down_proj"] > sol.bits_by_group["l0.experts.gate_proj"]
+
+
+def test_adjoint_milp_recipe_end_to_end(tmp_path: Path) -> None:
+    import torch
+    import torch.nn as nn
+
+    from pack_llama.allocate import build_adjoint_milp_recipe
+
+    torch.manual_seed(7)
+
+    class _TinyBlock(nn.Module):
+        def __init__(self, d: int, scale: float) -> None:
+            super().__init__()
+            self.gate_proj = nn.Linear(d, d, bias=False)
+            self.up_proj = nn.Linear(d, d, bias=False)
+            self.down_proj = nn.Linear(d, d, bias=False)
+            with torch.no_grad():
+                self.gate_proj.weight.mul_(scale)
+                self.up_proj.weight.mul_(scale)
+                self.down_proj.weight.mul_(scale)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.down_proj(torch.nn.functional.silu(self.gate_proj(x)) * self.up_proj(x))
+
+    class _TinyLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed_tokens = nn.Embedding(64, 128)
+            self.layers = nn.ModuleList([_TinyBlock(128, 1.5), _TinyBlock(128, 0.2)])
+            self.lm_head = nn.Linear(128, 64, bias=False)
+
+        def forward(self, ids: torch.Tensor) -> torch.Tensor:
+            h = self.embed_tokens(ids)
+            for blk in self.layers:
+                h = blk(h)
+            return self.lm_head(h)
+
+    model = _TinyLM()
+    batches = [torch.randint(0, 64, (2, 16), dtype=torch.long) for _ in range(2)]
+    out_yaml = tmp_path / "adjoint_rcp.yaml"
+    recipe, sol = build_adjoint_milp_recipe(model, batches, target_bpw=3.0, head_bits=8, out_path=out_yaml)
+
+    assert out_yaml.is_file()
+    assert sol.rel_gain >= 0.0
+    ov = recipe["overrides"]
+    assert "layers.0.gate_proj" in ov and "layers.0.up_proj" in ov
+    assert ov["layers.0.gate_proj"] == ov["layers.0.up_proj"]
+    assert ov["layers.1.gate_proj"] == ov["layers.1.up_proj"]
+    # Whole bitrates must be serialized as Python int (not float 4.0) for exllamav3 pybind11
+    for v in ov.values():
+        if abs(float(v) - round(float(v))) < 1e-6:
+            assert isinstance(v, int)
+    assert recipe["head_bits"] == 8
+

@@ -214,7 +214,11 @@ class EXL3SvhAutograd(torch.autograd.Function):
 
         ctx.save_for_backward(x, suh_f16, svh_f16, w_or_trellis, u_saved)
         ctx.slice_cols = slice_cols
-        ctx.k_bits = k_bits
+        ctx.k_bits = float(k_bits) if k_bits else (
+            float(w_or_trellis.shape[2]) / 16.0 if w_or_trellis.ndim == 3 else 0.0
+        )
+        ctx.mcg = bool(getattr(exl3_linear, "mcg", False)) if exl3_linear is not None else False
+        ctx.mul1 = bool(getattr(exl3_linear, "mul1", True)) if exl3_linear is not None else True
         ctx.has_bias = bias is not None
         ctx.bias_dtype = bias.dtype if bias is not None else None
         ctx.use_ext = use_ext
@@ -259,11 +263,12 @@ class EXL3SvhAutograd(torch.autograd.Function):
                 exllamav3_ext.reconstruct_had_slice(
                     unpacked,
                     w_or_trellis,
-                    ctx.k_bits,
                     suh_f16,
                     svh_slice,
-                    n_offset,
-                    n_slice,
+                    float(ctx.k_bits),
+                    bool(ctx.mcg),
+                    bool(ctx.mul1),
+                    int(n_offset),
                 )
                 dx_flat = dx_flat + dy_slice @ unpacked.to(torch.float32).T
                 ones_slice = torch.ones((n_slice,), dtype=torch.float16, device=x.device)
@@ -271,11 +276,12 @@ class EXL3SvhAutograd(torch.autograd.Function):
                 exllamav3_ext.reconstruct_had_slice(
                     unpacked_unit,
                     w_or_trellis,
-                    ctx.k_bits,
                     suh_f16,
                     ones_slice,
-                    n_offset,
-                    n_slice,
+                    float(ctx.k_bits),
+                    bool(ctx.mcg),
+                    bool(ctx.mul1),
+                    int(n_offset),
                 )
                 u_slice = x_flat @ unpacked_unit.to(torch.float32)
                 dsvh[n_offset : n_offset + n_slice] = (dy_slice * u_slice).sum(dim=0)
@@ -667,4 +673,242 @@ def run_polish_job(
         "after_kld": after_kld,
         "patched_keys": patched_keys,
     }
+
+
+def load_shard_map(model_dir: Any) -> dict[str, str]:
+    """Return tensor_key -> relative shard filename map from model.safetensors.index.json or single shard."""
+    import json
+    from pathlib import Path
+
+    root = Path(model_dir)
+    idx_path = root / "model.safetensors.index.json"
+    if idx_path.is_file():
+        data = json.loads(idx_path.read_text(encoding="utf-8"))
+        wmap = data.get("weight_map", {})
+        if isinstance(wmap, dict):
+            return {str(k): str(v) for k, v in wmap.items()}
+    single = root / "model.safetensors"
+    if single.is_file():
+        from safetensors import safe_open
+
+        with safe_open(str(single), framework="pt", device="cpu") as f:
+            return {str(k): "model.safetensors" for k in f.keys()}  # noqa: SIM118
+    return {}
+
+
+class _EXL3SvhOverride:
+    """Stock exllamav3 params['ovr'] shim routing LinearEXL3 through EXL3SvhAutograd with trainable svh."""
+
+    def __init__(
+        self,
+        inner: Any,
+        svh_param: torch.nn.Parameter,
+        *,
+        slice_cols: int = 2048,
+    ) -> None:
+        self.inner = inner
+        self.svh_param = svh_param
+        self.slice_cols = slice_cols
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        params: dict[str, Any],
+        out_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        x_c = x.contiguous()
+        # Keep inner's stored FP16 svh synced to current parameter value for native forward.
+        with torch.no_grad():
+            self.inner.svh.copy_(self.svh_param.detach().to(self.inner.svh.dtype))
+        y = exl3_svh_linear(
+            x_c,
+            self.svh_param,
+            self.inner.suh,
+            self.inner.trellis,
+            getattr(self.inner, "bias", None),
+            slice_cols=self.slice_cols,
+            k_bits=float(getattr(self.inner, "K", 0)),
+            exl3_linear=self.inner,
+        )
+        if out_dtype is not None and y.dtype != out_dtype:
+            y = y.to(out_dtype)
+        return y
+
+
+def _collect_pre_head_hidden(
+    model: Any,
+    batches: list[torch.Tensor],
+    *,
+    ovr: dict[str, Any] | None = None,
+) -> list[torch.Tensor]:
+    """Run exllamav3 Model forward up to final norm (pre-lm_head) on token batches."""
+    hiddens: list[torch.Tensor] = []
+    params: dict[str, Any] = {}
+    if ovr:
+        params["ovr"] = ovr
+    for batch in batches:
+        ids = batch if batch.ndim == 2 else batch.unsqueeze(0)
+        # exllamav3 Model.forward(..., return_last_hidden=True) or module walk fallback
+        if hasattr(model, "prefill"):
+            x = model.forward(ids, params=params, last_id_only=False)
+        else:
+            x = model.forward(ids, params=params)
+        hiddens.append(x)
+    return hiddens
+
+
+def run_exl3_polish(
+    out_dir: Any,
+    ref_dir: Any,
+    *,
+    bits: float,
+    train_batches: list[torch.Tensor],
+    val_batches: list[torch.Tensor],
+    mode: str = "fast",
+    polish_norms: bool = True,
+    steps: int = 12,
+    damp: float = 5e-3,
+    tr_radius: float = 0.03,
+    max_p99_regress: float = 0.03,
+    force: bool = False,
+    alpha: float = 0.1,
+    chunk_size: int = 2048,
+) -> dict[str, Any]:
+    """Live Stage 5 end-to-end KL polish for an exported stock EXL3 directory (svh + optional FP16 RMSNorms).
+
+    Streams BF16 reference once to cache pre-lm_head hidden states, then optimizes FP16 svh
+    (and optionally RMSNorm gamma) against ChunkedSkewedFKL with DiagonalFisherTrustRegion
+    and strict held-out Mean/Med/p99 rollback.
+    """
+    import gc
+
+    if mode == "off" or not should_run_polish(bits, force=force):
+        return {
+            "applied": False,
+            "accepted": False,
+            "reason": f"skipped: polish disabled for bpw={bits:.2f} (hard gate bpw <= 3.0)",
+        }
+
+    if not train_batches or not val_batches:
+        return {
+            "applied": False,
+            "accepted": False,
+            "reason": "skipped: empty train_batches or val_batches",
+        }
+
+    from exllamav3 import Config, Model  # type: ignore[import-not-found]
+    from exllamav3.modules.quant.exl3 import LinearEXL3  # type: ignore[import-not-found]
+
+    shard_map = load_shard_map(out_dir)
+
+    # Pass 1: cache teacher pre-lm_head hidden states and lm_head weight, then free BF16 model.
+    ref_cfg = Config.from_directory(str(ref_dir))
+    ref_model = Model.from_config(ref_cfg)
+    ref_model.load(progressbar=False)
+    lm_head_w: torch.Tensor | None = None
+    for mod in ref_model.modules:
+        if getattr(mod, "key", "") == "lm_head" and hasattr(mod, "inner"):
+            w = getattr(mod.inner, "weight", None)
+            if w is not None:
+                lm_head_w = w.detach().to(torch.float16).cpu()
+                break
+    with torch.no_grad():
+        teacher_train = [h.detach().to(torch.float16).cpu() for h in _collect_pre_head_hidden(ref_model, train_batches)]
+        teacher_val = [h.detach().to(torch.float16).cpu() for h in _collect_pre_head_hidden(ref_model, val_batches)]
+    ref_model.unload()
+    del ref_model, ref_cfg
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    if lm_head_w is None:
+        return {
+            "applied": False,
+            "accepted": False,
+            "reason": "skipped: could not locate lm_head weight on reference model",
+        }
+
+    # Pass 2: load quantized EXL3 model and attach trainable svh (+ optional RMSNorm) parameters.
+    q_cfg = Config.from_directory(str(out_dir))
+    q_model = Model.from_config(q_cfg)
+    q_model.load(progressbar=False)
+    dev = lm_head_w.device
+    if torch.cuda.is_available():
+        dev = torch.device("cuda:0")
+    lm_head_gpu = lm_head_w.to(dev)
+
+    trainable: list[tuple[str, torch.nn.Parameter]] = []
+    ovr: dict[str, _EXL3SvhOverride] = {}
+    for mod in q_model.modules:
+        inner = getattr(mod, "inner", mod)
+        key = str(getattr(mod, "key", ""))
+        if isinstance(inner, LinearEXL3) and hasattr(inner, "svh") and key and "lm_head" not in key:
+            svh_key = f"{key}.svh"
+            if svh_key in shard_map:
+                p = torch.nn.Parameter(inner.svh.detach().to(torch.float32).clone())
+                trainable.append((svh_key, p))
+                ovr[key] = _EXL3SvhOverride(inner, p)
+        elif polish_norms and "norm" in key.lower() and hasattr(mod, "weight"):
+            w = getattr(mod, "weight", None)
+            w_key = f"{key}.weight"
+            if isinstance(w, torch.Tensor) and w.ndim == 1 and w_key in shard_map:
+                p = torch.nn.Parameter(w.detach().to(torch.float32).clone())
+                mod.weight = p
+                trainable.append((w_key, p))
+
+    if not trainable:
+        q_model.unload()
+        return {
+            "applied": False,
+            "accepted": False,
+            "reason": "skipped: no polishable svh or norm tensors found in shard_map",
+        }
+
+    step_idx = {"i": 0}
+
+    def _step_loss() -> torch.Tensor:
+        idx = step_idx["i"] % len(train_batches)
+        step_idx["i"] += 1
+        h_s = _collect_pre_head_hidden(q_model, [train_batches[idx]], ovr=ovr)[0].to(dev)
+        h_t = teacher_train[idx].to(dev)
+        return chunked_skewed_fkl(h_s, h_t, lm_head_gpu, alpha=alpha, chunk_size=chunk_size)
+
+    def _eval_kld() -> dict[str, float]:
+        kls: list[torch.Tensor] = []
+        with torch.no_grad():
+            for b_idx, batch in enumerate(val_batches):
+                h_s = _collect_pre_head_hidden(q_model, [batch], ovr=ovr)[0].to(dev)
+                h_t = teacher_val[b_idx].to(dev)
+                val_loss = chunked_skewed_fkl(h_s, h_t, lm_head_gpu, alpha=0.0, chunk_size=chunk_size)
+                kls.append(val_loss.detach().cpu().reshape(1))
+        vec = torch.cat(kls, dim=0).to(torch.float32)
+        return {
+            "mean": float(vec.mean().item()),
+            "med": float(vec.median().item()),
+            "p99": float(torch.quantile(vec, 0.99).item()) if vec.numel() > 1 else float(vec.max().item()),
+        }
+
+    try:
+        result = run_polish_job(
+            out_dir,
+            bits=bits,
+            mode=mode,
+            svh_params=trainable,
+            step_loss_fn=_step_loss,
+            eval_kld_fn=_eval_kld,
+            shard_map=shard_map,
+            steps=steps,
+            damp=damp,
+            tr_radius=tr_radius,
+            max_p99_regress=max_p99_regress,
+            force=force,
+        )
+    finally:
+        q_model.unload()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    return result
+
 

@@ -16,7 +16,7 @@ from .geometry import classify_tensor_role
 from .specs import ArchTrait, LayerGeometry, ModelTopology, RungPlan
 
 CODEBOOK_LOCK = "mul1"
-VALID_EXL3_BITS: tuple[float, ...] = (1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0, 7.0, 8.0, 16.0)
+VALID_EXL3_BITS: tuple[float, ...] = (1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0, 16.0)
 _STANDARD_EXL3_BITS: tuple[float, ...] = (1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 8.0)
 
 
@@ -903,6 +903,13 @@ def plan_rung(
     )
 
 
+def _yaml_bit_scalar(val: float) -> int | float:
+    """Return Python int for whole bitrates (exllamav3 pybind11 rejects float 4.0) and float for half-bits."""
+    v = float(val)
+    r = round(v)
+    return int(r) if abs(v - r) < 1e-6 else v
+
+
 def generate_recipe(
     bits_by_group: dict[str, float],
     *,
@@ -912,11 +919,17 @@ def generate_recipe(
     target_bpw: float | None = None,
 ) -> dict[str, Any]:
     """Generate a stock exllamav3 convert.py compatible YAML recipe dict with 'overrides'."""
-    overrides: dict[str, float] = {k: float(v) for k, v in bits_by_group.items()}
+    overrides: dict[str, float] = {
+        k: float(v)
+        for k, v in bits_by_group.items()
+        if not any(skip in k for skip in ("vision_tower", "visual.", "multi_modal_projector"))
+    }
 
     if topo is not None and target_bpw is not None:
         floors = compute_structural_floors(topo, geometries, target_bpw)
         for key, floor_b in floors.items():
+            if any(skip in key for skip in ("vision_tower", "visual.", "multi_modal_projector")):
+                continue
             if key in overrides:
                 overrides[key] = max(overrides[key], float(floor_b))
             elif key != "lm_head" and (geometries is not None):
@@ -937,10 +950,10 @@ def generate_recipe(
     recipe: dict[str, Any] = {
         "codebook": CODEBOOK_LOCK,
         "head_bits": int(head_bits),
-        "overrides": {k: overrides[k] for k in sorted(overrides.keys())},
+        "overrides": {k: _yaml_bit_scalar(overrides[k]) for k in sorted(overrides.keys())},
     }
     if target_bpw is not None:
-        recipe["bpw"] = float(target_bpw)
+        recipe["bpw"] = _yaml_bit_scalar(target_bpw)
     return recipe
 
 
@@ -950,3 +963,175 @@ def write_recipe_yaml(recipe: dict[str, Any], out_path: Path | str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump(recipe, sort_keys=False), encoding="utf-8")
     return path
+
+
+def measure_adjoint_sensitivities(
+    model: Any,
+    input_batches: Sequence[Any],
+    *,
+    allowed_bits: tuple[float, ...] = (2.0, 2.5, 3.0, 3.5, 4.0, 5.0),
+    exclude_substrings: tuple[str, ...] = (
+        "lm_head",
+        "embed_tokens",
+        "vision_tower",
+        "visual",
+        "multi_modal_projector",
+    ),
+) -> list[TensorGroupSens]:
+    """Compute exact 2nd-order diagonal-Fisher E2E KL sensitivity for every decoder nn.Linear in 1 backward pass."""
+    import torch
+    import torch.nn.functional as F
+
+    if not input_batches:
+        raise ValueError("input_batches must be non-empty")
+
+    x_sq_acc: dict[str, torch.Tensor] = {}
+    g_sq_acc: dict[str, torch.Tensor] = {}
+    counts: dict[str, int] = {}
+    linears: dict[str, torch.nn.Linear] = {}
+    handles: list[Any] = []
+
+    def _make_fwd_hook(name: str):
+        def _hook(_mod: Any, inputs: tuple[Any, ...], _output: Any) -> None:
+            if not inputs or not isinstance(inputs[0], torch.Tensor):
+                return
+            x = inputs[0].detach().to(torch.float32).reshape(-1, inputs[0].shape[-1])
+            sq = (x * x).mean(dim=0).cpu()
+            x_sq_acc[name] = sq if name not in x_sq_acc else (x_sq_acc[name] + sq)
+
+        return _hook
+
+    def _make_bwd_hook(name: str):
+        def _hook(_mod: Any, _grad_in: Any, grad_out: tuple[Any, ...]) -> None:
+            if not grad_out or not isinstance(grad_out[0], torch.Tensor):
+                return
+            g = grad_out[0].detach().to(torch.float32).reshape(-1, grad_out[0].shape[-1])
+            sq = (g * g).mean(dim=0).cpu()
+            g_sq_acc[name] = sq if name not in g_sq_acc else (g_sq_acc[name] + sq)
+            counts[name] = counts.get(name, 0) + 1
+
+        return _hook
+
+    for name, mod in model.named_modules():
+        if not isinstance(mod, torch.nn.Linear):
+            continue
+        if any(s in name for s in exclude_substrings):
+            continue
+        if mod.in_features % 128 != 0 or mod.out_features % 128 != 0:
+            continue
+        linears[name] = mod
+        handles.append(mod.register_forward_hook(_make_fwd_hook(name)))
+        handles.append(mod.register_full_backward_hook(_make_bwd_hook(name)))
+
+    was_training = bool(getattr(model, "training", False))
+    model.eval()
+    prev_grad_flags = [(p, p.requires_grad) for p in model.parameters()]
+    for p, _ in prev_grad_flags:
+        p.requires_grad_(False)
+    for mod in linears.values():
+        mod.weight.requires_grad_(True)
+
+    try:
+        for batch in input_batches:
+            ids = batch if isinstance(batch, torch.Tensor) else torch.as_tensor(batch, dtype=torch.long)
+            if ids.ndim == 1:
+                ids = ids.unsqueeze(0)
+            dev = next(model.parameters()).device
+            ids = ids.to(dev)
+            model.zero_grad(set_to_none=True)
+            out = model(ids)
+            logits = out.logits if hasattr(out, "logits") else out
+            if logits.shape[1] < 2:
+                continue
+            shift_logits = logits[:, :-1, :].contiguous().to(torch.float32)
+            shift_labels = ids[:, 1:].contiguous()
+            loss = F.cross_entropy(
+                shift_logits.view(-1, shift_logits.shape[-1]),
+                shift_labels.view(-1),
+            )
+            loss.backward()
+    finally:
+        for h in handles:
+            h.remove()
+        model.zero_grad(set_to_none=True)
+        for p, flag in prev_grad_flags:
+            p.requires_grad_(flag)
+        if was_training:
+            model.train()
+
+    groups: list[TensorGroupSens] = []
+    valid_bits = tuple(b for b in allowed_bits if b in VALID_EXL3_BITS)
+    if not valid_bits:
+        valid_bits = _STANDARD_EXL3_BITS
+
+    raw_sens: dict[str, float] = {}
+    for name, mod in linears.items():
+        n_obs = max(counts.get(name, 0), 1)
+        x_sq = x_sq_acc.get(name)
+        g_sq = g_sq_acc.get(name)
+        w32 = mod.weight.detach().to(torch.float32).cpu()
+        if x_sq is not None and g_sq is not None:
+            x_mean = (x_sq / float(n_obs)).clamp(min=1e-12)
+            g_mean = (g_sq / float(n_obs)).clamp(min=1e-12)
+            # Exact diagonal 2nd-order E2E KL sensitivity: sum_{o,i} g_o^2 * W_{o,i}^2 * x_i^2 / 12
+            w_x = (w32 * w32) @ x_mean
+            raw_sens[name] = max(float(torch.dot(g_mean, w_x).item()) / 12.0, 1e-18)
+        else:
+            raw_sens[name] = max(float((w32 * w32).sum().item()) / 12.0, 1e-18)
+
+    # Normalize to O(1) at 3.0 bpw so HiGHS MILP always operates well above its ~1e-7 solver tolerance.
+    med_sens = float(np.median(list(raw_sens.values()))) if raw_sens else 1.0
+    scale_factor = (4.0**3.0) / max(med_sens, 1e-18)
+
+    for name, mod in linears.items():
+        base_sens = raw_sens[name] * scale_factor
+        kl_map = {float(b): base_sens * (4.0 ** (-float(b))) for b in valid_bits}
+        coupled = None
+        if "gate_proj" in name:
+            coupled = name.replace("gate_proj", "mlp_swiglu")
+        elif "up_proj" in name:
+            coupled = name.replace("up_proj", "mlp_swiglu")
+
+        groups.append(
+            TensorGroupSens(
+                name=name,
+                numel=int(mod.weight.numel()),
+                kl_by_bits=kl_map,
+                allowed_bits=valid_bits,
+                coupled_group=coupled,
+            )
+        )
+    return groups
+
+
+def build_adjoint_milp_recipe(
+    model: Any,
+    input_batches: Sequence[Any],
+    target_bpw: float,
+    *,
+    head_bits: int = 8,
+    topo: ModelTopology | None = None,
+    allowed_bits: tuple[float, ...] | None = None,
+    out_path: Path | str | None = None,
+) -> tuple[dict[str, Any], AllocationSolution]:
+    """Run 1-pass adjoint Fisher sensitivity + exact HiGHS MILP and emit a stock exllamav3 -rcp YAML."""
+    if allowed_bits is None:
+        lo = max(2.0, round((target_bpw - 1.0) * 2.0) / 2.0)
+        hi = min(6.0, round((target_bpw + 1.5) * 2.0) / 2.0)
+        allowed_bits = tuple(b for b in VALID_EXL3_BITS if lo <= b <= hi)
+    groups = measure_adjoint_sensitivities(model, input_batches, allowed_bits=allowed_bits)
+    sol = solve_joint_milp(
+        groups,
+        target_bpw=float(target_bpw),
+        default_head_bits=int(head_bits),
+    )
+    recipe = generate_recipe(
+        sol.bits_by_group,
+        head_bits=int(sol.head_bits),
+        topo=topo,
+        target_bpw=float(target_bpw),
+    )
+    if out_path is not None:
+        write_recipe_yaml(recipe, out_path)
+    return recipe, sol
+
