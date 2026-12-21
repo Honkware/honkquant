@@ -7,6 +7,7 @@ import importlib.util
 import json
 import math
 import os
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -58,6 +59,7 @@ class QuantJobConfig:
     cal_data: Path | None = None
     stock_cal: bool = False
     hessians_dir: Path | None = None
+    hessians_one_sided: bool = True
     recipe_path: Path | None = None
     devices: str = "0"
     shard_size_mb: int = 8192
@@ -76,7 +78,13 @@ class QuantJobConfig:
     enable_viterbi_v2: bool = True
     enable_ungated_moe_affinity: bool = True
     enable_adjoint_alloc: bool = False
+    enable_sinkhorn_fisher: bool = True
+    enable_eptp: bool = False
+    eptp_max_tensors: int = 48
     polish_norms: bool = True
+    polish_huber_delta: float = -1.0
+    polish_conf_gamma: float = 0.5
+    polish_ulp_snap: bool = True
     sigma_reg_out_floor: float = 0.05
 
 
@@ -311,7 +319,7 @@ def install_pack_llama_hooks(
         "viterbi_v2_enabled": 1 if enable_viterbi_v2 else 0,
     }
     saved: list[tuple[Any, str, Any]] = []
-    active_hout: dict[str, torch.Tensor | None] = {"H_out": None}
+    tls = threading.local()
     prev_viterbi_env = os.environ.get("PACK_LLAMA_VITERBI_V2")
 
     if enable_viterbi_v2:
@@ -350,6 +358,9 @@ def install_pack_llama_hooks(
             skip_g_scale: bool = False,
             q_fallback: bool = False,
         ) -> Any:
+            if isinstance(quant_args, dict):
+                tls.out_hessian_diag = quant_args.get("out_hessian_diag")
+                tls.x_max_abs = quant_args.get("x_max_abs")
             su_in = su
             if H_diag is not None and not q_fallback and weight.ndim == 2 and weight.shape[0] >= 128:
                 hd = H_diag.reshape(-1)
@@ -422,7 +433,10 @@ def install_pack_llama_hooks(
             if float(qa.get("sigma_reg_out", 0.0)) < sigma_reg_out_floor:
                 qa["sigma_reg_out"] = sigma_reg_out_floor
                 stats["prepare_hout_damped_calls"] += 1
-            active_hout["H_out"] = H_out
+            tls.H_out = H_out
+            enc_mod = _optional_import("encode")
+            if enc_mod is not None and hasattr(enc_mod, "_TLS"):
+                enc_mod._TLS.H_out = H_out
             return orig_prep_hout(H_out, sv, qa, verbose, device)
 
         _patch(exl3_quant_mod, "prepare_H_out", _pl_prepare_H_out)
@@ -431,6 +445,12 @@ def install_pack_llama_hooks(
         exl3_quant_mod, "refit_scales"
     ):
         orig_refit = exl3_quant_mod.refit_scales
+
+        def _clamp_su_overflow(su_t: torch.Tensor, x_max: Any) -> torch.Tensor:
+            if not isinstance(x_max, torch.Tensor) or x_max.numel() != su_t.numel():
+                return su_t
+            lim = (16376.0 * 0.995) / x_max.detach().to(device=su_t.device, dtype=torch.float32).abs().clamp(min=1e-12).reshape(su_t.shape)
+            return torch.clamp(su_t.to(torch.float32), min=-lim, max=lim).to(su_t.dtype)
 
         def _pl_refit_scales(
             weight: torch.Tensor,
@@ -441,9 +461,24 @@ def install_pack_llama_hooks(
             *args: Any,
             **kwargs: Any,
         ) -> Any:
-            ho = active_hout.get("H_out")
-            active_hout["H_out"] = None
-            if enable_two_sided_refit and ho is not None and ho.shape[0] == weight.shape[1]:
+            ho = getattr(tls, "H_out", None)
+            if ho is None:
+                ho = getattr(tls, "out_hessian_diag", None)
+            x_max = getattr(tls, "x_max_abs", None)
+            if x_max is None:
+                enc_mod = _optional_import("encode")
+                if enc_mod is not None and hasattr(enc_mod, "_TLS"):
+                    x_max = getattr(enc_mod._TLS, "x_max_abs", None)
+                    enc_mod._TLS.x_max_abs = None
+            tls.H_out = None
+            tls.out_hessian_diag = None
+            tls.x_max_abs = None
+            if (
+                enable_two_sided_refit
+                and isinstance(ho, torch.Tensor)
+                and ho.ndim == 2
+                and ho.shape[0] == weight.shape[1]
+            ):
                 ho_dev = ho.to(device=weight.device, dtype=weight.dtype)
                 r_f, c_f = refit_2hess_fn(weight, weight_q, H, ho_dev)
                 wq_new = weight_q * r_f.view(-1, 1) * c_f.view(1, -1)
@@ -451,22 +486,28 @@ def install_pack_llama_hooks(
                 sv_f = sv.reshape(-1) * c_f.reshape(-1)
                 if enable_fp16_gauge_balance:
                     su_f, sv_f = balance_fn(su_f, sv_f)
+                    su_f = _clamp_su_overflow(su_f, x_max)
                     stats["fp16_gauge_balance_calls"] += 1
                 stats["two_sided_refit_calls"] += 1
+                den_e = max(
+                    float(((H @ weight) * (weight @ ho_dev)).sum().item()),
+                    1e-30,
+                )
                 e_b = float(
                     ((H @ (weight - weight_q)) * ((weight - weight_q) @ ho_dev)).sum().item()
-                )
+                ) / den_e
                 e_a = float(
                     ((H @ (weight - wq_new)) * ((weight - wq_new) @ ho_dev)).sum().item()
-                )
-                return wq_new, su_f, sv_f, e_b, e_a
+                ) / den_e
+                return wq_new, su_f.view(su.shape), sv_f.view(sv.shape), e_b, e_a
 
             res = orig_refit(weight, weight_q, H, su, sv, *args, **kwargs)
             if enable_fp16_gauge_balance and isinstance(res, tuple) and len(res) >= 3:
                 wq_r, su_r, sv_r = res[0], res[1], res[2]
                 su_b, sv_b = balance_fn(su_r, sv_r)
+                su_b = _clamp_su_overflow(su_b, x_max)
                 stats["fp16_gauge_balance_calls"] += 1
-                return (wq_r, su_b, sv_b, *res[3:])
+                return (wq_r, su_b.view(su_r.shape), sv_b.view(sv_r.shape), *res[3:])
             return res
 
         _patch(exl3_quant_mod, "refit_scales", _pl_refit_scales)
@@ -824,7 +865,7 @@ def build_convert_argv(cfg: QuantJobConfig, topo: ModelTopology) -> list[str]:
     if cfg.resume:
         argv.append("-r")
     if cfg.recipe_path is not None:
-        argv.extend(["-b", f"{cfg.target_bpw:g}", "-rcp", str(cfg.recipe_path)])
+        argv.extend(["-b", f"{cfg.target_bpw:g}", "-hb", f"{cfg.head_bits:g}", "-rcp", str(cfg.recipe_path)])
     else:
         argv.extend(["-b", f"{cfg.target_bpw:g}", "-hb", f"{cfg.head_bits:g}"])
     if topo.has_vision:
@@ -839,6 +880,8 @@ def build_convert_argv(cfg: QuantJobConfig, topo: ModelTopology) -> list[str]:
         argv.extend(["-cd", str(cfg.cal_data)])
     if cfg.hessians_dir is not None:
         argv.extend(["-hess", str(cfg.hessians_dir), "--out_scales", "yaqa"])
+        if cfg.hessians_one_sided:
+            argv.append("-h1")
     else:
         argv.extend(["--out_scales", "auto"])
     if topo.is_moe and cfg.moe_affinity_eps > 0.0:
@@ -1043,6 +1086,7 @@ def run_quant_job(
     cfg.out_dir.mkdir(parents=True, exist_ok=True)
 
     recipe_path = cfg.recipe_path
+    eff_hessians_dir = cfg.hessians_dir
     if recipe_path is None:
         recipe_path = cfg.work_dir / "pack_llama_recipe.yaml"
         built_adjoint = False
@@ -1064,6 +1108,7 @@ def run_quant_job(
                 )
                 if hasattr(hf_model, "gradient_checkpointing_enable"):
                     hf_model.gradient_checkpointing_enable()
+                adj_hout_dir = eff_hessians_dir or (cfg.work_dir / "hout_diag")
                 build_adjoint_milp_recipe(
                     hf_model,
                     batches,
@@ -1071,7 +1116,11 @@ def run_quant_job(
                     head_bits=int(round(cfg.head_bits)),
                     topo=topo,
                     out_path=recipe_path,
+                    hout_dir=adj_hout_dir,
+                    export_full_hout=not cfg.hessians_one_sided,
                 )
+                if eff_hessians_dir is None:
+                    eff_hessians_dir = adj_hout_dir
                 del hf_model
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
@@ -1104,7 +1153,8 @@ def run_quant_job(
         cal_cols=cfg.cal_cols,
         cal_data=cfg.cal_data,
         stock_cal=cfg.stock_cal,
-        hessians_dir=cfg.hessians_dir,
+        hessians_dir=eff_hessians_dir,
+        hessians_one_sided=cfg.hessians_one_sided,
         recipe_path=recipe_path,
         devices=cfg.devices,
         shard_size_mb=cfg.shard_size_mb,
@@ -1122,6 +1172,14 @@ def run_quant_job(
         enable_fp16_gauge_balance=cfg.enable_fp16_gauge_balance,
         enable_viterbi_v2=cfg.enable_viterbi_v2,
         enable_ungated_moe_affinity=cfg.enable_ungated_moe_affinity,
+        enable_adjoint_alloc=cfg.enable_adjoint_alloc,
+        enable_sinkhorn_fisher=cfg.enable_sinkhorn_fisher,
+        enable_eptp=cfg.enable_eptp,
+        eptp_max_tensors=cfg.eptp_max_tensors,
+        polish_norms=cfg.polish_norms,
+        polish_huber_delta=cfg.polish_huber_delta,
+        polish_conf_gamma=cfg.polish_conf_gamma,
+        polish_ulp_snap=cfg.polish_ulp_snap,
         sigma_reg_out_floor=cfg.sigma_reg_out_floor,
     )
     argv = build_convert_argv(eff_cfg, topo)
@@ -1138,6 +1196,7 @@ def run_quant_job(
                 enable_overflow_guard=True,
                 enable_kron_refit=cfg.enable_two_sided_refit,
                 enable_gdn_out=topo.has_gdn_or_mamba,
+                enable_sinkhorn_fisher=cfg.enable_sinkhorn_fisher,
                 enforce_gate_up_lockstep=True,
                 traits=topo.traits,
             )
@@ -1152,16 +1211,20 @@ def run_quant_job(
     if encode_mod is not None and hasattr(encode_mod, "install_block_vo_hooks"):
         vo_handle = encode_mod.install_block_vo_hooks(convert_mod, traits=topo.traits)
 
+    # Avoid double-wrapping regularize or refit_scales when encode hooks already handle them.
+    runner_enable_salience = cfg.enable_salience_suh and not bool(encode_hook_status.get("regularize"))
+    runner_enable_two_sided = cfg.enable_two_sided_refit and not bool(encode_hook_status.get("refit_scales"))
+
     try:
         with install_pack_llama_hooks(
             exl3_quant_mod=exl3_quant_mod,
             exl3_linear_mod=exl3_linear_mod,
             exl3_moe_aff_mod=exl3_moe_aff_mod,
-            enable_salience_suh=cfg.enable_salience_suh,
+            enable_salience_suh=runner_enable_salience,
             enable_slab_out_scales=cfg.enable_slab_out_scales,
             enable_quadratic_moe_h=cfg.enable_quadratic_moe_h,
             enable_hot_first=cfg.enable_hot_first,
-            enable_two_sided_refit=cfg.enable_two_sided_refit,
+            enable_two_sided_refit=runner_enable_two_sided,
             enable_fp16_gauge_balance=cfg.enable_fp16_gauge_balance,
             enable_viterbi_v2=cfg.enable_viterbi_v2,
             enable_ungated_moe_affinity=cfg.enable_ungated_moe_affinity,
@@ -1178,25 +1241,47 @@ def run_quant_job(
         if encode_hook_status and encode_mod is not None and hasattr(encode_mod, "remove_exl3_hooks"):
             encode_mod.remove_exl3_hooks(target_module=exl3_quant_mod)
 
+    def _load_cal_split(cal_path: Path) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+        from safetensors.torch import load_file as _st_load
+
+        cal_tensors = _st_load(str(cal_path))
+        ids = next(iter(cal_tensors.values()))
+        seq_len = min(int(ids.shape[1]), 1024)
+        n_rows = int(ids.shape[0])
+        g_shuf = torch.Generator(device="cpu").manual_seed(2026)
+        perm = torch.randperm(n_rows, generator=g_shuf)
+        ids_shuf = ids[perm, :seq_len]
+        val_n = min(16, max(1, n_rows // 10))
+        train_n = max(1, n_rows - val_n)
+        return (
+            [ids_shuf[i : i + 1] for i in range(train_n)],
+            [ids_shuf[train_n + i : train_n + i + 1] for i in range(val_n)],
+        )
+
+    eptp_result: dict[str, Any] = {"applied": False, "accepted_keys": [], "reason": "disabled"}
+    if cfg.enable_eptp and cfg.cal_data and Path(cfg.cal_data).is_file():
+        eptp_mod = _optional_import("eptp")
+        if eptp_mod is not None and hasattr(eptp_mod, "run_exl3_eptp_job"):
+            try:
+                train_batches, val_batches = _load_cal_split(Path(cfg.cal_data))
+                eptp_result = eptp_mod.run_exl3_eptp_job(
+                    cfg.out_dir,
+                    cfg.in_dir,
+                    train_batches=train_batches,
+                    val_batches=val_batches,
+                    hessians_dir=eff_hessians_dir,
+                    max_tensors=cfg.eptp_max_tensors,
+                )
+            except Exception as exc:
+                eptp_result = {"applied": False, "accepted_keys": [], "reason": f"error: {exc}"}
+
     polish_applied = False
     polish_result: dict[str, Any] = {"applied": False, "accepted": False, "reason": "disabled"}
     if cfg.polish_mode != "off" and cfg.target_bpw <= POLISH_MAX_BPW:
         polish_mod = _optional_import("polish")
         if polish_mod is not None and hasattr(polish_mod, "run_exl3_torch_polish") and cfg.cal_data and Path(cfg.cal_data).is_file():
             try:
-                from safetensors.torch import load_file as _st_load
-
-                cal_tensors = _st_load(str(cfg.cal_data))
-                ids = next(iter(cal_tensors.values()))
-                seq_len = min(int(ids.shape[1]), 1024)
-                n_rows = int(ids.shape[0])
-                g_shuf = torch.Generator(device="cpu").manual_seed(2026)
-                perm = torch.randperm(n_rows, generator=g_shuf)
-                ids_shuf = ids[perm, :seq_len]
-                val_n = min(16, max(1, n_rows // 10))
-                train_n = max(1, n_rows - val_n)
-                train_batches = [ids_shuf[i : i + 1] for i in range(train_n)]
-                val_batches = [ids_shuf[train_n + i : train_n + i + 1] for i in range(val_n)]
+                train_batches, val_batches = _load_cal_split(Path(cfg.cal_data))
                 steps = 64 if cfg.polish_mode == "fast" else 128
                 polish_result = polish_mod.run_exl3_torch_polish(
                     cfg.out_dir,
@@ -1217,6 +1302,10 @@ def run_quant_job(
                     alpha=0.1,
                     shuffle_seed=42,
                     force=cfg.target_bpw > POLISH_AUTO_MAX_BPW,
+                    bitrate_lr_scale=True,
+                    huber_delta=cfg.polish_huber_delta,
+                    conf_gamma=cfg.polish_conf_gamma,
+                    ulp_snap=cfg.polish_ulp_snap,
                 )
                 polish_applied = bool(polish_result.get("accepted", False))
             except Exception as exc:
@@ -1233,6 +1322,12 @@ def run_quant_job(
             "pack_llama_effort": cfg.effort,
             "pack_llama_polish_applied": polish_applied,
             "pack_llama_polish_reason": polish_result.get("reason", ""),
+            "pack_llama_sinkhorn_fisher": cfg.enable_sinkhorn_fisher,
+            "pack_llama_eptp_enabled": cfg.enable_eptp,
+            "pack_llama_eptp_applied": bool(eptp_result.get("applied", False)),
+            "pack_llama_eptp_accepted": len(eptp_result.get("accepted_keys", [])),
+            "pack_llama_eptp_reason": eptp_result.get("reason", ""),
+            "pack_llama_eptp_max_tensors": cfg.eptp_max_tensors,
             "pack_llama_hooks": hook_stats,
             "pack_llama_encode_hooks": encode_hook_status,
         },
@@ -1243,6 +1338,7 @@ def run_quant_job(
         "topology": topo.arch,
         "recipe_path": str(recipe_path),
         "calibration": cal_mode,
+        "eptp_result": eptp_result,
         "polish_applied": polish_applied,
         "polish_result": polish_result,
         "argv": argv,

@@ -49,10 +49,15 @@ def _cmd_quant(args: argparse.Namespace) -> int:
         cal_data=Path(args.cal_data) if args.cal_data else None,
         stock_cal=bool(args.stock_cal),
         hessians_dir=Path(args.hessians) if args.hessians else None,
+        hessians_one_sided=not bool(args.two_sided_hout),
         recipe_path=Path(args.recipe) if args.recipe else None,
         devices=args.devices,
         effort=args.effort,
         polish_mode=args.polish,
+        enable_adjoint_alloc=bool(args.adjoint_alloc),
+        enable_eptp=bool(args.eptp),
+        eptp_max_tensors=int(args.eptp_max_tensors),
+        polish_ulp_snap=not bool(args.no_ulp_snap),
         moe_affinity_eps=args.moe_affinity_eps,
         no_swap=bool(args.no_swap),
         resume=bool(args.resume),
@@ -177,6 +182,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Force pure stock calibration (default: pack-llama Zero-Gen 80/20 + cold-expert supplemental pass)",
     )
     qnt.add_argument("--hessians", default=None)
+    qnt.add_argument(
+        "--two-sided-hout",
+        action="store_true",
+        help="Use full LW-QIS two-sided H_out instead of diagonal -h1 hout_diag",
+    )
+    qnt.add_argument(
+        "--adjoint-alloc",
+        action="store_true",
+        help="Run stratified exact-Fisher sensitivity + HiGHS MILP allocation and auto-export hout_diag",
+    )
+    qnt.add_argument("--eptp", action="store_true", help="Enable selective E2E-Proximal Trellis Re-Packing")
+    qnt.add_argument("--eptp-max-tensors", type=int, default=48, help="Max tensors for selective EPTP re-packing")
+    qnt.add_argument("--no-ulp-snap", action="store_true", help="Disable gradient-guided FP16 ULP snapping after polish")
     qnt.add_argument("--recipe", default=None)
     qnt.add_argument("--devices", default="0")
     qnt.add_argument("--effort", choices=("standard", "high"), default="standard")

@@ -268,6 +268,20 @@ def test_recipes_inspect_doctor_and_mocked_quant_job(tmp_path: Path) -> None:
     assert "-cb" in argv and argv[argv.index("-cb") + 1] == "mul1"
     assert "-mae" in argv
 
+    argv_h = build_convert_argv(
+        QuantJobConfig(
+            in_dir=in_dir,
+            work_dir=work_dir,
+            out_dir=out_dir,
+            target_bpw=2.80,
+            hessians_dir=tmp_path / "hout",
+            devices="0",
+        ),
+        topo,
+    )
+    assert "--out_scales" in argv_h and argv_h[argv_h.index("--out_scales") + 1] == "yaqa"
+    assert "-h1" in argv_h
+
     mock_parser = argparse.ArgumentParser()
     mock_parser.add_argument("-i", "--in_dir")
     mock_parser.add_argument("-w", "--work_dir")
@@ -279,6 +293,7 @@ def test_recipes_inspect_doctor_and_mocked_quant_job(tmp_path: Path) -> None:
     mock_parser.add_argument("-d", "--devices")
     mock_parser.add_argument("-eb", "--embed_bits", type=int)
     mock_parser.add_argument("-b", "--bits", type=float)
+    mock_parser.add_argument("-hb", "--head_bits", type=float)
     mock_parser.add_argument("-rcp", "--recipe")
     mock_parser.add_argument("-vb", "--vision_bits", type=int)
     mock_parser.add_argument("-mb", "--mtp_bits", type=float)
@@ -341,3 +356,184 @@ def test_shared_moe_yaqa_exporter(tmp_path: Path) -> None:
     loaded = load_file(str(tmp_path / "hess" / "model.layers.0.ffn.experts.1.w2.safetensors"))
     assert torch.allclose(loaded["hout"], packed)
     assert torch.allclose(loaded["hout_diag"], torch.diagonal(hout))
+
+def test_cli_new_sota_flags_parse_into_config() -> None:
+    from pack_llama.cli import build_parser
+
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "quant",
+            "--model",
+            "m",
+            "--work-dir",
+            "w",
+            "--out-dir",
+            "o",
+            "--bits",
+            "2.5",
+            "--two-sided-hout",
+            "--adjoint-alloc",
+            "--eptp",
+            "--eptp-max-tensors",
+            "32",
+            "--no-ulp-snap",
+        ]
+    )
+    assert args.two_sided_hout is True
+    assert args.adjoint_alloc is True
+    assert not hasattr(args, "coreq")
+    assert args.eptp is True
+    assert args.eptp_max_tensors == 32
+    assert args.no_ulp_snap is True
+
+
+def test_hook_tls_forwarding_shapes_and_no_double_wrap(tmp_path: Path, monkeypatch) -> None:
+    from pack_llama import encode as enc_mod
+    from pack_llama import eptp as eptp_mod
+    from pack_llama.runner import install_pack_llama_hooks
+
+    # 1. prepare_H_out forwards H_out into encode._TLS; refit_scales preserves (k, 1)/(1, n) shapes.
+    wt = torch.randn((32, 32), dtype=torch.float32)
+    qt = wt + 0.05 * torch.randn_like(wt)
+    h_in = torch.eye(32, dtype=torch.float32)
+    h_out = torch.eye(32, dtype=torch.float32) * 2.0
+    su = torch.ones((32, 1), dtype=torch.float32)
+    sv = torch.ones((1, 32), dtype=torch.float32)
+
+    q_mod = SimpleNamespace(
+        prepare_H_out=lambda ho, s, qa, v, d: ho,
+        refit_scales=lambda w, q, h, s_u, s_v, *a, **kw: (q, s_u, s_v, 1.0, 0.9),
+    )
+    enc_mod._TLS.H_out = None
+    with install_pack_llama_hooks(
+        exl3_quant_mod=q_mod,
+        exl3_linear_mod=SimpleNamespace(),
+        enable_salience_suh=False,
+        enable_two_sided_refit=True,
+        enable_fp16_gauge_balance=True,
+    ):
+        q_mod.prepare_H_out(h_out, sv, {}, False, "cpu")
+        assert enc_mod._TLS.H_out is h_out
+        _wq, su_out, sv_out, _eb, _ea = q_mod.refit_scales(wt, qt, h_in, su, sv)
+        assert su_out.shape == (32, 1)
+        assert sv_out.shape == (1, 32)
+    enc_mod._TLS.H_out = None
+
+    # 2. run_quant_job skips runner regularize/2-sided-refit double-wrap when encode hooks install,
+    #    and calls eptp.run_exl3_eptp_job when enable_eptp=True.
+    in_dir = tmp_path / "base"
+    out_dir = tmp_path / "out"
+    work_dir = tmp_path / "work"
+    in_dir.mkdir()
+    (in_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["LlamaForCausalLM"],
+                "hidden_size": 128,
+                "num_hidden_layers": 1,
+                "vocab_size": 256,
+            }
+        ),
+        encoding="utf-8",
+    )
+    cal_path = tmp_path / "cal.safetensors"
+    save_file({"input_ids": torch.randint(0, 256, (10, 32), dtype=torch.long)}, str(cal_path))
+
+    reg_calls: list[str] = []
+
+    def _base_reg(*a, **kw):
+        reg_calls.append("orig")
+        return (True, a[0], 1.0, a[1], a[2])
+
+    q_mod2 = SimpleNamespace(
+        had_k=128,
+        had_n=128,
+        codebook_scale=1.24371088,
+        block_rms=lambda x, dim, keepdim=True: torch.sqrt(x.float().square().mean(dim=dim, keepdim=keepdim) + 1e-12),
+        blockwise_preapply_had_r_=lambda x, n: x,
+        blockwise_preapply_had_l_=lambda x, k: x,
+        g_scale_gss=lambda ww, flag, qa, pb=None: (1.0, torch.tensor(0.01)),
+        regularize=_base_reg,
+        refit_scales=lambda w, q, h, s_u, s_v, *a, **kw: (q, s_u, s_v, 1.0, 0.9),
+    )
+
+    eptp_called: dict[str, object] = {}
+
+    def _fake_eptp(o_dir, r_dir, *, train_batches, val_batches, hessians_dir=None, max_tensors=48):
+        eptp_called["out_dir"] = str(o_dir)
+        eptp_called["ref_dir"] = str(r_dir)
+        eptp_called["max_tensors"] = max_tensors
+        eptp_called["n_train"] = len(train_batches)
+        eptp_called["n_val"] = len(val_batches)
+        return {"applied": True, "accepted_keys": ["k0"], "rejected_keys": [], "reason": "improved"}
+
+    monkeypatch.setattr(eptp_mod, "run_exl3_eptp_job", _fake_eptp)
+
+    import argparse
+
+    mock_parser = argparse.ArgumentParser()
+    for flag, dest in (
+        ("-i", "in_dir"),
+        ("-w", "work_dir"),
+        ("-o", "out_dir"),
+        ("-cb", "codebook"),
+        ("-ss", "shard_size"),
+        ("-cr", "cal_rows"),
+        ("-cc", "cal_cols"),
+        ("-cd", "cal_data"),
+        ("-d", "devices"),
+        ("-eb", "embed_bits"),
+        ("-b", "bits"),
+        ("-hb", "head_bits"),
+        ("-rcp", "recipe"),
+        ("-hess", "hessians"),
+    ):
+        mock_parser.add_argument(flag, f"--{dest}", dest=dest, default=None)
+    mock_parser.add_argument("--out_scales", default=None)
+    mock_parser.add_argument("-h1", action="store_true")
+    mock_parser.add_argument("-r", action="store_true")
+
+    def _mock_main(in_args, _state):
+        o_p = Path(in_args.out_dir)
+        o_p.mkdir(parents=True, exist_ok=True)
+        (o_p / "config.json").write_text((in_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
+        (o_p / "quantization_config.json").write_text(
+            json.dumps({"quant_method": "exl3", "format": "mul1", "bits": 2.5, "head_bits": 8}),
+            encoding="utf-8",
+        )
+        save_file(
+            {
+                "model.layers.0.self_attn.q_proj.trellis": torch.zeros((8, 8, 40), dtype=torch.int16),
+                "model.layers.0.self_attn.q_proj.suh": torch.ones((128,), dtype=torch.float16),
+                "model.layers.0.self_attn.q_proj.svh": torch.ones((128,), dtype=torch.float16),
+                "model.layers.0.self_attn.q_proj.mul1": torch.tensor([1], dtype=torch.int32),
+            },
+            str(o_p / "model.safetensors"),
+        )
+        # Call regularize inside main to verify hook_stats['salience_suh_calls'] stays 0 (no double wrap).
+        h_d = torch.ones(128)
+        h_d[0] = 2000.0
+        q_mod2.regularize(torch.randn((128, 128)), torch.ones((128, 1)), torch.ones((1, 128)), {"apply_out_scales": True}, False, h_d, None)
+
+    mock_conv = SimpleNamespace(parser=mock_parser, prepare=lambda a: (a, {}, True, ""), main=_mock_main)
+    cfg = QuantJobConfig(
+        in_dir=in_dir,
+        work_dir=work_dir,
+        out_dir=out_dir,
+        target_bpw=2.5,
+        cal_data=cal_path,
+        enable_eptp=True,
+        eptp_max_tensors=16,
+    )
+    summary = run_quant_job(cfg, convert_mod=mock_conv, exl3_quant_mod=q_mod2, exl3_linear_mod=SimpleNamespace())
+    assert summary["hook_stats"]["salience_suh_calls"] == 0
+    assert summary["hook_stats"]["two_sided_refit_calls"] == 0
+    assert summary["eptp_result"]["applied"] is True
+    assert eptp_called["max_tensors"] == 16
+    assert eptp_called["n_train"] == 9 and eptp_called["n_val"] == 1
+    qcfg = json.loads((out_dir / "quantization_config.json").read_text(encoding="utf-8"))
+    assert qcfg["pack_llama_eptp_applied"] is True
+    assert qcfg["pack_llama_eptp_accepted"] == 1
+    assert "pack_llama_coreq_enabled" not in qcfg
+
