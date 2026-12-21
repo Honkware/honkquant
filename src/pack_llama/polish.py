@@ -319,7 +319,7 @@ def exl3_svh_linear(
 
 
 class _ChunkedSkewedFKLFn(torch.autograd.Function):
-    """Exact 2-pass vocab-chunked skewed forward KL with zero top-K truncation."""
+    """Exact 2-pass vocab-chunked skewed forward KL with softcap, log-Huber, and confidence weighting."""
 
     @staticmethod
     def forward(  # type: ignore[override]
@@ -330,6 +330,10 @@ class _ChunkedSkewedFKLFn(torch.autograd.Function):
         alpha: float,
         temperature: float,
         chunk_size: int,
+        output_multiplier: float = 1.0,
+        final_logit_softcapping: float = 0.0,
+        huber_delta: float = 0.0,
+        conf_gamma: float = 0.0,
     ) -> torch.Tensor:
         orig_shape = h_student.shape
         d_model = orig_shape[-1]
@@ -352,59 +356,105 @@ class _ChunkedSkewedFKLFn(torch.autograd.Function):
         n_tok = hs.shape[0]
         vocab = w.shape[1] if transposed else w.shape[0]
         inv_t = 1.0 / max(temperature, 1e-6)
+        out_mult = float(output_multiplier)
+        softcap = float(final_logit_softcapping)
+        h_delta = float(huber_delta)
+        c_gamma = float(conf_gamma)
         a = max(0.0, min(1.0 - 1e-7, float(alpha)))
         csize = max(1, int(chunk_size))
         eps = 1e-12
 
-        # Pass 1: exact streaming log-sum-exp across vocab chunks.
+        def _chunk_logits(h_mat: torch.Tensor, wc: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+            z = (h_mat @ wc.T) * out_mult
+            if softcap > 0.0:
+                t = torch.tanh(z / softcap)
+                return (softcap * t) * inv_t, (out_mult * inv_t) * (1.0 - t * t)
+            return z * inv_t, None
+
+        # Pass 1: exact streaming log-sum-exp (and teacher max logit for confidence weighting).
         lse_s = torch.full((n_tok,), float("-inf"), dtype=torch.float32, device=hs.device)
         lse_t = torch.full((n_tok,), float("-inf"), dtype=torch.float32, device=hs.device)
+        max_lt = torch.full((n_tok,), float("-inf"), dtype=torch.float32, device=hs.device)
         for c0 in range(0, vocab, csize):
             c1 = min(vocab, c0 + csize)
             wc = (w[:, c0:c1].T if transposed else w[c0:c1]).to(torch.float32)  # [C, D]
-            ls_c = (hs @ wc.T) * inv_t
-            lt_c = (ht @ wc.T) * inv_t
+            ls_c, _ = _chunk_logits(hs, wc)
+            lt_c, _ = _chunk_logits(ht, wc)
             lse_s = torch.logaddexp(lse_s, torch.logsumexp(ls_c, dim=-1))
             lse_t = torch.logaddexp(lse_t, torch.logsumexp(lt_c, dim=-1))
+            if c_gamma > 0.0:
+                max_lt = torch.maximum(max_lt, lt_c.max(dim=-1).values)
 
-        # Pass 2: exact skewed FKL loss + exact analytical dL/dh_student in a single pass.
-        # dL/ds_j = q_j * (sum_k r_k q_k - r_j), where r_k = (1 - a) * p_k / (a * p_k + (1 - a) * q_k).
-        # Therefore dL/dh = ((w_dot_q) * (q @ W) - (q * r) @ W) * inv_t / n_tok.
-        loss_sum = torch.zeros((), dtype=torch.float32, device=hs.device)
+        if c_gamma > 0.0:
+            max_p = torch.exp((max_lt - lse_t).clamp(max=0.0))
+            c_tok = 1.0 + c_gamma * max_p
+        else:
+            c_tok = torch.ones((n_tok,), dtype=torch.float32, device=hs.device)
+
+        # Pass 2: exact per-token skewed FKL + softcap-Jacobian-weighted d(D_t)/dh_t in a single pass.
+        # For z_j = softcap * tanh(out_mult * (h @ w_j) / softcap) / T,
+        # dz_j/dh = jac_j * w_j where jac_j = (out_mult / T) * (1 - tanh^2(z_raw / softcap)).
+        # dD_t/ds_j = q_j * (w_dot_q_t - r_j), so
+        # dD_t/dh = w_dot_q_t * ((q * jac_s) @ W) - (q * r * jac_s) @ W.
+        d_tok = torch.zeros((n_tok,), dtype=torch.float32, device=hs.device)
         w_dot_q = torch.zeros((n_tok,), dtype=torch.float32, device=hs.device)
         qw_acc = torch.zeros((n_tok, d_model), dtype=torch.float32, device=hs.device)
         qrw_acc = torch.zeros((n_tok, d_model), dtype=torch.float32, device=hs.device)
+        base_jac = out_mult * inv_t
 
         for c0 in range(0, vocab, csize):
             c1 = min(vocab, c0 + csize)
             wc = (w[:, c0:c1].T if transposed else w[c0:c1]).to(torch.float32)  # [C, D]
-            log_q = (hs @ wc.T) * inv_t - lse_s.unsqueeze(-1)
-            log_p = (ht @ wc.T) * inv_t - lse_t.unsqueeze(-1)
+            ls_c, jac_s = _chunk_logits(hs, wc)
+            lt_c, _ = _chunk_logits(ht, wc)
+            log_q = ls_c - lse_s.unsqueeze(-1)
+            log_p = lt_c - lse_t.unsqueeze(-1)
             q = torch.exp(log_q)
             p = torch.exp(log_p)
+            qj = q * jac_s if jac_s is not None else q * base_jac
 
             if a > 0.0:
                 mix = (a * p + (1.0 - a) * q).clamp(min=eps)
-                loss_sum = loss_sum + (p * (log_p - torch.log(mix))).sum()
+                d_tok = d_tok + (p * (log_p - torch.log(mix))).sum(dim=-1)
                 r = (1.0 - a) * (p / mix)
                 w_dot_q = w_dot_q + (r * q).sum(dim=-1)
-                qw_acc = qw_acc + q @ wc
-                qrw_acc = qrw_acc + (q * r) @ wc
+                qw_acc = qw_acc + qj @ wc
+                qrw_acc = qrw_acc + (qj * r) @ wc
             else:
-                loss_sum = loss_sum + (p * (log_p - log_q)).sum()
+                d_tok = d_tok + (p * (log_p - log_q)).sum(dim=-1)
                 w_dot_q = w_dot_q + p.sum(dim=-1)
-                qw_acc = qw_acc + q @ wc
-                qrw_acc = qrw_acc + p @ wc
+                qw_acc = qw_acc + qj @ wc
+                pj = p * jac_s if jac_s is not None else p * base_jac
+                qrw_acc = qrw_acc + pj @ wc
 
-        scale = inv_t / max(1, n_tok)
-        grad_h = (w_dot_q.unsqueeze(-1) * qw_acc - qrw_acc) * scale
+        d_tok_pos = d_tok.clamp(min=0.0)
+        if h_delta > 0.0:
+            loss_tok = c_tok * h_delta * torch.log1p(d_tok_pos / h_delta)
+            tok_mult = c_tok / (1.0 + d_tok_pos / h_delta)
+        else:
+            loss_tok = c_tok * d_tok_pos
+            tok_mult = c_tok
+
+        denom = float(max(1, n_tok))
+        grad_h = (tok_mult.unsqueeze(-1) * (w_dot_q.unsqueeze(-1) * qw_acc - qrw_acc)) / denom
         ctx.save_for_backward(grad_h.reshape(orig_shape).to(h_student.dtype))
-        return loss_sum / max(1, n_tok)
+        return loss_tok.sum() / denom
 
     @staticmethod
     def backward(ctx: Any, grad_out: torch.Tensor):  # type: ignore[override]
         (grad_h,) = ctx.saved_tensors
-        return grad_h * grad_out.to(grad_h.dtype), None, None, None, None, None
+        return (
+            grad_h * grad_out.to(grad_h.dtype),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
 
 
 def chunked_skewed_fkl(
@@ -414,9 +464,25 @@ def chunked_skewed_fkl(
     alpha: float = 0.1,
     temperature: float = 1.0,
     chunk_size: int = 2048,
+    *,
+    output_multiplier: float = 1.0,
+    final_logit_softcapping: float = 0.0,
+    huber_delta: float = 0.0,
+    conf_gamma: float = 0.0,
 ) -> torch.Tensor:
-    """Exact 2-pass vocab-chunked skewed forward KL D_KL(p || a*p + (1-a)*q) with zero top-K truncation."""
-    return _ChunkedSkewedFKLFn.apply(h_student, h_teacher, lm_head_weight, alpha, temperature, chunk_size)
+    """Exact 2-pass vocab-chunked skewed forward KL D_KL(p || a*p + (1-a)*q) with softcap & B-CDMP weighting."""
+    return _ChunkedSkewedFKLFn.apply(
+        h_student,
+        h_teacher,
+        lm_head_weight,
+        alpha,
+        temperature,
+        chunk_size,
+        output_multiplier,
+        final_logit_softcapping,
+        huber_delta,
+        conf_gamma,
+    )
 
 
 class DiagonalFisherTrustRegion(torch.optim.Optimizer):
@@ -986,6 +1052,46 @@ class _ScaledFrozenLinear(torch.nn.Module):
         return y.to(x.dtype)
 
 
+def _extract_logit_scaling(config: Any) -> tuple[float, float]:
+    """Read (output_multiplier, final_logit_softcapping) from HF config or nested text_config."""
+    if config is None:
+        return 1.0, 0.0
+    sub = getattr(config, "text_config", None)
+
+    def _get(attr: str, default: float) -> float:
+        val = getattr(config, attr, None)
+        if val is None and sub is not None:
+            val = getattr(sub, attr, None)
+        return float(default if val is None else val)
+
+    return _get("output_multiplier", 1.0), _get("final_logit_softcapping", 0.0)
+
+
+def snap_fp16_with_grad(
+    param: torch.Tensor,
+    grad: torch.Tensor | None,
+    *,
+    midpoint_band: float = 0.5,
+) -> torch.Tensor:
+    """Round FP32 scale tensor to FP16, flipping near-midpoint entries in the descent direction."""
+    x = param.detach().to(torch.float32)
+    y0_16 = x.to(torch.float16)
+    if grad is None or midpoint_band <= 0.0:
+        return y0_16
+    g = grad.detach().to(device=x.device, dtype=torch.float32)
+    y0 = y0_16.to(torch.float32)
+    inf_neg = torch.full_like(y0_16, float("-inf"))
+    inf_pos = torch.full_like(y0_16, float("inf"))
+    target_16 = torch.where(g > 0.0, inf_neg, inf_pos)
+    y_alt_16 = torch.nextafter(y0_16, target_16)
+    y_alt = y_alt_16.to(torch.float32)
+    mid = 0.5 * (y0 + y_alt)
+    ulp = (y_alt - y0).abs()
+    valid = torch.isfinite(x) & torch.isfinite(g) & (g != 0.0) & torch.isfinite(y_alt) & (ulp > 0.0)
+    near_mid = valid & ((x - mid).abs() <= (0.5 * float(midpoint_band) * ulp))
+    return torch.where(near_mid, y_alt_16, y0_16)
+
+
 @torch.no_grad()
 def _chunked_kl_per_token(
     h_student: torch.Tensor,
@@ -993,8 +1099,10 @@ def _chunked_kl_per_token(
     lm_head_weight: torch.Tensor,
     *,
     chunk_size: int = 4096,
+    output_multiplier: float = 1.0,
+    final_logit_softcapping: float = 0.0,
 ) -> torch.Tensor:
-    """Exact 2-pass vocab-chunked forward KL per token [n_tok] in float32."""
+    """Exact 2-pass vocab-chunked forward KL per token [n_tok] in float32 with optional softcap."""
     hs = h_student.detach().reshape(-1, h_student.shape[-1]).to(torch.float32)
     ht = h_teacher.detach().reshape(-1, h_teacher.shape[-1]).to(torch.float32)
     w = lm_head_weight.detach().to(device=hs.device)
@@ -1003,21 +1111,29 @@ def _chunked_kl_per_token(
     n_tok = hs.shape[0]
     vocab = w.shape[1] if transposed else w.shape[0]
     csize = max(1, int(chunk_size))
+    out_mult = float(output_multiplier)
+    softcap = float(final_logit_softcapping)
+
+    def _logits(h_mat: torch.Tensor, wc: torch.Tensor) -> torch.Tensor:
+        z = (h_mat @ wc.T) * out_mult
+        if softcap > 0.0:
+            z = softcap * torch.tanh(z / softcap)
+        return z
 
     lse_s = torch.full((n_tok,), float("-inf"), dtype=torch.float32, device=hs.device)
     lse_t = torch.full((n_tok,), float("-inf"), dtype=torch.float32, device=hs.device)
     for c0 in range(0, vocab, csize):
         c1 = min(vocab, c0 + csize)
         wc = (w[:, c0:c1].T if transposed else w[c0:c1]).to(torch.float32)
-        lse_s = torch.logaddexp(lse_s, torch.logsumexp(hs @ wc.T, dim=-1))
-        lse_t = torch.logaddexp(lse_t, torch.logsumexp(ht @ wc.T, dim=-1))
+        lse_s = torch.logaddexp(lse_s, torch.logsumexp(_logits(hs, wc), dim=-1))
+        lse_t = torch.logaddexp(lse_t, torch.logsumexp(_logits(ht, wc), dim=-1))
 
     kl = torch.zeros((n_tok,), dtype=torch.float32, device=hs.device)
     for c0 in range(0, vocab, csize):
         c1 = min(vocab, c0 + csize)
         wc = (w[:, c0:c1].T if transposed else w[c0:c1]).to(torch.float32)
-        log_q = hs @ wc.T - lse_s.unsqueeze(-1)
-        log_p = ht @ wc.T - lse_t.unsqueeze(-1)
+        log_q = _logits(hs, wc) - lse_s.unsqueeze(-1)
+        log_p = _logits(ht, wc) - lse_t.unsqueeze(-1)
         p = torch.exp(log_p)
         kl = kl + (p * (log_p - log_q)).sum(dim=-1)
     return kl.clamp(min=0.0)
@@ -1082,13 +1198,20 @@ def run_exl3_torch_polish(
     max_p99_regress: float = 0.03,
     shuffle_seed: int = 42,
     force: bool = False,
+    bitrate_lr_scale: bool = True,
+    huber_delta: float = -1.0,
+    conf_gamma: float = 0.5,
+    damp_eps: float = 1e-4,
+    ulp_snap: bool = True,
+    output_multiplier: float | None = None,
+    final_logit_softcapping: float | None = None,
 ) -> dict[str, Any]:
-    """Differentiable PyTorch-autograd Stage 5 E2E Skewed-FKL polish for stock EXL3 checkpoints.
+    """Differentiable PyTorch-autograd Stage 5 B-CDMP Skewed-FKL polish for stock EXL3 checkpoints.
 
     Reconstructs exact frozen Hadamard trellis weights via stock exllamav3_ext.reconstruct_had_slice,
     jointly optimizes relative FP16 suh + svh (+ optional RMSNorm weights & biases) with STE FP16 rounding
-    against exact ChunkedSkewedFKL to BF16 teacher hidden states, and patches safetensors in-place
-    only if held-out per-token Mean/Med/p99 KLD improves.
+    against exact softcap-aware log-Huber confidence-weighted ChunkedSkewedFKL to BF16 teacher hidden states,
+    and patches safetensors in-place only if held-out per-token Mean/Med/p99 KLD improves.
     """
     import gc
     from pathlib import Path
@@ -1119,6 +1242,9 @@ def run_exl3_torch_polish(
         trust_remote_code=True,
     )
     teacher.eval()
+    cfg_out_mult, cfg_softcap = _extract_logit_scaling(getattr(teacher, "config", None))
+    eff_out_mult = cfg_out_mult if output_multiplier is None else float(output_multiplier)
+    eff_softcap = cfg_softcap if final_logit_softcapping is None else float(final_logit_softcapping)
     lm_head_w = teacher.get_output_embeddings().weight.detach().to(device=dev, dtype=torch.float16)
 
     def _get_pre_head(mdl: Any, batch: torch.Tensor) -> torch.Tensor:
@@ -1149,8 +1275,8 @@ def run_exl3_torch_polish(
     for p in teacher.parameters():
         p.requires_grad_(False)
 
-    # Each entry: (checkpoint_key, trainable_param, export_fn, orig_dtype, is_relative_delta)
-    trainable: list[tuple[str, torch.nn.Parameter, Any, torch.dtype, bool]] = []
+    # Each entry: (checkpoint_key, trainable_param, export_fn, orig_dtype, is_relative_delta, k_bits, base_tensor_or_none)
+    trainable: list[tuple[str, torch.nn.Parameter, Any, torch.dtype, bool, float, torch.Tensor | None]] = []
     mod_items = list(teacher.named_modules())
     for name, mod in mod_items:
         if not name or "lm_head" in name or "embed_tokens" in name:
@@ -1185,11 +1311,15 @@ def run_exl3_torch_polish(
                 parent = teacher.get_submodule(parent_name) if parent_name else teacher
                 setattr(parent, child_name, wrapped)
                 if polish_suh and wrapped.suh_delta is not None:
-                    trainable.append((f"{name}.suh", wrapped.suh_delta, wrapped.effective_suh, suh.dtype, True))
-                trainable.append((f"{name}.svh", wrapped.svh_delta, wrapped.effective_svh, svh.dtype, True))
+                    trainable.append(
+                        (f"{name}.suh", wrapped.suh_delta, wrapped.effective_suh, suh.dtype, True, k_bits, wrapped.suh_base)
+                    )
+                trainable.append(
+                    (f"{name}.svh", wrapped.svh_delta, wrapped.effective_svh, svh.dtype, True, k_bits, wrapped.svh_base)
+                )
                 if polish_bias and isinstance(wrapped.bias, torch.nn.Parameter):
                     dt_b = bias_t.dtype if bias_t is not None else torch.float16
-                    trainable.append((f"{name}.bias", wrapped.bias, lambda w=wrapped: w.bias, dt_b, False))
+                    trainable.append((f"{name}.bias", wrapped.bias, lambda w=wrapped: w.bias, dt_b, False, k_bits, None))
         elif polish_norms and "norm" in name.lower() and hasattr(mod, "weight"):
             w = getattr(mod, "weight", None)
             w_key = f"{name}.weight"
@@ -1197,7 +1327,7 @@ def run_exl3_torch_polish(
             if isinstance(w, torch.Tensor) and w.ndim == 1 and w_disk is not None:
                 w.data = w_disk.detach().to(device=dev, dtype=torch.float32).clone()
                 w.requires_grad_(True)
-                trainable.append((w_key, w, lambda p=w: p, w_disk.dtype, False))
+                trainable.append((w_key, w, lambda p=w: p, w_disk.dtype, False, float(bits), None))
 
     shard_tensors.clear()
     gc.collect()
@@ -1212,7 +1342,7 @@ def run_exl3_torch_polish(
     if hasattr(teacher, "gradient_checkpointing_enable"):
         teacher.gradient_checkpointing_enable()
 
-    originals = {k: p.detach().clone() for k, p, _, _, _ in trainable}
+    originals = {k: p.detach().clone() for k, p, *_ in trainable}
 
     def _eval_val_kld() -> dict[str, float]:
         kls: list[torch.Tensor] = []
@@ -1220,7 +1350,14 @@ def run_exl3_torch_polish(
             for idx, batch in enumerate(val_batches):
                 h_s = _get_pre_head(teacher, batch)
                 h_t = teacher_val[idx].to(dev)
-                tok_kl = _chunked_kl_per_token(h_s, h_t, lm_head_w, chunk_size=chunk_size)
+                tok_kl = _chunked_kl_per_token(
+                    h_s,
+                    h_t,
+                    lm_head_w,
+                    chunk_size=chunk_size,
+                    output_multiplier=eff_out_mult,
+                    final_logit_softcapping=eff_softcap,
+                )
                 kls.append(tok_kl.cpu())
         vec = torch.cat(kls, dim=0).to(torch.float32)
         return {
@@ -1231,17 +1368,29 @@ def run_exl3_torch_polish(
 
     before_kld = _eval_val_kld()
     best_kld = dict(before_kld)
-    best_state = {k: p.detach().clone() for k, p, _, _, _ in trainable}
+    best_state = {k: p.detach().clone() for k, p, *_ in trainable}
 
-    # Relative deltas use lr; direct weights (RMSNorm/bias) use gentler 0.3x lr.
-    rel_params = [p for _, p, _, _, is_rel in trainable if is_rel]
-    dir_params = [p for _, p, _, _, is_rel in trainable if not is_rel]
-    param_groups = []
-    if rel_params:
-        param_groups.append({"params": rel_params, "lr": float(lr)})
-    if dir_params:
-        param_groups.append({"params": dir_params, "lr": float(lr) * 0.3})
-    opt = torch.optim.AdamW(param_groups, weight_decay=0.0)
+    eff_huber_delta = (
+        2.5 * max(float(before_kld["med"]), 1e-4)
+        if float(huber_delta) < 0.0
+        else float(huber_delta)
+    )
+    eff_conf_gamma = max(0.0, float(conf_gamma))
+
+    # Build bitrate-scaled AdamW param groups so high-bit tensors never thrash >1 FP16 ULP.
+    grouped_params: dict[float, list[torch.nn.Parameter]] = {}
+    for _, p, _, _, is_rel, k_b, _ in trainable:
+        if is_rel:
+            if bitrate_lr_scale:
+                mult = min(2.0, max(0.15, 2.0 ** (-(float(k_b) - 2.5))))
+                lr_grp = round(float(lr) * mult, 10)
+            else:
+                lr_grp = float(lr)
+        else:
+            lr_grp = float(lr) * 0.3
+        grouped_params.setdefault(lr_grp, []).append(p)
+    param_groups = [{"params": ps, "lr": g_lr} for g_lr, ps in sorted(grouped_params.items())]
+    opt = torch.optim.AdamW(param_groups, eps=max(1e-8, float(damp_eps)), weight_decay=0.0)
     total_steps = max(1, int(steps))
     wu = max(0, min(int(warmup_steps), total_steps - 1))
 
@@ -1270,32 +1419,42 @@ def run_exl3_torch_polish(
             batch_cursor += 1
             h_s = _get_pre_head(teacher, train_batches[idx])
             h_t = teacher_train[idx].to(dev)
-            kl_loss = chunked_skewed_fkl(h_s, h_t, lm_head_w, alpha=alpha, chunk_size=chunk_size)
+            kl_loss = chunked_skewed_fkl(
+                h_s,
+                h_t,
+                lm_head_w,
+                alpha=alpha,
+                chunk_size=chunk_size,
+                output_multiplier=eff_out_mult,
+                final_logit_softcapping=eff_softcap,
+                huber_delta=eff_huber_delta,
+                conf_gamma=eff_conf_gamma,
+            )
             (kl_loss / float(accum)).backward()
             step_loss += float(kl_loss.detach().item()) / float(accum)
 
         if anchor_wd > 0.0:
             with torch.no_grad():
-                for key, p, _, _, _ in trainable:
+                for key, p, *_ in trainable:
                     if p.grad is not None:
                         p.grad.add_(p.detach() - originals[key], alpha=float(anchor_wd))
 
-        torch.nn.utils.clip_grad_norm_([p for _, p, _, _, _ in trainable], max_norm=1.0)
+        torch.nn.utils.clip_grad_norm_([p for _, p, *_ in trainable], max_norm=1.0)
         opt.step()
         sched.step()
         losses.append(step_loss)
 
         if ((step + 1) % max(1, int(eval_every)) == 0) or (step + 1 == int(steps)):
             cand_kld = _eval_val_kld()
-            ok_cand, cand_reason = evaluate_polish_rollback(best_kld, cand_kld, max_p99_regress=max_p99_regress)
+            ok_cand, _cand_reason = evaluate_polish_rollback(best_kld, cand_kld, max_p99_regress=max_p99_regress)
             val_history.append({"step": step + 1, "train_loss": step_loss, **cand_kld, "ok": ok_cand})
             if ok_cand and cand_kld["mean"] < best_kld["mean"]:
                 best_kld = dict(cand_kld)
-                best_state = {k: p.detach().clone() for k, p, _, _, _ in trainable}
+                best_state = {k: p.detach().clone() for k, p, *_ in trainable}
 
     # Restore best held-out snapshot.
     with torch.no_grad():
-        for key, p, _, _, _ in trainable:
+        for key, p, *_ in trainable:
             p.copy_(best_state[key])
 
     after_kld = best_kld
@@ -1304,18 +1463,64 @@ def run_exl3_torch_polish(
         accepted = False
         reason = f"rejected: no held-out mean improvement ({before_kld['mean']:.5g} -> {after_kld['mean']:.5g})"
 
+    # Optional gradient-guided FP16 ULP snapping (zero val leakage: gradients from train_batches[:4]).
+    ulp_snap_kept = False
+    snapped_export: dict[str, torch.Tensor] = {}
+    if accepted and ulp_snap:
+        opt.zero_grad(set_to_none=True)
+        n_snap = min(4, n_train)
+        for s_i in range(n_snap):
+            idx = train_order[s_i]
+            h_s = _get_pre_head(teacher, train_batches[idx])
+            h_t = teacher_train[idx].to(dev)
+            kl_s = chunked_skewed_fkl(
+                h_s,
+                h_t,
+                lm_head_w,
+                alpha=alpha,
+                chunk_size=chunk_size,
+                output_multiplier=eff_out_mult,
+                final_logit_softcapping=eff_softcap,
+                huber_delta=eff_huber_delta,
+                conf_gamma=eff_conf_gamma,
+            )
+            (kl_s / float(n_snap)).backward()
+
+        with torch.no_grad():
+            for key, p, export_fn, dt, is_rel, _, base_t in trainable:
+                if is_rel and dt == torch.float16 and p.grad is not None and base_t is not None:
+                    eff = export_fn().detach().float()
+                    g_eff = p.grad.detach().float() * torch.where(base_t.detach().float() >= 0.0, 1.0, -1.0)
+                    cand16 = snap_fp16_with_grad(eff, g_eff, midpoint_band=0.5)
+                    snapped_export[key] = cand16
+                    # Write snapped delta into p temporarily to evaluate exact held-out KLD.
+                    safe_base = torch.where(base_t.abs() > 1e-12, base_t, torch.ones_like(base_t))
+                    p.copy_(torch.where(base_t.abs() > 1e-12, cand16.float() / safe_base - 1.0, p))
+            snap_kld = _eval_val_kld()
+            ok_snap, _ = evaluate_polish_rollback(after_kld, snap_kld, max_p99_regress=max_p99_regress)
+            if ok_snap and snap_kld["mean"] < after_kld["mean"]:
+                after_kld = snap_kld
+                ulp_snap_kept = True
+            else:
+                snapped_export.clear()
+                for key, p, *_ in trainable:
+                    p.copy_(best_state[key])
+
     patched_keys: list[str] = []
     if accepted:
         with torch.no_grad():
-            for key, _, export_fn, dt, _ in trainable:
+            for key, _, export_fn, dt, *_ in trainable:
                 rel = shard_map.get(key)
                 if rel is not None:
-                    val_t = export_fn().detach().to(dt).cpu()
+                    if key in snapped_export:
+                        val_t = snapped_export[key].to(dt).cpu()
+                    else:
+                        val_t = export_fn().detach().to(dt).cpu()
                     patch_tensor_in_place(root / rel, key, val_t)
                     patched_keys.append(key)
     else:
         with torch.no_grad():
-            for key, p, _, _, _ in trainable:
+            for key, p, *_ in trainable:
                 p.copy_(originals[key])
 
     gc.collect()
@@ -1334,6 +1539,11 @@ def run_exl3_torch_polish(
         "after_kld": after_kld,
         "val_history": val_history,
         "patched_keys": len(patched_keys),
+        "ulp_snap_kept": ulp_snap_kept,
+        "output_multiplier": eff_out_mult,
+        "final_logit_softcapping": eff_softcap,
+        "huber_delta": eff_huber_delta,
+        "conf_gamma": eff_conf_gamma,
     }
 
 

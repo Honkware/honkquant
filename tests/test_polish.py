@@ -244,3 +244,73 @@ def test_load_shard_map_from_index(tmp_path) -> None:
     smap = load_shard_map(tmp_path)
     assert smap["model.layers.0.self_attn.q_proj.svh"] == "model-00001-of-00002.safetensors"
 
+
+def test_chunked_skewed_fkl_softcap_huber_conf_and_ulp_snap() -> None:
+    from pack_llama.polish import _chunked_kl_per_token, _extract_logit_scaling, snap_fp16_with_grad
+
+    torch.manual_seed(99)
+    n_tok, d_model, vocab = 12, 24, 97
+    h_s = torch.randn((n_tok, d_model), dtype=torch.float32, requires_grad=True)
+    h_t = torch.randn((n_tok, d_model), dtype=torch.float32)
+    w_vd = torch.randn((vocab, d_model), dtype=torch.float32) * 0.4
+
+    out_mult = 0.85
+    softcap = 20.0
+    huber_delta = 0.05
+    conf_gamma = 0.5
+    alpha = 0.1
+
+    h_c = h_s.detach().clone().requires_grad_(True)
+    loss_c = chunked_skewed_fkl(
+        h_c,
+        h_t,
+        w_vd,
+        alpha=alpha,
+        chunk_size=17,
+        output_multiplier=out_mult,
+        final_logit_softcapping=softcap,
+        huber_delta=huber_delta,
+        conf_gamma=conf_gamma,
+    )
+    (grad_c,) = torch.autograd.grad(loss_c, h_c)
+
+    h_ref = h_s.detach().clone().requires_grad_(True)
+    ls = softcap * torch.tanh(((h_ref @ w_vd.T) * out_mult) / softcap)
+    lt = softcap * torch.tanh(((h_t @ w_vd.T) * out_mult) / softcap)
+    p = F.softmax(lt, dim=-1)
+    lp = F.log_softmax(lt, dim=-1)
+    q = F.softmax(ls, dim=-1)
+    mix = (alpha * p + (1.0 - alpha) * q).clamp(min=1e-12)
+    d_tok = (p * (lp - torch.log(mix))).sum(dim=-1).clamp(min=0.0)
+    c_tok = 1.0 + conf_gamma * p.detach().max(dim=-1).values
+    loss_ref = (c_tok * huber_delta * torch.log1p(d_tok / huber_delta)).mean()
+    (grad_ref,) = torch.autograd.grad(loss_ref, h_ref)
+
+    assert abs(float(loss_c.item()) - float(loss_ref.item())) < 1e-5
+    assert float((grad_c - grad_ref).abs().max().item()) < 1e-5
+
+    # Softcap eval parity
+    kl_eval = _chunked_kl_per_token(
+        h_s.detach(), h_t, w_vd, chunk_size=17, output_multiplier=out_mult, final_logit_softcapping=softcap
+    )
+    kl_ref = (p * (lp - F.log_softmax(ls.detach(), dim=-1))).sum(dim=-1).clamp(min=0.0)
+    assert torch.allclose(kl_eval, kl_ref, atol=1e-5)
+
+    # _extract_logit_scaling supports nested text_config
+    class _Sub:
+        output_multiplier = 0.75
+        final_logit_softcapping = 30.0
+
+    class _Cfg:
+        text_config = _Sub()
+
+    assert _extract_logit_scaling(_Cfg()) == (0.75, 30.0)
+
+    # snap_fp16_with_grad flips near-midpoint values toward descent direction
+    base_16 = torch.tensor([1.0], dtype=torch.float16)
+    next_16 = torch.nextafter(base_16, torch.tensor([2.0], dtype=torch.float16))
+    x_mid = torch.tensor([0.5 * (float(base_16) + float(next_16)) - 1e-5], dtype=torch.float32)
+    # Positive grad wants smaller value -> stays at base_16
+    assert float(snap_fp16_with_grad(x_mid, torch.tensor([1.0]), midpoint_band=0.5)) == float(base_16)
+    # Negative grad wants larger value -> snaps up to next_16
+    assert float(snap_fp16_with_grad(x_mid, torch.tensor([-1.0]), midpoint_band=0.5)) == float(next_16)
