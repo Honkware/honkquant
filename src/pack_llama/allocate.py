@@ -992,21 +992,40 @@ def measure_adjoint_sensitivities(
     hout_dir: Path | str | None = None,
     export_full_hout: bool = True,
     max_full_hout_dim: int = 8192,
+    fisher_mode: str = "model_stratified",
+    apply_lw_qis: bool = True,
+    output_multiplier: float = 1.0,
+    final_logit_softcapping: float = 0.0,
+    rank_guard: float = 1e-4,
 ) -> list[TensorGroupSens]:
-    """Compute exact 2nd-order Fisher E2E KL sensitivity (and optional exllamav3 --hessians hout/hout_diag) in 1 pass."""
+    """Compute 2nd-order Fisher E2E KL sensitivity (and optional LW-QIS --hessians hout/hout_diag) in 1 forward pass.
+
+    When fisher_mode == "model_stratified", uses exact top-1 deterministic + 1 conditional-tail draw
+    from the model distribution p = softmax(softcap(logits)) with zero label-noise bias.
+    """
     import torch
     import torch.nn.functional as F
 
     if not input_batches:
         raise ValueError("input_batches must be non-empty")
+    if fisher_mode not in ("model_stratified", "empirical"):
+        raise ValueError(f"Unsupported fisher_mode={fisher_mode!r}; expected 'model_stratified' or 'empirical'")
 
     x_sq_acc: dict[str, torch.Tensor] = {}
     g_sq_acc: dict[str, torch.Tensor] = {}
     g_cov_acc: dict[str, torch.Tensor] = {}
-    counts: dict[str, int] = {}
+    tok_acc: dict[str, int] = {}
+    fwd_obs: dict[str, int] = {}
+    count_toks = [True]
     linears: dict[str, torch.nn.Linear] = {}
     handles: list[Any] = []
     want_hout = hout_dir is not None
+    out_mult = float(output_multiplier)
+    softcap = float(final_logit_softcapping)
+    if out_mult == 1.0 and softcap == 0.0:
+        from .polish import _extract_logit_scaling
+
+        out_mult, softcap = _extract_logit_scaling(getattr(model, "config", None))
 
     def _make_fwd_hook(name: str):
         def _hook(_mod: Any, inputs: tuple[Any, ...], _output: Any) -> None:
@@ -1015,6 +1034,7 @@ def measure_adjoint_sensitivities(
             x = inputs[0].detach().to(torch.float32).reshape(-1, inputs[0].shape[-1])
             sq = (x * x).mean(dim=0).cpu()
             x_sq_acc[name] = sq if name not in x_sq_acc else (x_sq_acc[name] + sq)
+            fwd_obs[name] = fwd_obs.get(name, 0) + 1
 
         return _hook
 
@@ -1026,12 +1046,23 @@ def measure_adjoint_sensitivities(
                 return
             g = grad_out[0].detach().to(torch.float32).reshape(-1, grad_out[0].shape[-1])
             n_tok = max(int(g.shape[0]), 1)
-            sq = (g * g).mean(dim=0).cpu()
-            g_sq_acc[name] = sq if name not in g_sq_acc else (g_sq_acc[name] + sq)
-            if do_full:
-                cov = ((g.T @ g) / float(n_tok)).cpu()
-                g_cov_acc[name] = cov if name not in g_cov_acc else (g_cov_acc[name] + cov)
-            counts[name] = counts.get(name, 0) + 1
+            if fisher_mode == "model_stratified":
+                # Each draw scales per-token NLL by sqrt(w_draw), so summing raw squares/outer
+                # products across Draw 1 (top-1) and Draw 2 (tail) yields exact E_p[g g^T] * n_tok.
+                sq = (g * g).sum(dim=0).cpu()
+                g_sq_acc[name] = sq if name not in g_sq_acc else (g_sq_acc[name] + sq)
+                if do_full:
+                    cov = (g.T @ g).cpu()
+                    g_cov_acc[name] = cov if name not in g_cov_acc else (g_cov_acc[name] + cov)
+                if count_toks[0]:
+                    tok_acc[name] = tok_acc.get(name, 0) + n_tok
+            else:
+                sq = (g * g).mean(dim=0).cpu()
+                g_sq_acc[name] = sq if name not in g_sq_acc else (g_sq_acc[name] + sq)
+                if do_full:
+                    cov = ((g.T @ g) / float(n_tok)).cpu()
+                    g_cov_acc[name] = cov if name not in g_cov_acc else (g_cov_acc[name] + cov)
+                tok_acc[name] = tok_acc.get(name, 0) + 1
 
         return _hook
 
@@ -1066,13 +1097,39 @@ def measure_adjoint_sensitivities(
             logits = out.logits if hasattr(out, "logits") else out
             if logits.shape[1] < 2:
                 continue
-            shift_logits = logits[:, :-1, :].contiguous().to(torch.float32)
-            shift_labels = ids[:, 1:].contiguous()
-            loss = F.cross_entropy(
-                shift_logits.view(-1, shift_logits.shape[-1]),
-                shift_labels.view(-1),
-            )
-            loss.backward()
+            shift_logits = logits[:, :-1, :].contiguous().to(torch.float32) * out_mult
+            if softcap > 0.0:
+                shift_logits = softcap * torch.tanh(shift_logits / softcap)
+            flat_logits = shift_logits.view(-1, shift_logits.shape[-1])
+            if fisher_mode == "model_stratified":
+                log_p = F.log_softmax(flat_logits, dim=-1)
+                with torch.no_grad():
+                    p = torch.exp(log_p)
+                    w1, c1 = p.max(dim=-1)
+                    w2 = (1.0 - w1).clamp(min=0.0)
+                    has_tail = bool((w2 > 1e-9).any())
+                    if has_tail:
+                        p_tail = p.clone()
+                        p_tail.scatter_(1, c1.unsqueeze(1), 0.0)
+                        p_tail = p_tail / p_tail.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+                        c2 = torch.multinomial(p_tail, 1).squeeze(-1)
+                    else:
+                        c2 = c1
+                count_toks[0] = True
+                nll1 = -log_p.gather(1, c1.unsqueeze(1)).squeeze(1)
+                loss1 = (w1.detach().sqrt() * nll1).sum()
+                loss1.backward(retain_graph=has_tail)
+                if has_tail:
+                    model.zero_grad(set_to_none=True)
+                    count_toks[0] = False
+                    nll2 = -log_p.gather(1, c2.unsqueeze(1)).squeeze(1)
+                    loss2 = (w2.detach().sqrt() * nll2).sum()
+                    loss2.backward()
+                    count_toks[0] = True
+            else:
+                shift_labels = ids[:, 1:].contiguous()
+                loss = F.cross_entropy(flat_logits, shift_labels.view(-1))
+                loss.backward()
     finally:
         for h in handles:
             h.remove()
@@ -1091,24 +1148,30 @@ def measure_adjoint_sensitivities(
     if hout_root is not None:
         from safetensors.torch import save_file
 
+        from .hessian import shrink_lw_qis
+
         hout_root.mkdir(parents=True, exist_ok=True)
 
     raw_sens: dict[str, float] = {}
     for name, mod in linears.items():
-        n_obs = max(counts.get(name, 0), 1)
+        n_fwd = max(fwd_obs.get(name, 0), 1)
+        n_tok = max(tok_acc.get(name, 0), 1)
         x_sq = x_sq_acc.get(name)
         g_sq = g_sq_acc.get(name)
         w32 = mod.weight.detach().to(torch.float32).cpu()
         if x_sq is not None and g_sq is not None:
-            x_mean = (x_sq / float(n_obs)).clamp(min=1e-12)
-            g_mean = (g_sq / float(n_obs)).clamp(min=1e-12)
+            x_mean = (x_sq / float(n_fwd)).clamp(min=1e-12)
+            g_mean = (g_sq / float(n_tok)).clamp(min=1e-12)
             # Exact diagonal 2nd-order E2E KL sensitivity: sum_{o,i} g_o^2 * W_{o,i}^2 * x_i^2 / 12
             w_x = (w32 * w32) @ x_mean
             raw_sens[name] = max(float(torch.dot(g_mean, w_x).item()) / 12.0, 1e-18)
             if hout_root is not None:
                 payload: dict[str, torch.Tensor] = {"hout_diag": g_mean.contiguous().cpu()}
                 if name in g_cov_acc:
-                    cov_mean = g_cov_acc[name] / float(n_obs)
+                    cov_mean = g_cov_acc[name] / float(n_tok)
+                    if apply_lw_qis:
+                        n_eff_val = max(float(n_tok), 20.0) if fisher_mode == "model_stratified" else max(float(n_tok * 32), 20.0)
+                        cov_mean = shrink_lw_qis(cov_mean, n_eff=n_eff_val, rank_guard=float(rank_guard))
                     payload["hout"] = _pack_upper_tri_f32(cov_mean)
                 save_file(payload, str(hout_root / f"{name}.safetensors"))
         else:
@@ -1204,7 +1267,171 @@ def _block_group_key(linear_name: str) -> str:
         if len(parts) >= 5 and parts[4] == "experts":
             return ".".join(parts[:5])
         return ".".join(parts[:4])
+    if (
+        len(parts) >= 5
+        and parts[0] == "model"
+        and parts[1] == "language_model"
+        and parts[2] == "layers"
+    ):
+        # e.g. model.language_model.layers.0.self_attn.q_proj -> model.language_model.layers.0.self_attn
+        # e.g. model.language_model.layers.2.feed_forward.experts.3.w1 -> model.language_model.layers.2.feed_forward.experts
+        if len(parts) >= 6 and parts[5] == "experts":
+            return ".".join(parts[:6])
+        return ".".join(parts[:5])
     return linear_name
+
+
+_EMPIRICAL_EXL3_RD: dict[float, float] = {
+    1.5: 9.50,
+    2.0: 3.10,
+    2.5: 1.00,
+    3.0: 0.42,
+    3.5: 0.21,
+    4.0: 0.11,
+    5.0: 0.035,
+    6.0: 0.011,
+    8.0: 0.001,
+}
+
+
+def disaggregate_block_kl_to_tensors(
+    block_kl: dict[str, float],
+    tensor_numels: dict[str, int],
+    tensor_fisher_sens: dict[str, float],
+    *,
+    exact_tensor_kl: dict[str, float] | None = None,
+    block_key_fn: Any = _block_group_key,
+    damp_power: float = 0.5,
+) -> dict[str, float]:
+    """Disaggregate exact block-level E2E KL across member linears via Fisher distortion weights.
+
+    When all members of a block are present in `exact_tensor_kl`, those exact measurements are used directly.
+    """
+    members_by_block: dict[str, list[str]] = {}
+    for name in tensor_numels:
+        members_by_block.setdefault(block_key_fn(name), []).append(name)
+
+    exact = exact_tensor_kl or {}
+    dp = float(damp_power)
+    out: dict[str, float] = {}
+    for bkey, members in members_by_block.items():
+        if all(m in exact for m in members):
+            for m in members:
+                out[m] = max(float(exact[m]), 1e-12)
+            continue
+        b_val = max(float(block_kl.get(bkey, 1e-9)), 1e-12)
+        if dp != 1.0:
+            raw_w = {m: max(float(tensor_fisher_sens.get(m, 1e-12)), 1e-12) ** dp for m in members}
+        else:
+            raw_w = {m: max(float(tensor_fisher_sens.get(m, 1e-12)), 1e-12) for m in members}
+        w_sum = sum(raw_w.values())
+        for m in members:
+            out[m] = max(b_val * (raw_w[m] / max(w_sum, 1e-18)), 1e-12)
+    return out
+
+
+def gate_lm_head_bits(
+    kl_k6: float,
+    kl_k8: float,
+    head_numel: int,
+    marginal_kl_per_bit: float,
+    *,
+    min_rel_margin: float = 0.05,
+) -> int:
+    """Return 6 if saving 2 bits/param on lm_head beats its KL cost inside the decoder budget, else 8."""
+    head_cost = max(0.0, float(kl_k6) - float(kl_k8))
+    decoder_gain = 2.0 * float(max(0, head_numel)) * max(0.0, float(marginal_kl_per_bit))
+    return 6 if decoder_gain > head_cost * (1.0 + max(0.0, float(min_rel_margin))) else 8
+
+
+def build_two_level_tensor_milp_recipe(
+    block_kl: dict[str, float],
+    tensor_numels: dict[str, int],
+    tensor_fisher_sens: dict[str, float],
+    target_bpw: float,
+    *,
+    probe_bpw: float = 2.5,
+    head_bits: int = 8,
+    exact_tensor_kl: dict[str, float] | None = None,
+    long_block_kl: dict[str, float] | None = None,
+    allowed_bits: tuple[float, ...] | None = None,
+    topo: ModelTopology | None = None,
+    out_path: Path | str | None = None,
+    lambda_long: float = 0.15,
+    long_nonreg_eps: float = 0.02,
+    damp_power: float = 0.5,
+) -> tuple[dict[str, Any], AllocationSolution, dict[str, float]]:
+    """Build per-tensor EXL3 recipe via two-level exact-block + Fisher-disaggregated HiGHS MILP."""
+    if not tensor_numels:
+        raise ValueError("tensor_numels must be non-empty")
+    if allowed_bits is None:
+        lo = max(2.0, round((target_bpw - 0.5) * 2.0) / 2.0)
+        hi = min(6.0, round((target_bpw + 1.5) * 2.0) / 2.0)
+        allowed_bits = tuple(b for b in VALID_EXL3_BITS if lo <= b <= hi)
+    valid_bits = tuple(b for b in allowed_bits if b in VALID_EXL3_BITS) or _STANDARD_EXL3_BITS
+
+    tensor_kl = disaggregate_block_kl_to_tensors(
+        block_kl,
+        tensor_numels,
+        tensor_fisher_sens,
+        exact_tensor_kl=exact_tensor_kl,
+        damp_power=damp_power,
+    )
+    long_tensor_kl = (
+        disaggregate_block_kl_to_tensors(
+            long_block_kl, tensor_numels, tensor_fisher_sens, damp_power=damp_power
+        )
+        if long_block_kl is not None
+        else None
+    )
+
+    probe_scale = _EMPIRICAL_EXL3_RD.get(float(probe_bpw), 4.0 ** (-(float(probe_bpw) - 2.5)))
+    groups: list[TensorGroupSens] = []
+    for name, numel in tensor_numels.items():
+        base_kl = tensor_kl[name]
+        kl_map = {
+            float(b): base_kl * (_EMPIRICAL_EXL3_RD.get(float(b), 4.0 ** (-(float(b) - 2.5))) / probe_scale)
+            for b in valid_bits
+        }
+        long_map = None
+        if long_tensor_kl is not None:
+            l_base = long_tensor_kl[name]
+            long_map = {
+                float(b): l_base * (_EMPIRICAL_EXL3_RD.get(float(b), 4.0 ** (-(float(b) - 2.5))) / probe_scale)
+                for b in valid_bits
+            }
+        coupled = None
+        if "gate_proj" in name:
+            coupled = name.replace("gate_proj", "mlp_swiglu")
+        elif "up_proj" in name:
+            coupled = name.replace("up_proj", "mlp_swiglu")
+        groups.append(
+            TensorGroupSens(
+                name=name,
+                numel=int(numel),
+                kl_by_bits=kl_map,
+                long_kl_by_bits=long_map,
+                allowed_bits=valid_bits,
+                coupled_group=coupled,
+            )
+        )
+
+    sol = solve_joint_milp(
+        groups,
+        target_bpw=float(target_bpw),
+        default_head_bits=int(head_bits),
+        lambda_long=float(lambda_long) if long_tensor_kl is not None else 0.0,
+        long_nonreg_eps=float(long_nonreg_eps),
+    )
+    recipe = generate_recipe(
+        sol.bits_by_group,
+        head_bits=int(sol.head_bits),
+        topo=topo,
+        target_bpw=float(target_bpw),
+    )
+    if out_path is not None:
+        write_recipe_yaml(recipe, out_path)
+    return recipe, sol, tensor_kl
 
 
 def measure_exact_block_kl_recipe(
@@ -1218,12 +1445,16 @@ def measure_exact_block_kl_recipe(
     allowed_bits: tuple[float, ...] | None = None,
     out_path: Path | str | None = None,
     chunk_size: int = 4096,
+    long_eval_batches: Sequence[Any] | None = None,
+    tensor_fisher_sens: dict[str, float] | None = None,
+    lambda_long: float = 0.15,
+    long_nonreg_eps: float = 0.02,
 ) -> tuple[dict[str, Any], AllocationSolution, dict[str, float]]:
     """Measure exact single-block E2E KL perturbation from a probe EXL3 checkpoint and solve HiGHS MILP.
 
     Swaps one functional block (e.g., layer.self_attn, layer.mlp, layer.conv, layer.experts) at a time
-    from `probe_exl3_dir` into the BF16 reference model, measures true end-to-end Forward KL, and maps
-    each block through EXL3's empirical rate-distortion curve into `solve_joint_milp`.
+    from `probe_exl3_dir` into the BF16 reference model, measures true softcap-aware end-to-end Forward KL,
+    and optionally disaggregates to per-tensor 416-linear MILP with dual-horizon `long_eval_batches`.
     """
     import gc
 
@@ -1231,7 +1462,12 @@ def measure_exact_block_kl_recipe(
     from safetensors import safe_open
     from transformers import AutoModelForCausalLM
 
-    from .polish import _chunked_kl_per_token, _reconstruct_exl3_unit_weight, load_shard_map
+    from .polish import (
+        _chunked_kl_per_token,
+        _extract_logit_scaling,
+        _reconstruct_exl3_unit_weight,
+        load_shard_map,
+    )
 
     if allowed_bits is None:
         lo = max(2.0, round((target_bpw - 0.5) * 2.0) / 2.0)
@@ -1259,6 +1495,7 @@ def measure_exact_block_kl_recipe(
         trust_remote_code=True,
     )
     model.eval()
+    eff_out_mult, eff_softcap = _extract_logit_scaling(getattr(model, "config", None))
     lm_head_w = model.get_output_embeddings().weight.detach().to(torch.float16).to(dev).clone()
 
     def _get_pre_head(mdl: Any, batch: torch.Tensor) -> torch.Tensor:
@@ -1272,16 +1509,24 @@ def measure_exact_block_kl_recipe(
 
     with torch.no_grad():
         teacher_h = [_get_pre_head(model, b).detach().to(torch.float16).cpu() for b in eval_batches]
+        teacher_h_long = (
+            [_get_pre_head(model, b).detach().to(torch.float16).cpu() for b in long_eval_batches]
+            if long_eval_batches
+            else None
+        )
 
     # Collect quantized linear modules grouped by functional block.
     blocks: dict[str, list[tuple[str, torch.nn.Linear]]] = {}
+    tensor_numels: dict[str, int] = {}
     for name, mod in model.named_modules():
         if not name or "lm_head" in name or "embed_tokens" in name:
             continue
         if isinstance(mod, torch.nn.Linear) and f"{name}.trellis" in shard_map:
             blocks.setdefault(_block_group_key(name), []).append((name, mod))
+            tensor_numels[name] = int(mod.weight.numel())
 
     block_kl: dict[str, float] = {}
+    long_block_kl: dict[str, float] | None = {} if (long_eval_batches and teacher_h_long is not None) else None
     with torch.no_grad():
         for bkey, members in blocks.items():
             saved: list[tuple[torch.nn.Linear, torch.Tensor]] = []
@@ -1309,31 +1554,61 @@ def measure_exact_block_kl_recipe(
             for idx, b in enumerate(eval_batches):
                 h_s = _get_pre_head(model, b)
                 h_t = teacher_h[idx].to(dev)
-                kls.append(_chunked_kl_per_token(h_s, h_t, lm_head_w, chunk_size=chunk_size).mean().item())
+                kls.append(
+                    _chunked_kl_per_token(
+                        h_s,
+                        h_t,
+                        lm_head_w,
+                        chunk_size=chunk_size,
+                        output_multiplier=eff_out_mult,
+                        final_logit_softcapping=eff_softcap,
+                    ).mean().item()
+                )
             block_kl[bkey] = max(float(sum(kls) / max(1, len(kls))), 1e-9)
+
+            if long_block_kl is not None and long_eval_batches is not None and teacher_h_long is not None:
+                lkls = []
+                for idx, b in enumerate(long_eval_batches):
+                    h_s = _get_pre_head(model, b)
+                    h_t = teacher_h_long[idx].to(dev)
+                    lkls.append(
+                        _chunked_kl_per_token(
+                            h_s,
+                            h_t,
+                            lm_head_w,
+                            chunk_size=chunk_size,
+                            output_multiplier=eff_out_mult,
+                            final_logit_softcapping=eff_softcap,
+                        ).mean().item()
+                    )
+                long_block_kl[bkey] = max(float(sum(lkls) / max(1, len(lkls))), 1e-9)
 
             for lin, orig_w in saved:
                 lin.weight.data.copy_(orig_w)
 
     shard_cache.clear()
-    del model, lm_head_w, teacher_h
+    del model, lm_head_w, teacher_h, teacher_h_long
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    # Empirical EXL3 mul1 relative distortion curve normalized to 1.0 at probe_bpw.
-    rd_ref: dict[float, float] = {
-        1.5: 9.50,
-        2.0: 3.10,
-        2.5: 1.00,
-        3.0: 0.42,
-        3.5: 0.21,
-        4.0: 0.11,
-        5.0: 0.035,
-        6.0: 0.011,
-        8.0: 0.001,
-    }
-    probe_scale = rd_ref.get(float(probe_bpw), 4.0 ** (-(float(probe_bpw) - 2.5)))
+    if tensor_fisher_sens is not None:
+        recipe, sol, _ = build_two_level_tensor_milp_recipe(
+            block_kl,
+            tensor_numels,
+            tensor_fisher_sens,
+            float(target_bpw),
+            probe_bpw=float(probe_bpw),
+            head_bits=int(head_bits),
+            long_block_kl=long_block_kl,
+            allowed_bits=allowed_bits,
+            out_path=out_path,
+            lambda_long=lambda_long,
+            long_nonreg_eps=long_nonreg_eps,
+        )
+        return recipe, sol, block_kl
+
+    probe_scale = _EMPIRICAL_EXL3_RD.get(float(probe_bpw), 4.0 ** (-(float(probe_bpw) - 2.5)))
     valid_bits = tuple(b for b in allowed_bits if b in VALID_EXL3_BITS) or _STANDARD_EXL3_BITS
 
     groups: list[TensorGroupSens] = []
@@ -1342,14 +1617,22 @@ def measure_exact_block_kl_recipe(
         numel = sum(int(lin.weight.numel()) for _, lin in members)
         base_kl = block_kl[bkey]
         kl_map = {
-            float(b): base_kl * (rd_ref.get(float(b), 4.0 ** (-(float(b) - 2.5))) / probe_scale)
+            float(b): base_kl * (_EMPIRICAL_EXL3_RD.get(float(b), 4.0 ** (-(float(b) - 2.5))) / probe_scale)
             for b in valid_bits
         }
+        long_map = None
+        if long_block_kl is not None:
+            l_base = long_block_kl[bkey]
+            long_map = {
+                float(b): l_base * (_EMPIRICAL_EXL3_RD.get(float(b), 4.0 ** (-(float(b) - 2.5))) / probe_scale)
+                for b in valid_bits
+            }
         groups.append(
             TensorGroupSens(
                 name=bkey,
                 numel=numel,
                 kl_by_bits=kl_map,
+                long_kl_by_bits=long_map,
                 allowed_bits=valid_bits,
             )
         )
@@ -1359,6 +1642,8 @@ def measure_exact_block_kl_recipe(
         groups,
         target_bpw=float(target_bpw),
         default_head_bits=int(head_bits),
+        lambda_long=float(lambda_long) if long_block_kl is not None else 0.0,
+        long_nonreg_eps=float(long_nonreg_eps),
     )
 
     # Expand block bitrates back to individual linear tensor names for stock exllamav3 -rcp YAML.

@@ -406,3 +406,109 @@ def test_build_moe_hybrid_recipe_budget_and_schema(tmp_path) -> None:
     assert tensors["model.layers.11.feed_forward.experts.0.w1"] == 2.5
 
 
+
+def test_stratified_fisher_lwqis_two_level_milp_and_head_gate(tmp_path) -> None:
+    import torch
+    import torch.nn as nn
+    from safetensors.torch import load_file
+
+    from pack_llama.allocate import (
+        build_two_level_tensor_milp_recipe,
+        disaggregate_block_kl_to_tensors,
+        gate_lm_head_bits,
+        measure_adjoint_sensitivities,
+    )
+    from pack_llama.hessian import unpack_upper_tri
+
+    torch.manual_seed(11)
+
+    class _TinyLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(32, 128)
+            self.q = nn.Linear(128, 128, bias=False)
+            self.lm_head = nn.Linear(128, 32, bias=False)
+
+        def forward(self, ids: torch.Tensor) -> torch.Tensor:
+            h = torch.tanh(self.q(self.emb(ids)))
+            return self.lm_head(h)
+
+    model = _TinyLM()
+    batches = [torch.randint(0, 32, (2, 16), dtype=torch.long) for _ in range(3)]
+    hout_dir = tmp_path / "hout"
+    groups = measure_adjoint_sensitivities(
+        model,
+        batches,
+        hout_dir=hout_dir,
+        export_full_hout=True,
+        fisher_mode="model_stratified",
+        apply_lw_qis=True,
+        final_logit_softcapping=20.0,
+    )
+    # Softcap auto-extraction from model.config matches explicit final_logit_softcapping.
+    import types
+
+    model.config = types.SimpleNamespace(output_multiplier=1.0, final_logit_softcapping=20.0)
+    groups_auto = measure_adjoint_sensitivities(
+        model,
+        batches,
+        fisher_mode="model_stratified",
+        apply_lw_qis=True,
+    )
+    assert len(groups_auto) == 1 and groups_auto[0].name == "q"
+    assert abs(groups_auto[0].kl_by_bits[2.5] - groups[0].kl_by_bits[2.5]) < 1e-6
+
+    assert len(groups) == 1 and groups[0].name == "q"
+    st = load_file(str(hout_dir / "q.safetensors"))
+    assert "hout_diag" in st and "hout" in st
+    h_mat = unpack_upper_tri(st["hout"], 128)
+    eigvals = torch.linalg.eigvalsh(h_mat.double())
+    assert float(eigvals.min().item()) > 0.0  # Strictly PSD via LW-QIS
+
+    # Disaggregation preserves block KL sum and honors exact_tensor_kl overrides.
+    from pack_llama.allocate import _block_group_key
+
+    assert _block_group_key("model.language_model.layers.0.self_attn.q_proj") == "model.language_model.layers.0.self_attn"
+    assert _block_group_key("model.language_model.layers.2.feed_forward.experts.3.w1") == "model.language_model.layers.2.feed_forward.experts"
+    assert _block_group_key("model.layers.0.self_attn.q_proj") == "model.layers.0.self_attn"
+    numels = {
+        "model.layers.0.self_attn.q_proj": 128 * 128,
+        "model.layers.0.self_attn.o_proj": 128 * 128,
+        "model.layers.0.mlp.gate_proj": 128 * 256,
+        "model.layers.0.mlp.up_proj": 128 * 256,
+        "model.layers.0.mlp.down_proj": 256 * 128,
+    }
+    block_kl = {"model.layers.0.self_attn": 0.10, "model.layers.0.mlp": 0.20}
+    long_block_kl = {"model.layers.0.self_attn": 0.40, "model.layers.0.mlp": 0.10}
+    fisher_sens = {
+        "model.layers.0.self_attn.q_proj": 1.0,
+        "model.layers.0.self_attn.o_proj": 3.0,
+        "model.layers.0.mlp.gate_proj": 1.0,
+        "model.layers.0.mlp.up_proj": 1.0,
+        "model.layers.0.mlp.down_proj": 2.0,
+    }
+    tkl_lin = disaggregate_block_kl_to_tensors(block_kl, numels, fisher_sens, damp_power=1.0)
+    assert abs(tkl_lin["model.layers.0.self_attn.q_proj"] - 0.025) < 1e-6
+    assert abs(tkl_lin["model.layers.0.self_attn.o_proj"] - 0.075) < 1e-6
+    tkl = disaggregate_block_kl_to_tensors(block_kl, numels, fisher_sens)
+    exp_q = 0.10 * (1.0 / (1.0 + 3.0**0.5))
+    assert abs(tkl["model.layers.0.self_attn.q_proj"] - exp_q) < 1e-6
+    assert abs(tkl["model.layers.0.self_attn.o_proj"] - (0.10 - exp_q)) < 1e-6
+
+    rcp_path = tmp_path / "two_level.yaml"
+    recipe, sol, _ = build_two_level_tensor_milp_recipe(
+        block_kl,
+        numels,
+        fisher_sens,
+        target_bpw=3.0,
+        head_bits=6,
+        long_block_kl=long_block_kl,
+        out_path=rcp_path,
+    )
+    assert rcp_path.is_file()
+    assert recipe["tensors"]["model.layers.0.mlp.gate_proj"] == recipe["tensors"]["model.layers.0.mlp.up_proj"]
+    assert sol.bits_by_group["model.layers.0.self_attn.o_proj"] >= sol.bits_by_group["model.layers.0.self_attn.q_proj"]
+
+    # lm_head gate: return 6 when decoder gain exceeds head KL cost with margin, else 8
+    assert gate_lm_head_bits(0.00010, 0.00005, 1000, marginal_kl_per_bit=1e-6) == 6
+    assert gate_lm_head_bits(0.01000, 0.00005, 1000, marginal_kl_per_bit=1e-6) == 8
