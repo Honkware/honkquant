@@ -1,23 +1,30 @@
-"""Reference-oracle tests for FR7 verify.py, publish.py, and cli.py."""
+"""Tests for pack-llama v2 verify.py, publish.py, and cli.py."""
 
 from __future__ import annotations
 
+import json
 import os
-import xml.etree.ElementTree as ET
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 
-from honkquant.allocate import TensorGroupSens
-from honkquant.cli import main as cli_main
-from honkquant.publish import (
+from pack_llama.allocate import TensorGroupSens
+from pack_llama.cli import build_parser
+from pack_llama.cli import main as cli_main
+from pack_llama.publish import (
+    DEFAULT_HF_ORG,
+    CapabilityRow,
+    FidelityVariant,
     build_deterministic_shard_plan,
-    build_quality_panel_svg,
     configure_xet_env,
+    default_capability_benchmarks,
+    default_repo_id,
+    publish_checkpoint,
     render_model_card,
 )
-from honkquant.specs import BenchRecord, DiagReport
-from honkquant.verify import (
+from pack_llama.specs import BenchRecord, DiagReport
+from pack_llama.verify import (
     append_bench_ledger,
     detect_layer_spikes,
     evaluate_red_flags,
@@ -56,7 +63,7 @@ def _sample_report(bits: float = 3.5, **overrides) -> DiagReport:
     return DiagReport(**base)
 
 
-def test_hq_diag60_scorers_kv_ratio_and_mad_spike_detector() -> None:
+def test_verify_scorers_kv_ratio_and_mad_spike_detector() -> None:
     torch.manual_seed(30)
     z_p = torch.randn((128, 64)) * 2.5
     z_q = z_p + 0.15 * torch.randn_like(z_p)
@@ -70,7 +77,7 @@ def test_hq_diag60_scorers_kv_ratio_and_mad_spike_detector() -> None:
     assert 4 in spikes
 
 
-def test_self_heal_triggers_exact_bpw_swap_and_rollback_gate(tmp_path: Path) -> None:
+def test_self_heal_exact_bpw_swap_and_rollback_gate(tmp_path: Path) -> None:
     clean = _sample_report(3.5)
     assert evaluate_red_flags(clean, stock_wiki2_med=0.005) == []
 
@@ -84,9 +91,15 @@ def test_self_heal_triggers_exact_bpw_swap_and_rollback_gate(tmp_path: Path) -> 
         return {b: v * (1.96 ** (-2.0 * (b - 3.5))) for b in (2.5, 3.0, 3.5, 4.0, 5.0)}
 
     groups = [
-        TensorGroupSens(name="L46.v_proj", numel=100, kl_by_bits=_c(0.05), allowed_bits=(2.5, 3.0, 3.5, 4.0, 5.0)),
-        TensorGroupSens(name="L18.mlp", numel=100, kl_by_bits=_c(0.002), allowed_bits=(2.5, 3.0, 3.5, 4.0, 5.0)),
-        TensorGroupSens(name="L20.mlp", numel=100, kl_by_bits=_c(0.003), allowed_bits=(2.5, 3.0, 3.5, 4.0, 5.0)),
+        TensorGroupSens(
+            name="L46.v_proj", numel=100, kl_by_bits=_c(0.05), allowed_bits=(2.5, 3.0, 3.5, 4.0, 5.0)
+        ),
+        TensorGroupSens(
+            name="L18.mlp", numel=100, kl_by_bits=_c(0.002), allowed_bits=(2.5, 3.0, 3.5, 4.0, 5.0)
+        ),
+        TensorGroupSens(
+            name="L20.mlp", numel=100, kl_by_bits=_c(0.003), allowed_bits=(2.5, 3.0, 3.5, 4.0, 5.0)
+        ),
     ]
     cur = {"L46.v_proj": 3.5, "L18.mlp": 3.5, "L20.mlp": 3.5}
     swapped, bpw_delta = plan_exact_bpw_swap(["L46.v_proj"], groups, cur, delta_k=0.5)
@@ -98,7 +111,6 @@ def test_self_heal_triggers_exact_bpw_swap_and_rollback_gate(tmp_path: Path) -> 
     ok, _ = should_accept_repair(broken, repaired, "needle_flip", bpw_delta)
     assert ok is True
 
-    # Rollback when wiki2 regresses >3% even if needle improved.
     regressed = _sample_report(3.5, needle_flip=0.02, wiki2_med_kl=0.0065)
     ok_bad, _ = should_accept_repair(broken, regressed, "needle_flip", bpw_delta)
     assert ok_bad is False
@@ -111,11 +123,14 @@ def test_self_heal_triggers_exact_bpw_swap_and_rollback_gate(tmp_path: Path) -> 
     assert ledger.exists() and '"speedup": 3.0' in ledger.read_text(encoding="utf-8")
 
 
-def test_deterministic_shards_xet_env_svg_card_and_cli() -> None:
+def test_publish_two_table_model_card_text_and_vlm(tmp_path: Path) -> None:
     os.environ["HF_HUB_DISABLE_XET"] = "1"
     configure_xet_env()
     assert "HF_HUB_DISABLE_XET" not in os.environ
     assert os.environ["HF_XET_HIGH_PERFORMANCE"] == "1"
+
+    assert default_repo_id("Qwen4-35B-A3B", 3.2) == f"{DEFAULT_HF_ORG}/Qwen4-35B-A3B-EXL3-3.20bpw"
+    assert default_repo_id("org/MyModel", 4.0, org="CustomOrg") == "CustomOrg/MyModel-EXL3-4.00bpw"
 
     sizes = {
         "model.embed_tokens.weight": 2_000_000,
@@ -125,111 +140,159 @@ def test_deterministic_shards_xet_env_svg_card_and_cli() -> None:
         "vision_tower.patch.weight": 1_000_000,
     }
     plan = build_deterministic_shard_plan(sizes, max_shard_bytes=5_000_000)
-    # Dedicated shards isolate embed, lm_head, and vision away from decoder layers.
     assert plan["model.embed_tokens.weight"] != plan["model.layers.0.self_attn.q_proj.trellis"]
     assert plan["lm_head.trellis"] != plan["model.layers.1.self_attn.q_proj.trellis"]
     assert plan["vision_tower.patch.weight"] != plan["lm_head.trellis"]
 
-    ladder = [_sample_report(2.0, chat_med_kl=0.03), _sample_report(3.5), _sample_report(5.0, chat_med_kl=0.001)]
-    svg = build_quality_panel_svg(ladder, active_bits=3.5, stock_ref=_sample_report(3.5, wiki2_med_kl=0.007))
-    root = ET.fromstring(svg)
-    assert root.tag.endswith("svg")
-
-    card = render_model_card(
-        "meta-models/Muse-Glimmer-1.5-30B",
-        "Honkware/Muse-Glimmer-1.5-30B-exl3-HQ-3.5bpw",
-        ladder[1],
-        ladder,
-    )
-    assert "honkquant_v1" in card
-    assert "quality_panel.svg" in card
-    assert "\u2014" not in card
-
-    assert cli_main(["doctor"]) == 0
-
-
-def test_honkware_model_card_and_pareto_svg():
-    from honkquant.publish import (
-        BenchmarkVariant,
-        CapabilityRow,
-        ParetoPoint,
-        build_pareto_kl_svg,
-        render_honkware_model_card,
-    )
-
     variants = [
-        BenchmarkVariant(
+        FidelityVariant(
             name="Official FP8",
             url="https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8",
             vram_gib=37.0,
-            mean_kl=0.0118,
-            p99_kl=0.0940,
             ppl=6.45,
+            mean_kld=0.0118,
+            median_kld=0.0042,
+            p99_kld=0.0940,
             top1_pct=97.1,
+            divergence64=0.0185,
+            sw_gate="PASS",
+            tempquant=(0.70, 0.95),
         ),
-        BenchmarkVariant(
+        FidelityVariant(
             name="BF16",
             url="https://huggingface.co/Qwen/Qwen4-35B-A3B",
             vram_gib=70.0,
-            mean_kl=None,
-            p99_kl=None,
             ppl=6.42,
             top1_pct=100.0,
             is_bf16=True,
         ),
-        BenchmarkVariant(
-            name="HonkQuant 3.20",
+        FidelityVariant(
+            name="pack-llama 3.20 bpw",
             vram_gib=13.8,
-            mean_kl=0.0094,
-            p99_kl=0.0710,
             ppl=6.44,
+            mean_kld=0.0094,
+            median_kld=0.0031,
+            p99_kld=0.0710,
             top1_pct=97.6,
+            divergence64=0.0142,
+            sw_gate="PASS",
+            tempquant=(0.60, 0.95),
             is_active=True,
         ),
     ]
     cap_cols = [
         ("BF16", "https://huggingface.co/Qwen/Qwen4-35B-A3B", False),
-        ("HonkQuant 3.20", None, True),
+        ("pack-llama 3.20 bpw", None, True),
         ("Official FP8", "https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8", False),
     ]
     cap_rows = [
         CapabilityRow("MMLU-Pro", ("79.4%", "79.0%", "78.7%"), (79.4, 79.0, 78.7)),
-        CapabilityRow("16K Context ΔKL", ("-", "0.007", "0.008"), (None, 0.007, 0.008), lower_is_better=True),
     ]
-    card = render_honkware_model_card(
-        title="Qwen4-35B-A3B",
-        repo_id="Honkware/Qwen4-35B-A3B-exl3-HQ-3.20bpw",
+
+    # Text-only card: MMMU-Pro MUST be omitted; missing benchmarks show Pending; crayon omitted by default.
+    text_card = render_model_card(
+        title="Qwen4-35B-A3B EXL3 3.20bpw",
+        repo_id="PackLlama/Qwen4-35B-A3B-EXL3-3.20bpw",
         base_model="Qwen/Qwen4-35B-A3B",
         license_id="apache-2.0",
         bpw=3.20,
         vram_gib=13.8,
-        extras="Vision + MTP-1",
         variants=variants,
         capability_cols=cap_cols,
         capability_rows=cap_rows,
-        recipe_meta=[("Format", "EXL3 (mul1)")],
-        alloc_rows=[("Attention", 160, 4.5, "4.0-5.0")],
-        languages=["en", "zh"],
-        tags=["exl3", "exllamav3", "honkquant", "qwen4"],
+        is_vlm=False,
     )
-    assert "\u2014" not in card
-    assert "blockquant" not in card.lower()
-    assert "[BF16](https://huggingface.co/Qwen/Qwen4-35B-A3B) *(ref)* | 70.0&nbsp;GiB | - | - |" in card
-    assert "[Official FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)" in card
-    assert card.index("HonkQuant 3.20") < card.index("Official FP8")
-    assert "| MMLU-Pro | 79.4% | **79.0%** | 78.7% |" in card
-    assert "| 16K Context ΔKL | - | **0.007** | 0.008 |" in card
-    assert "kl.svg" not in card
+    assert "\u2014" not in text_card
+    assert "blockquant" not in text_card.lower()
+    assert "- **" not in text_card
+    assert "Table 1: Quantization Fidelity" in text_card
+    assert "Table 2: General Capabilities" in text_card
+    assert "Divergence-64 @32" in text_card
+    assert "2s SW Gate" in text_card
+    assert "T=0.60, top_p=0.95" in text_card
+    assert "GPQA-Diamond" in text_card
+    assert "LiveCodeBench v6" in text_card
+    assert "MMLU-Pro" in text_card
+    assert "IFEval (strict)" in text_card
+    assert "MMMU-Pro" not in text_card
+    assert "| GPQA-Diamond | - | Pending | Pending |" in text_card
+    assert "| MMLU-Pro | 79.4% | **79.0%** | 78.7% |" in text_card
+    assert "pack_llama_v2" in text_card
+    assert "![Quantization fidelity chart]" not in text_card
+    assert text_card.index("pack-llama 3.20 bpw") < text_card.index("Official FP8")
 
-    svg = build_pareto_kl_svg(
-        "Qwen4-35B-A3B",
-        3.20,
-        [ParetoPoint(10.6, 0.074, 6.94), ParetoPoint(17.5, 0.0156, 6.49)],
-        ParetoPoint(13.8, 0.0094, 6.44, "HQ 3.20"),
-        bf16_ppl=6.42,
-        fp8_kl=0.0118,
+    # VLM card with explicit crayon_asset_path includes MMMU-Pro and crayon image.
+    vlm_card = render_model_card(
+        title="Qwen4-35B-A3B EXL3 3.20bpw",
+        repo_id="PackLlama/Qwen4-35B-A3B-EXL3-3.20bpw",
+        base_model="Qwen/Qwen4-35B-A3B",
+        license_id="apache-2.0",
+        bpw=3.20,
+        vram_gib=13.8,
+        variants=variants,
+        capability_cols=cap_cols,
+        capability_rows=cap_rows,
+        is_vlm=True,
+        crayon_asset_path="assets/qbench.png",
     )
-    root = ET.fromstring(svg)
-    assert root.tag.endswith("svg")
-    assert "#14120e" in svg and "#c63010" in svg
+    assert "MMMU-Pro" in vlm_card
+    assert "![Quantization fidelity chart](assets/qbench.png)" in vlm_card
+    assert default_capability_benchmarks(is_vlm=True)[-1] == "MMMU-Pro"
+    assert "MMMU-Pro" not in default_capability_benchmarks(is_vlm=False)
 
+    # Mocked publish_checkpoint supports default PackLlama org and custom orgs.
+    ckpt_dir = tmp_path / "ckpt"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "README.md").write_text(text_card, encoding="utf-8")
+    calls: dict[str, object] = {}
+
+    class _FakeApi:
+        def create_repo(self, **kw):
+            calls["create_repo"] = kw
+
+        def create_commit(self, **kw):
+            calls["create_commit"] = kw
+            return SimpleNamespace(commit_url="https://example.invalid")
+
+    res = publish_checkpoint(
+        ckpt_dir,
+        model_name="Qwen4-35B-A3B",
+        bpw=3.20,
+        api=_FakeApi(),
+    )
+    assert res["repo_id"] == "PackLlama/Qwen4-35B-A3B-EXL3-3.20bpw"
+    assert res["files_uploaded"] == 1
+
+
+def test_pack_llama_cli_subcommands(tmp_path: Path) -> None:
+    assert cli_main(["doctor"]) == 0
+
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "architectures": ["LlamaForCausalLM"],
+                "num_hidden_layers": 2,
+                "hidden_size": 256,
+                "intermediate_size": 512,
+                "vocab_size": 1024,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert cli_main(["inspect", "--model", str(cfg_path)]) == 0
+    assert cli_main(["polish", "--out-dir", str(tmp_path), "--bits", "4.0"]) == 0
+
+    parser = build_parser()
+    q_default = parser.parse_args(
+        ["quant", "--model", "m", "--work-dir", "w", "--out-dir", "o", "--bits", "3.0"]
+    )
+    assert q_default.stock_cal is False
+    q_stock = parser.parse_args(
+        ["quant", "--model", "m", "--work-dir", "w", "--out-dir", "o", "--bits", "3.0", "--stock-cal"]
+    )
+    assert q_stock.stock_cal is True
+    p_args = parser.parse_args(["publish", "--out-dir", "o", "--model-name", "M", "--bits", "3.0"])
+    assert p_args.org == "PackLlama"
