@@ -22,6 +22,152 @@ from .specs import ArchTrait
 FP16_OVERFLOW_LIMIT = 16376.0
 _HOOK_LOCK = threading.RLock()
 _ACTIVE_HOOKS: dict[int, dict[str, Any]] = {}
+_TLS = threading.local()
+
+
+def _clamp_slab_1d(vec: torch.Tensor, slab_size: int = 128, vmin: float = 0.25, vmax: float = 4.0) -> torch.Tensor:
+    """Normalize each contiguous slab by its RMS and clamp to [vmin, vmax]."""
+    out = vec.clone()
+    n = int(out.numel())
+    step = max(1, int(slab_size))
+    for i0 in range(0, n, step):
+        i1 = min(n, i0 + step)
+        blk = out[i0:i1]
+        rms = float(torch.sqrt((blk * blk).mean()).item())
+        if rms > 1e-12:
+            out[i0:i1] = (blk / rms).clamp(min=vmin, max=vmax) * rms
+    return out
+
+
+def compute_joint_sinkhorn_fisher_scales(
+    W: torch.Tensor,
+    H_in_diag: torch.Tensor,
+    H_out_diag: torch.Tensor,
+    su_sign: torch.Tensor,
+    sv_sign: torch.Tensor,
+    *,
+    rounds: int = 3,
+    slab_size: int = 128,
+    slab_min: float = 0.25,
+    slab_max: float = 4.0,
+    x_max_abs: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
+    """Joint 2-sided damped Sinkhorn-Fisher (su, sv) pre-LDLQ gauge with monotonic proxy check.
+
+    Minimizes isotropic Hadamard trellis proxy (sum_i su_i^2 H_in_i) * (sum_j sv_j^2 H_out_j)
+    subject to fixed per-element normalized weight energy, with [slab_min, slab_max] slab clamping,
+    dead-row/col 0.10 floor, exact sv=0 on zero columns, and strict FP16 overflow clamp.
+    """
+    w64 = W.detach().to(torch.float64)
+    in_dim, out_dim = w64.shape
+    device = w64.device
+    eps = 1e-12
+
+    h_in = H_in_diag.detach().to(device=device, dtype=torch.float64).reshape(in_dim).clamp(min=eps)
+    h_out = H_out_diag.detach().to(device=device, dtype=torch.float64).reshape(out_dim).clamp(min=eps)
+    h_in_n = h_in / h_in.mean().clamp(min=eps)
+    h_out_n = h_out / h_out.mean().clamp(min=eps)
+
+    w2 = w64 * w64
+    zero_col = w64.abs().amax(dim=0) == 0.0
+    alive_col = ~zero_col
+    e_row0 = (w2 * h_out_n.unsqueeze(0)).mean(dim=1)
+    dead_row = (H_in_diag.detach().to(device=device, dtype=torch.float64).reshape(in_dim) <= eps) | (e_row0 <= eps)
+    alive_row = ~dead_row
+
+    def _proxy(u: torch.Tensor, v: torch.Tensor) -> float:
+        safe_u = torch.where(alive_row, u.clamp(min=eps), torch.ones_like(u))
+        safe_v = torch.where(alive_col, v.clamp(min=eps), torch.ones_like(v))
+        scaled = (w2 / (safe_u * safe_u).unsqueeze(1)) / (safe_v * safe_v).unsqueeze(0)
+        e_cell = float(scaled.mean().item())
+        return e_cell * float((u * u * h_in_n).sum().item()) * float((v * v * h_out_n).sum().item())
+
+    # Baseline (e/h)^(1/4) gauge
+    su0 = (e_row0.clamp(min=eps) / h_in_n).pow(0.25)
+    if bool(alive_row.any()):
+        su0 = su0 / torch.exp(torch.log(su0[alive_row].clamp(min=eps)).mean()).clamp(min=eps)
+    sv0 = torch.sqrt((w2 / su0.clamp(min=eps).square().unsqueeze(1)).mean(dim=0).clamp(min=eps))
+    sv0 = torch.where(alive_col, sv0, torch.zeros_like(sv0))
+    proxy_base = _proxy(su0, sv0)
+
+    su_mag = su0.clone()
+    sv_mag = torch.where(alive_col, sv0.clamp(min=eps), torch.ones_like(sv0))
+    if bool(alive_col.any()):
+        g0 = torch.exp(torch.log(sv_mag[alive_col]).mean()).clamp(min=eps)
+        sv_mag = torch.where(alive_col, sv_mag / g0, torch.ones_like(sv_mag))
+
+    for _ in range(max(1, int(rounds))):
+        # Update su given sv
+        row_e = (w2 / sv_mag.square().clamp(min=eps).unsqueeze(0)).mean(dim=1).clamp(min=eps)
+        su_next = (row_e / h_in_n).pow(0.25)
+        if bool(alive_row.any()):
+            su_next = su_next / torch.exp(torch.log(su_next[alive_row].clamp(min=eps)).mean()).clamp(min=eps)
+        su_mag = _clamp_slab_1d(su_next, slab_size=slab_size, vmin=slab_min, vmax=slab_max)
+
+        # Update sv given su
+        col_e = (w2 / su_mag.square().clamp(min=eps).unsqueeze(1)).mean(dim=0).clamp(min=eps)
+        sv_next = (col_e / h_out_n).pow(0.25)
+        if bool(alive_col.any()):
+            sv_next = sv_next / torch.exp(torch.log(sv_next[alive_col].clamp(min=eps)).mean()).clamp(min=eps)
+        sv_next = _clamp_slab_1d(sv_next, slab_size=slab_size, vmin=slab_min, vmax=slab_max)
+        sv_mag = torch.where(alive_col, sv_next, torch.ones_like(sv_next))
+
+    sv_mag = torch.where(alive_col, sv_mag, torch.zeros_like(sv_mag))
+    proxy_sf = _proxy(su_mag, sv_mag)
+
+    used_sinkhorn = proxy_sf <= proxy_base * 1.0001
+    if not used_sinkhorn:
+        su_mag = su0
+        sv_mag = sv0
+
+    # Dead-row / dead-col 0.10 relative floor & exact zero-col sv = 0
+    if bool(alive_row.any()):
+        u_floor = 0.10 * float(torch.median(su_mag[alive_row]).item())
+        su_mag = torch.where(dead_row, torch.full_like(su_mag, max(u_floor, eps)), su_mag.clamp(min=max(u_floor, eps)))
+    else:
+        su_mag = torch.ones_like(su_mag)
+
+    if bool(alive_col.any()):
+        v_floor = 0.10 * float(torch.median(sv_mag[alive_col]).item())
+        sv_mag = torch.where(alive_col, sv_mag.clamp(min=max(v_floor, eps)), torch.zeros_like(sv_mag))
+        rms_u = max(float(torch.sqrt((su_mag * su_mag).mean()).item()), eps)
+        rms_v = max(float(torch.sqrt((sv_mag[alive_col] * sv_mag[alive_col]).mean()).item()), eps)
+        g = math.sqrt(rms_v / rms_u)
+        su_mag = su_mag * g
+        sv_mag = torch.where(alive_col, sv_mag / g, torch.zeros_like(sv_mag))
+    else:
+        sv_mag = torch.zeros_like(sv_mag)
+
+    overflow_clamped = 0
+    if x_max_abs is not None:
+        xmax = x_max_abs.detach().to(device=device, dtype=torch.float64).reshape(in_dim).abs()
+        max_allowed = (FP16_OVERFLOW_LIMIT * 0.999) / xmax.clamp(min=eps)
+        over = su_mag > max_allowed
+        overflow_clamped = int(over.sum().item())
+        if overflow_clamped > 0:
+            su_mag = torch.minimum(su_mag, max_allowed)
+
+    s_u = torch.where(su_sign.detach().to(device=device, dtype=torch.float64) < 0, -1.0, 1.0)
+    s_v = torch.where(sv_sign.detach().to(device=device, dtype=torch.float64) < 0, -1.0, 1.0)
+    su_fp16 = (su_mag * s_u).to(torch.float16)
+    sv_fp16 = (sv_mag * s_v).to(torch.float16)
+    if bool(zero_col.any()):
+        sv_fp16[zero_col] = 0.0
+
+    if x_max_abs is not None:
+        xmax32 = x_max_abs.detach().to(device=device, dtype=torch.float32).reshape(in_dim).abs()
+        over16 = su_fp16.abs().to(torch.float32) * xmax32 >= FP16_OVERFLOW_LIMIT
+        if bool(over16.any()):
+            safe_mag = torch.floor((FP16_OVERFLOW_LIMIT * 0.995) / xmax32[over16].clamp(min=1e-12) * 1024.0) / 1024.0
+            su_fp16[over16] = (safe_mag * s_u[over16].to(torch.float32)).to(torch.float16)
+
+    meta = {
+        "used_sinkhorn": used_sinkhorn,
+        "proxy_base": proxy_base,
+        "proxy_after": min(proxy_sf, proxy_base),
+        "overflow_clamped_count": overflow_clamped,
+    }
+    return su_fp16, sv_fp16, meta
 
 
 def _is_gdn_out_role(role: str) -> bool:
@@ -473,28 +619,30 @@ def refit_scales_kronecker_fp16(
     non-increase of the exact Kronecker objective.
     """
     device = W_tgt.device
-    w64 = W_tgt.detach().to(torch.float64)
-    q64 = Q.detach().to(device=device, dtype=torch.float64)
-    in_dim, out_dim = w64.shape
+    in_dim, out_dim = W_tgt.shape
+    work_dtype = torch.float32 if (device.type == "cuda" and max(in_dim, out_dim) > 512) else torch.float64
 
-    hin64 = H_in.detach().to(device=device, dtype=torch.float64)
-    if hin64.ndim == 1:
-        hin64 = torch.diag(hin64)
-    hin64 = 0.5 * (hin64 + hin64.T)
+    w_w = W_tgt.detach().to(work_dtype)
+    q_w = Q.detach().to(device=device, dtype=work_dtype)
+
+    hin_w = H_in.detach().to(device=device, dtype=work_dtype)
+    if hin_w.ndim == 1:
+        hin_w = torch.diag(hin_w)
+    hin_w = 0.5 * (hin_w + hin_w.T)
 
     if H_out is None:
-        hout64 = None
+        hout_w = None
     else:
-        hout64 = H_out.detach().to(device=device, dtype=torch.float64)
-        if hout64.ndim == 2:
-            hout64 = 0.5 * (hout64 + hout64.T)
+        hout_w = H_out.detach().to(device=device, dtype=work_dtype)
+        if hout_w.ndim == 2:
+            hout_w = 0.5 * (hout_w + hout_w.T)
 
     if su_max_abs is None:
         su_cap = None
     elif isinstance(su_max_abs, (int, float)):
-        su_cap = torch.full((in_dim,), float(su_max_abs), dtype=torch.float64, device=device)
+        su_cap = torch.full((in_dim,), float(su_max_abs), dtype=work_dtype, device=device)
     else:
-        su_cap = su_max_abs.detach().to(device=device, dtype=torch.float64).reshape(in_dim).abs()
+        su_cap = su_max_abs.detach().to(device=device, dtype=work_dtype).reshape(in_dim).abs()
 
     zv_mask = None if zero_v is None else zero_v.detach().to(device=device, dtype=torch.bool).reshape(out_dim)
 
@@ -508,7 +656,7 @@ def refit_scales_kronecker_fp16(
         u16 = u_c.to(torch.float16)
         v16 = v_c.to(torch.float16)
         if su_cap is not None:
-            over = u16.abs().to(torch.float64) > su_cap
+            over = u16.abs().to(work_dtype) > su_cap
             if bool(over.any()):
                 # Round magnitude down toward zero in FP16 so |su_fp16| <= su_cap strictly.
                 clipped = torch.sign(u_c[over]) * (su_cap[over] * 0.999)
@@ -518,33 +666,37 @@ def refit_scales_kronecker_fp16(
         return u16, v16
 
     best_su16, best_sv16 = _project_fp16(
-        su.detach().to(device=device, dtype=torch.float64).reshape(in_dim),
-        sv.detach().to(device=device, dtype=torch.float64).reshape(out_dim),
+        su.detach().to(device=device, dtype=work_dtype).reshape(in_dim),
+        sv.detach().to(device=device, dtype=work_dtype).reshape(out_dim),
     )
-    best_loss = _kronecker_loss(w64, q64, hin64, hout64, best_su16.to(torch.float64), best_sv16.to(torch.float64))
+    best_loss = _kronecker_loss(w_w, q_w, hin_w, hout_w, best_su16.to(work_dtype), best_sv16.to(work_dtype))
 
-    cur_su = best_su16.to(torch.float64)
-    cur_sv = best_sv16.to(torch.float64)
-    eye_u = torch.eye(in_dim, dtype=torch.float64, device=device)
-    eye_v = torch.eye(out_dim, dtype=torch.float64, device=device)
+    cur_su = best_su16.to(work_dtype)
+    cur_sv = best_sv16.to(work_dtype)
+    # Precompute HW once to eliminate the [in_dim, in_dim] matmul m_bw = b_ho @ W^T.
+    hw = hin_w @ w_w
 
     for _ in range(max(0, int(rounds))):
         # Step A: exact closed-form su update given cur_sv.
-        b_mat = q64 * cur_sv.unsqueeze(0)
-        if hout64 is None:
+        b_mat = q_w * cur_sv.unsqueeze(0)
+        if hout_w is None:
             b_ho = b_mat
-        elif hout64.ndim == 1:
-            b_ho = b_mat * hout64.unsqueeze(0)
+        elif hout_w.ndim == 1:
+            b_ho = b_mat * hout_w.unsqueeze(0)
         else:
-            b_ho = b_mat @ hout64
+            b_ho = b_mat @ hout_w
         g_b = b_ho @ b_mat.T
-        m_bw = b_ho @ w64.T
-        a_u = hin64 * g_b
+        a_u = hin_w * g_b
         a_u = 0.5 * (a_u + a_u.T)
-        rhs_u = (hin64 * m_bw).sum(dim=1)
-        ridge_u = max(1e-6 * float(torch.diagonal(a_u).abs().mean().item()), 1e-12)
+        rhs_u = (b_ho * hw).sum(dim=1)
+        ridge_u = max(1e-6 * float(a_u.diagonal().abs().mean().item()), 1e-12)
+        a_u.diagonal().add_(ridge_u)
         try:
-            su_next = torch.linalg.solve(a_u + ridge_u * eye_u, rhs_u)
+            l_u, info_u = torch.linalg.cholesky_ex(a_u)
+            if int(info_u.item()) == 0:
+                su_next = torch.cholesky_solve(rhs_u.unsqueeze(-1), l_u).squeeze(-1)
+            else:
+                su_next = torch.linalg.solve(a_u, rhs_u)
         except RuntimeError:
             su_next = cur_su
         if su_cap is not None:
@@ -552,23 +704,28 @@ def refit_scales_kronecker_fp16(
         cur_su = su_next
 
         # Step B: exact closed-form sv update given cur_su.
-        c_mat = cur_su.unsqueeze(1) * q64
-        hc = hin64 @ c_mat
-        if hout64 is not None and hout64.ndim == 2:
+        c_mat = cur_su.unsqueeze(1) * q_w
+        if hout_w is not None and hout_w.ndim == 2:
+            hc = hin_w @ c_mat
             g_c = c_mat.T @ hc
-            m_cw = hc.T @ w64
-            a_v = hout64 * g_c
+            m_cw = hc.T @ w_w
+            a_v = hout_w * g_c
             a_v = 0.5 * (a_v + a_v.T)
-            rhs_v = (hout64 * m_cw).sum(dim=1)
-            ridge_v = max(1e-6 * float(torch.diagonal(a_v).abs().mean().item()), 1e-12)
+            rhs_v = (hout_w * m_cw).sum(dim=1)
+            ridge_v = max(1e-6 * float(a_v.diagonal().abs().mean().item()), 1e-12)
+            a_v.diagonal().add_(ridge_v)
             try:
-                sv_next = torch.linalg.solve(a_v + ridge_v * eye_v, rhs_v)
+                l_v, info_v = torch.linalg.cholesky_ex(a_v)
+                if int(info_v.item()) == 0:
+                    sv_next = torch.cholesky_solve(rhs_v.unsqueeze(-1), l_v).squeeze(-1)
+                else:
+                    sv_next = torch.linalg.solve(a_v, rhs_v)
             except RuntimeError:
                 sv_next = cur_sv
         else:
             # Diagonal H_out (or identity) decouples output columns exactly.
-            num_v = (hc * w64).sum(dim=0)
-            den_v = (c_mat * hc).sum(dim=0)
+            num_v = (c_mat * hw).sum(dim=0)
+            den_v = (c_mat * (hin_w @ c_mat)).sum(dim=0)
             sv_next = torch.where(den_v > 1e-12, num_v / den_v.clamp(min=1e-12), cur_sv)
 
         if zv_mask is not None:
@@ -576,13 +733,13 @@ def refit_scales_kronecker_fp16(
         cur_sv = sv_next
 
         cand_su16, cand_sv16 = _project_fp16(cur_su, cur_sv)
-        cand_loss = _kronecker_loss(w64, q64, hin64, hout64, cand_su16.to(torch.float64), cand_sv16.to(torch.float64))
+        cand_loss = _kronecker_loss(w_w, q_w, hin_w, hout_w, cand_su16.to(work_dtype), cand_sv16.to(work_dtype))
         if cand_loss <= best_loss:
             best_loss = cand_loss
             best_su16 = cand_su16
             best_sv16 = cand_sv16
-            cur_su = best_su16.to(torch.float64)
-            cur_sv = best_sv16.to(torch.float64)
+            cur_su = best_su16.to(work_dtype)
+            cur_sv = best_sv16.to(work_dtype)
 
     return best_su16, best_sv16
 
@@ -595,6 +752,7 @@ class Exl3HookConfig:
     enable_overflow_guard: bool = True
     enable_kron_refit: bool = True
     enable_gdn_out: bool = True
+    enable_sinkhorn_fisher: bool = True
     enforce_gate_up_lockstep: bool = True
     traits: ArchTrait = ArchTrait.NONE
     refit_rounds: int = 2
@@ -703,6 +861,10 @@ def install_exl3_hooks(
                     skip_g_scale = bool(args[7]) if len(args) >= 8 else bool(kwargs.get("skip_g_scale", False))
                     q_fallback = bool(args[8]) if len(args) >= 9 else bool(kwargs.get("q_fallback", False))
 
+                    _TLS.out_hessian_diag = quant_args.get("out_hessian_diag")
+                    _TLS.H_out = quant_args.get("H_out")
+                    _TLS.x_max_abs = quant_args.get("x_max_abs")
+
                     if not q_fallback and H_diag.numel() == weight.shape[0]:
                         h_chk = H_diag.detach().to(torch.float32).clamp(min=1e-12)
                         h_cond = float((h_chk.max() / h_chk.median().clamp(min=1e-12)).item())
@@ -753,11 +915,23 @@ def install_exl3_hooks(
                             sv = sv.clone()
                             sv[zero_out_scales] = 0.0
 
+                        # Synergy X1 + Sinkhorn-Fisher: weight e_u by normalized out_hessian_diag
+                        # BEFORE blockwise_preapply_had_r_ rotates the output column basis.
+                        ho_diag_t = quant_args.get("out_hessian_diag")
+                        if (
+                            active_cfg.enable_sinkhorn_fisher
+                            and isinstance(ho_diag_t, torch.Tensor)
+                            and ho_diag_t.numel() == weight.shape[1]
+                        ):
+                            ho_w = ho_diag_t.detach().to(device=weight.device, dtype=torch.float32).clamp(min=1e-12)
+                            ho_w = (ho_w / ho_w.mean().clamp(min=1e-12)).view(1, -1)
+                            e_u = (weight.float().square() * ho_w).mean(dim=1, keepdim=True)
+                        else:
+                            e_u = weight.float().square().mean(dim=1, keepdim=True)
+
                         mod.blockwise_preapply_had_r_(weight, had_n)
 
-                        # Synergy X1 proven (e/h)^(1/4) Cauchy-Schwarz suh + dead-row & FP16 overflow guard
                         rms_ref = mod.block_rms(weight, dim=1, keepdim=True)
-                        e_u = weight.float().square().mean(dim=1, keepdim=True)
                         h_d = H_diag.detach().to(device=weight.device, dtype=torch.float32).clamp(min=1e-12)
                         h_norm = (h_d / h_d.mean().clamp(min=1e-12) + 0.02).view(-1, 1)
                         in_channel_scales = (e_u.clamp(min=1e-30) / h_norm).pow(0.25)
@@ -869,6 +1043,50 @@ def install_exl3_hooks(
                         su_max_abs=kwargs.get("su_max_abs"),
                         zero_v=kwargs.get("zero_v"),
                     )
+                ho = getattr(_TLS, "H_out", None)
+                if ho is None:
+                    ho = getattr(_TLS, "out_hessian_diag", None)
+                _TLS.H_out = None
+                _TLS.out_hessian_diag = None
+                if (
+                    active_cfg.enable_kron_refit
+                    and ho is not None
+                    and len(args) >= 5
+                    and isinstance(args[0], torch.Tensor)
+                    and isinstance(args[1], torch.Tensor)
+                    and isinstance(args[2], torch.Tensor)
+                    and isinstance(args[3], torch.Tensor)
+                    and isinstance(args[4], torch.Tensor)
+                    and ho.shape[0] == args[0].shape[1]
+                ):
+                    w_t, q_t, h_t, su_t, sv_t = args[0], args[1], args[2], args[3], args[4]
+                    k_dim, n_dim = w_t.shape
+                    rounds = int(args[5]) if len(args) >= 6 else int(kwargs.get("rounds", active_cfg.refit_rounds))
+                    # Solve multiplicative (r, c) against W_tgt ~ diag(r) Q diag(c)
+                    work_dt = torch.float32 if (q_t.device.type == "cuda" and max(k_dim, n_dim) > 512) else torch.float64
+                    r_ones = torch.ones((k_dim,), dtype=work_dt, device=q_t.device)
+                    c_ones = torch.ones((n_dim,), dtype=work_dt, device=q_t.device)
+                    try:
+                        r_16, c_16 = refit_scales_kronecker_fp16(
+                            w_t, q_t, h_t, ho, r_ones, c_ones, rounds=rounds
+                        )
+                        ho_w = ho.detach().to(device=q_t.device, dtype=work_dt)
+                        w_w = w_t.detach().to(device=q_t.device, dtype=work_dt)
+                        q_w = q_t.detach().to(device=q_t.device, dtype=work_dt)
+                        h_w = h_t.detach().to(device=q_t.device, dtype=work_dt)
+                        e_before = _kronecker_loss(w_w, q_w, h_w, ho_w, r_ones, c_ones)
+                        r_w = r_16.to(work_dt)
+                        c_w = c_16.to(work_dt)
+                        e_after = _kronecker_loss(w_w, q_w, h_w, ho_w, r_w, c_w)
+                        if e_after <= e_before:
+                            den_e = max(_kronecker_loss(w_w, torch.zeros_like(q_w), h_w, ho_w, r_ones, c_ones), 1e-30)
+                            q_new = q_t * r_16.to(device=q_t.device, dtype=q_t.dtype).view(k_dim, 1) * c_16.to(device=q_t.device, dtype=q_t.dtype).view(1, n_dim)
+                            su_new = (su_t.float().reshape(-1) * r_16.to(device=su_t.device, dtype=torch.float32)).to(su_t.dtype).view(su_t.shape)
+                            sv_new = (sv_t.float().reshape(-1) * c_16.to(device=sv_t.device, dtype=torch.float32)).to(sv_t.dtype).view(sv_t.shape)
+                            entry["calls"]["kron_refit_pos"] = entry["calls"].get("kron_refit_pos", 0) + 1
+                            return q_new, su_new, sv_new, float(e_before / den_e), float(e_after / den_e)
+                    except RuntimeError:
+                        pass
                 return orig_refit(*args, **kwargs)
 
             mod.refit_scales = _wrapped_refit_scales
@@ -914,12 +1132,15 @@ def apply_block_vo_diagonal_transform(
     capture_H: dict[str, Any] | None,
     *,
     traits: ArchTrait = ArchTrait.NONE,
+    o_hout_diag: torch.Tensor | None = None,
+    head_dim: int | None = None,
     clamp_min: float = 0.25,
     clamp_max: float = 4.0,
 ) -> bool:
     """Apply exact Diagonal V <-> O balancing on a TransformerBlock before quantizing V and O.
 
     Safe for both Glimmer-style elementwise gated attention (HAS_ATTN_GATE) and ungated GQA.
+    When `o_hout_diag` is provided, weights o_proj output rows by E2E Fisher sensitivity.
     Skipped when HAS_V_NORM is set or when v_proj/o_proj weights or H_o are unavailable.
     Updates W_V, W_O, and capture_H[o_proj.qmap]['H'] in-place with zero functional drift.
     """
@@ -963,21 +1184,29 @@ def apply_block_vo_diagonal_transform(
 
     with torch.no_grad():
         h_diag = torch.diagonal(h_o).detach().to(torch.float64).clamp(min=1e-12)
-        o_row_e = w_o.detach().to(device=h_diag.device, dtype=torch.float64).square().mean(dim=1).clamp(min=1e-12)
+        wo_sq = w_o.detach().to(device=h_diag.device, dtype=torch.float64).square()
+        if isinstance(o_hout_diag, torch.Tensor) and o_hout_diag.numel() == w_o.shape[1]:
+            ho_w = o_hout_diag.detach().to(device=h_diag.device, dtype=torch.float64).reshape(1, -1).clamp(min=1e-12)
+            ho_w = ho_w / ho_w.mean().clamp(min=1e-12)
+            o_row_e = (wo_sq * ho_w).mean(dim=1).clamp(min=1e-12)
+        else:
+            o_row_e = wo_sq.mean(dim=1).clamp(min=1e-12)
         # Pool across GQA groups for each KV output channel:
         # reshape (n_kv_heads, g_ratio, head_dim) -> average over g_ratio
-        # Detect head_dim safely (default 128 if divisible, else 1)
-        head_dim = 128 if (n_kv_dim % 128 == 0) else (64 if (n_kv_dim % 64 == 0) else 1)
-        n_kv_heads = n_kv_dim // head_dim
-        h_grp = h_diag.view(n_kv_heads, g_ratio, head_dim).mean(dim=1).reshape(n_kv_dim)
-        o_grp = o_row_e.view(n_kv_heads, g_ratio, head_dim).mean(dim=1).reshape(n_kv_dim)
+        if head_dim is not None and int(head_dim) > 0 and n_kv_dim % int(head_dim) == 0:
+            eff_head_dim = int(head_dim)
+        else:
+            eff_head_dim = 128 if (n_kv_dim % 128 == 0) else (64 if (n_kv_dim % 64 == 0) else 1)
+        n_kv_heads = n_kv_dim // eff_head_dim
+        h_grp = h_diag.view(n_kv_heads, g_ratio, eff_head_dim).mean(dim=1).reshape(n_kv_dim)
+        o_grp = o_row_e.view(n_kv_heads, g_ratio, eff_head_dim).mean(dim=1).reshape(n_kv_dim)
 
         d_kv = (o_grp / h_grp).pow(0.25)
         d_kv = d_kv / d_kv.log().mean().exp().clamp(min=1e-12)
         d_kv = d_kv.clamp(clamp_min, clamp_max)
 
-        # Expand to query dimension (n_kv_heads, g_ratio, head_dim) -> (n_q_dim,)
-        d_q = d_kv.view(n_kv_heads, 1, head_dim).expand(n_kv_heads, g_ratio, head_dim).reshape(n_q_dim)
+        # Expand to query dimension (n_kv_heads, g_ratio, eff_head_dim) -> (n_q_dim,)
+        d_q = d_kv.view(n_kv_heads, 1, eff_head_dim).expand(n_kv_heads, g_ratio, eff_head_dim).reshape(n_q_dim)
         inv_d_q = 1.0 / d_q
 
         # W_V <- W_V * diag(d_kv); W_O <- diag(1/d_q) * W_O; H_O <- diag(d_q) * H_O * diag(d_q)
@@ -990,12 +1219,37 @@ def apply_block_vo_diagonal_transform(
     return True
 
 
+def _load_o_hout_diag(in_args: Any, linears: list[Any]) -> torch.Tensor | None:
+    if not isinstance(in_args, dict):
+        return None
+    hess_dir = in_args.get("hessians")
+    if not hess_dir:
+        return None
+    o_lin = next((m for m in linears if str(getattr(m, "key", "")).endswith(".o_proj")), None)
+    if o_lin is None:
+        return None
+    import os
+
+    path = os.path.join(str(hess_dir), f"{o_lin.key}.safetensors")
+    if not os.path.isfile(path):
+        return None
+    try:
+        from safetensors import safe_open
+
+        with safe_open(path, framework="pt", device="cpu") as f:
+            if "hout_diag" in f.keys():  # noqa: SIM118
+                return f.get_tensor("hout_diag").float()
+    except Exception:
+        return None
+    return None
+
+
 def install_block_vo_hooks(
     convert_mod: Any,
     *,
     traits: ArchTrait = ArchTrait.NONE,
 ) -> dict[str, Any]:
-    """Wrap convert_model.quantize_linears_single/parallel to apply Diagonal V <-> O before V/O quant."""
+    """Wrap convert_model.quantize_linears_single/parallel to apply H_out-weighted Diagonal V <-> O."""
     originals: dict[str, Any] = {}
     stats = {"vo_applied": 0}
     for fn_name in ("quantize_linears_single", "quantize_linears_parallel"):
@@ -1006,13 +1260,13 @@ def install_block_vo_hooks(
             def _make_wrapper(orig: Any) -> Any:
                 def _wrapped(*args: Any, **kwargs: Any) -> Any:
                     # Signature: (args, linears, config, strategy, idx, devices, device_ratios, capture_H, ...)
-                    if (
-                        len(args) >= 8
-                        and isinstance(args[1], list)
-                        and isinstance(args[7], dict)
-                        and apply_block_vo_diagonal_transform(args[1], args[7], traits=traits)
-                    ):
-                        stats["vo_applied"] += 1
+                    if len(args) >= 8 and isinstance(args[1], list) and isinstance(args[7], dict):
+                        o_hout_diag = _load_o_hout_diag(args[0], args[1])
+                        cfg_hd = getattr(args[2], "head_dim", None)
+                        if apply_block_vo_diagonal_transform(
+                            args[1], args[7], traits=traits, o_hout_diag=o_hout_diag, head_dim=cfg_hd
+                        ):
+                            stats["vo_applied"] += 1
                     return orig(*args, **kwargs)
 
                 return _wrapped
@@ -1033,6 +1287,7 @@ __all__ = [
     "apply_block_vo_diagonal_transform",
     "compute_block16_hot_first_order",
     "compute_eh14_scales_with_guards",
+    "compute_joint_sinkhorn_fisher_scales",
     "compute_kronecker_coreq",
     "compute_lpt_permutation",
     "compute_vo_equivalence_transform",

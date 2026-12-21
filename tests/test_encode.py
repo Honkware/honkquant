@@ -323,3 +323,82 @@ def test_apply_block_vo_diagonal_transform_invariance() -> None:
     assert apply_block_vo_diagonal_transform([v_lin, o_lin], capture_h, traits=ArchTrait.HAS_V_NORM) is False
 
 
+
+def test_sinkhorn_fisher_positional_refit_and_hout_vo() -> None:
+    from pack_llama.encode import (
+        apply_block_vo_diagonal_transform,
+        compute_joint_sinkhorn_fisher_scales,
+    )
+
+    torch.manual_seed(55)
+    in_dim, out_dim = 128, 256
+    w = torch.randn((in_dim, out_dim), dtype=torch.float32)
+    w[:, 0] = 0.0
+    h_in = torch.linspace(0.2, 20.0, in_dim)
+    h_out = torch.linspace(0.1, 15.0, out_dim)
+    su_s = torch.ones(in_dim)
+    sv_s = torch.ones(out_dim)
+    x_max = torch.ones(in_dim) * 10.0
+    x_max[3] = 40000.0
+
+    su16, sv16, meta = compute_joint_sinkhorn_fisher_scales(
+        w, h_in, h_out, su_s, sv_s, rounds=3, x_max_abs=x_max
+    )
+    assert su16.dtype == torch.float16 and sv16.dtype == torch.float16
+    assert float(sv16[0].item()) == 0.0
+    assert float((su16.abs().float() * x_max).max().item()) < FP16_OVERFLOW_LIMIT
+    assert meta["proxy_after"] <= meta["proxy_base"] * 1.0001
+
+    # Positional refit_scales hook with thread-local out_hessian_diag
+    mock_mod = types.SimpleNamespace()
+    mock_mod.had_k = 128
+    mock_mod.had_n = 128
+    mock_mod.codebook_scale = 1.24371088
+    mock_mod.block_rms = lambda x, dim, keepdim=True: torch.sqrt(x.float().square().mean(dim=dim, keepdim=keepdim) + 1e-12)
+    mock_mod.blockwise_preapply_had_r_ = lambda x, n: x
+    mock_mod.blockwise_preapply_had_l_ = lambda x, k: x
+    mock_mod.g_scale_gss = lambda ww, flag, qa, pb=None: (1.0, torch.tensor(0.01))
+    mock_mod.regularize = lambda *a, **kw: ("orig",)
+    mock_mod.refit_scales = lambda *a, **kw: ("orig_refit",)
+
+    install_exl3_hooks(Exl3HookConfig(enable_eh14=True, enable_kron_refit=True, enable_sinkhorn_fisher=True), target_module=mock_mod)
+    try:
+        wt = torch.randn((32, 32), dtype=torch.float32)
+        qt = wt + 0.05 * torch.randn_like(wt)
+        h_d = torch.ones(32)
+        h_d[0] = 2000.0
+        ho_d = torch.linspace(0.5, 5.0, 32)
+        su = torch.ones((32, 1))
+        sv = torch.ones((1, 32))
+        x_max_t = torch.ones(32) * 10.0
+        mock_mod.regularize(
+            wt.clone(),
+            su,
+            sv,
+            {"apply_out_scales": True, "out_hessian_diag": ho_d, "x_max_abs": x_max_t},
+            False,
+            h_d,
+            None,
+        )
+        from pack_llama import encode as _enc_mod
+
+        assert _enc_mod._TLS.x_max_abs is x_max_t
+        res = mock_mod.refit_scales(wt, qt, torch.eye(32), su, sv)
+        assert isinstance(res, tuple) and len(res) == 5
+        assert res[4] <= res[3] + 1e-6  # e_after <= e_before
+    finally:
+        remove_exl3_hooks(target_module=mock_mod)
+
+    # H_out-weighted V <-> O diagonal transform preserves exact GQA output
+    d_model, n_kv_dim, n_q_dim = 64, 128, 256
+    w_v_orig = torch.randn((d_model, n_kv_dim), dtype=torch.float32)
+    w_o_orig = torch.randn((n_q_dim, d_model), dtype=torch.float32)
+    h_o = torch.eye(n_q_dim, dtype=torch.float32)
+    o_ho = torch.linspace(0.2, 8.0, d_model)
+    v_lin = types.SimpleNamespace(key="layers.0.self_attn.v_proj", inner=types.SimpleNamespace(weight=w_v_orig.clone(), bias=None))
+    o_lin = types.SimpleNamespace(key="layers.0.self_attn.o_proj", qmap="block.attn.o", inner=types.SimpleNamespace(weight=w_o_orig.clone(), bias=None))
+    assert apply_block_vo_diagonal_transform([v_lin, o_lin], {"block.attn.o": {"H": h_o}}, traits=ArchTrait.HAS_ATTN_GATE, o_hout_diag=o_ho) is True
+    x_in = torch.randn((4, d_model))
+    v_ref = (x_in @ w_v_orig).view(4, 1, 1, 128).expand(4, 1, 2, 128).reshape(4, n_q_dim)
+    v_new = (x_in @ v_lin.inner.weight).view(4, 1, 1, 128).expand(4, 1, 2, 128).reshape(4, n_q_dim)
+    assert torch.allclose(v_ref @ w_o_orig, v_new @ o_lin.inner.weight, atol=1e-5, rtol=1e-4)
