@@ -1182,25 +1182,40 @@ def run_quant_job(
     polish_result: dict[str, Any] = {"applied": False, "accepted": False, "reason": "disabled"}
     if cfg.polish_mode != "off" and cfg.target_bpw <= POLISH_MAX_BPW:
         polish_mod = _optional_import("polish")
-        if polish_mod is not None and hasattr(polish_mod, "run_exl3_polish") and cfg.cal_data and Path(cfg.cal_data).is_file():
+        if polish_mod is not None and hasattr(polish_mod, "run_exl3_torch_polish") and cfg.cal_data and Path(cfg.cal_data).is_file():
             try:
                 from safetensors.torch import load_file as _st_load
 
                 cal_tensors = _st_load(str(cfg.cal_data))
                 ids = next(iter(cal_tensors.values()))
+                seq_len = min(int(ids.shape[1]), 1024)
                 n_rows = int(ids.shape[0])
-                train_n = min(8, max(1, n_rows // 2))
-                val_n = min(4, max(1, n_rows - train_n))
-                train_batches = [ids[i : i + 1, :512] for i in range(train_n)]
-                val_batches = [ids[train_n + i : train_n + i + 1, :512] for i in range(val_n)]
-                polish_result = polish_mod.run_exl3_polish(
+                g_shuf = torch.Generator(device="cpu").manual_seed(2026)
+                perm = torch.randperm(n_rows, generator=g_shuf)
+                ids_shuf = ids[perm, :seq_len]
+                val_n = min(16, max(1, n_rows // 10))
+                train_n = max(1, n_rows - val_n)
+                train_batches = [ids_shuf[i : i + 1] for i in range(train_n)]
+                val_batches = [ids_shuf[train_n + i : train_n + i + 1] for i in range(val_n)]
+                steps = 64 if cfg.polish_mode == "fast" else 128
+                polish_result = polish_mod.run_exl3_torch_polish(
                     cfg.out_dir,
                     cfg.in_dir,
                     bits=cfg.target_bpw,
                     train_batches=train_batches,
                     val_batches=val_batches,
                     mode=cfg.polish_mode,
+                    polish_suh=True,
                     polish_norms=cfg.polish_norms,
+                    polish_bias=True,
+                    steps=steps,
+                    warmup_steps=8,
+                    grad_accum=8,
+                    lr=1.0e-3,
+                    anchor_wd=1.0e-3,
+                    eval_every=max(8, steps // 8),
+                    alpha=0.1,
+                    shuffle_seed=42,
                     force=cfg.target_bpw > POLISH_AUTO_MAX_BPW,
                 )
                 polish_applied = bool(polish_result.get("accepted", False))

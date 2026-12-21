@@ -368,3 +368,41 @@ def test_adjoint_milp_recipe_end_to_end(tmp_path: Path) -> None:
             assert isinstance(v, int)
     assert recipe["head_bits"] == 8
 
+
+def test_build_moe_hybrid_recipe_budget_and_schema(tmp_path) -> None:
+    from pack_llama.allocate import build_moe_hybrid_recipe
+
+    # Synthetic 12-layer hybrid Conv/Attn + 8-expert MoE
+    numels: dict[str, int] = {}
+    for i in range(12):
+        if i % 3 == 0:
+            for p in ("q_proj", "k_proj", "v_proj", "out_proj"):
+                numels[f"model.layers.{i}.self_attn.{p}"] = 100
+        else:
+            numels[f"model.layers.{i}.conv.in_proj"] = 100
+            numels[f"model.layers.{i}.conv.out_proj"] = 100
+        if i < 2:
+            for p in ("w1", "w2", "w3"):
+                numels[f"model.layers.{i}.feed_forward.{p}"] = 300
+        else:
+            for e in range(8):
+                for p in ("w1", "w2", "w3"):
+                    numels[f"model.layers.{i}.feed_forward.experts.{e}.{p}"] = 200
+
+    out_yaml = tmp_path / "moe_hybrid.yaml"
+    recipe, eff_bpw, info = build_moe_hybrid_recipe(numels, target_bpw=2.5, head_bits=8, out_path=out_yaml)
+
+    assert out_yaml.is_file()
+    assert eff_bpw <= 2.5 + 1e-6
+    assert recipe["target_bpw"] == 2.5
+    tensors = recipe["tensors"]
+    assert recipe["head_bits"] == 8 and isinstance(recipe["head_bits"], int)
+    assert tensors["model.layers.0.self_attn.q_proj"] == 5
+    assert tensors["model.layers.1.conv.in_proj"] == 4
+    assert tensors["model.layers.0.feed_forward.w1"] == 4
+    # Center MoE layers trimmed to 2.0 while early/late MoE layers stay at 2.5
+    assert info["trimmed_expert_layers"]
+    assert tensors["model.layers.2.feed_forward.experts.0.w1"] == 2.5
+    assert tensors["model.layers.11.feed_forward.experts.0.w1"] == 2.5
+
+
