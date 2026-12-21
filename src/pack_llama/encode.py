@@ -653,7 +653,12 @@ def install_exl3_hooks(
             for name in ("regularize", "refit_scales", "quantize_tiles"):
                 if hasattr(mod, name):
                     originals[name] = getattr(mod, name)
-            entry = {"module": mod, "originals": originals, "config": cfg}
+            entry = {
+                "module": mod,
+                "originals": originals,
+                "config": cfg,
+                "calls": {"regularize_eh14": 0, "regularize_orig": 0, "refit_kron": 0},
+            }
             _ACTIVE_HOOKS[mod_id] = entry
         else:
             entry["config"] = cfg
@@ -674,6 +679,116 @@ def install_exl3_hooks(
                 role = str(kwargs.get("role", ""))
                 if not role and role_resolver is not None and "name" in kwargs:
                     role = role_resolver(str(kwargs["name"]))
+
+                # Real stock exllamav3 v1.7.5 positional signature:
+                # regularize(weight, su, sv, quant_args, verbose, H_diag, pb, skip_g_scale=False, q_fallback=False)
+                if (
+                    active_cfg.enable_eh14
+                    and len(args) >= 6
+                    and isinstance(args[0], torch.Tensor)
+                    and isinstance(args[3], dict)
+                    and isinstance(args[5], torch.Tensor)
+                    and hasattr(mod, "block_rms")
+                    and hasattr(mod, "blockwise_preapply_had_r_")
+                    and hasattr(mod, "blockwise_preapply_had_l_")
+                ):
+                    weight = args[0]
+                    su_in = args[1]
+                    sv_in = args[2]
+                    quant_args = args[3]
+                    verbose = bool(args[4])
+                    H_diag = args[5]
+                    pb = args[6] if len(args) >= 7 else kwargs.get("pb")
+                    skip_g_scale = bool(args[7]) if len(args) >= 8 else bool(kwargs.get("skip_g_scale", False))
+                    q_fallback = bool(args[8]) if len(args) >= 9 else bool(kwargs.get("q_fallback", False))
+
+                    if not q_fallback and H_diag.numel() == weight.shape[0]:
+                        had_k = int(getattr(mod, "had_k", 128))
+                        had_n = int(getattr(mod, "had_n", 128))
+                        codebook_scale = float(getattr(mod, "codebook_scale", 1.24371088))
+                        force_out_scales = quant_args.get("apply_out_scales")
+                        quant_args["out_scales_hessian"] = False
+                        apply_out_scales = True if force_out_scales is None else bool(force_out_scales)
+
+                        out_channel_scales = mod.block_rms(weight, dim=0, keepdim=True)
+                        mean_out = float(out_channel_scales.mean().item())
+                        if mean_out > 1e-30:
+                            out_channel_scales = out_channel_scales / mean_out
+                            quant_args["zeros"] = False
+                            out_hessian_diag = quant_args.get("out_hessian_diag")
+                            out_sensitivity = quant_args.get("out_sensitivity")
+                            if out_hessian_diag is not None and force_out_scales is None and hasattr(mod, "sensitivity_out_scales"):
+                                h_scales = mod.sensitivity_out_scales(out_channel_scales, out_hessian_diag)
+                                if h_scales is not None:
+                                    out_channel_scales = h_scales
+                                    quant_args["out_scales_hessian"] = True
+                            elif out_sensitivity is not None and force_out_scales is None and hasattr(mod, "out_scales_ratio"):
+                                ratio = mod.out_scales_ratio(out_channel_scales, out_sensitivity)
+                                max_ratio = float(getattr(mod, "out_scales_max_ratio", 1.05))
+                                if ratio is not None:
+                                    apply_out_scales = ratio <= max_ratio
+                        else:
+                            quant_args["zeros"] = True
+                            if force_out_scales is not None:
+                                apply_out_scales = True
+
+                        zero_out_scales = out_channel_scales.abs() < 1e-30
+                        sv = sv_in
+                        if apply_out_scales:
+                            out_channel_scales = out_channel_scales.clone()
+                            out_channel_scales[zero_out_scales] = 0.1
+                            sv = (sv * out_channel_scales + 1e-10).to(torch.float16).float()
+                            sv = torch.where(zero_out_scales, torch.ones_like(sv), sv)
+
+                        weight /= sv
+                        if apply_out_scales:
+                            sv = sv.clone()
+                            sv[zero_out_scales] = 0.0
+
+                        mod.blockwise_preapply_had_r_(weight, had_n)
+
+                        # Synergy X1 proven (e/h)^(1/4) Cauchy-Schwarz suh + dead-row & FP16 overflow guard
+                        rms_ref = mod.block_rms(weight, dim=1, keepdim=True)
+                        e_u = weight.float().square().mean(dim=1, keepdim=True)
+                        h_d = H_diag.detach().to(device=weight.device, dtype=torch.float32).clamp(min=1e-12)
+                        h_norm = (h_d / h_d.mean().clamp(min=1e-12) + 0.02).view(-1, 1)
+                        in_channel_scales = (e_u.clamp(min=1e-30) / h_norm).pow(0.25)
+                        # Match global mean magnitude to block_rms so g_scale_gss stays centered
+                        valid_rows = e_u >= 1e-30
+                        if bool(valid_rows.any()):
+                            scale_match = rms_ref[valid_rows].mean().clamp(min=1e-12) / in_channel_scales[valid_rows].mean().clamp(min=1e-12)
+                            in_channel_scales = in_channel_scales * scale_match
+                        in_channel_scales[~valid_rows] = 0.1
+
+                        su = (su_in * in_channel_scales / (-codebook_scale) + 1e-10).float()
+                        x_max_abs = quant_args.get("x_max_abs")
+                        if active_cfg.enable_overflow_guard and isinstance(x_max_abs, torch.Tensor):
+                            xmax = x_max_abs.detach().to(device=su.device, dtype=torch.float32).abs().view(-1, 1)
+                            su_lim = (active_cfg.overflow_limit * 0.995) / xmax.clamp(min=1e-12)
+                            su = torch.clamp(su, min=-su_lim, max=su_lim)
+                        su = su.to(torch.float16).float()
+                        su = torch.where(su.abs() < 1e-12, torch.full_like(su, 1e-4), su)
+
+                        weight /= su
+                        mod.blockwise_preapply_had_l_(weight, had_k)
+
+                        if not skip_g_scale and hasattr(mod, "g_scale_gss"):
+                            g_scale, mse_scale = mod.g_scale_gss(weight, False, quant_args, pb=pb)
+                        else:
+                            g_scale = 1.0
+                            mse_scale = None
+                        weight *= g_scale
+                        su = (su / g_scale).to(torch.float16).float()
+
+                        if verbose:
+                            print(f"     - [pack-llama (e/h)^1/4] su/sv std: {su.std().item():.6f}   {sv.std().item():.6f}")
+                            print(f"     - global scale: {g_scale:.6f}")
+                            if mse_scale is not None:
+                                print(f"     - sample mse: {mse_scale.item():.6f}")
+                            print(f"     - apply_out_scales: {apply_out_scales}")
+
+                        entry["calls"]["regularize_eh14"] += 1
+                        return apply_out_scales, weight, g_scale, su, sv
 
                 # GDN out_proj multiplicative diagonal damping hook.
                 if active_cfg.enable_gdn_out and _is_gdn_out_role(role) and "H" in kwargs and isinstance(kwargs["H"], torch.Tensor):
@@ -699,8 +814,10 @@ def install_exl3_hooks(
                         traits=active_cfg.traits,
                         block_energy_ratio=float(kwargs.get("block_energy_ratio", 1.0)),
                     )
+                    entry["calls"]["regularize_eh14"] += 1
                     return su, sv, meta
 
+                entry["calls"]["regularize_orig"] += 1
                 res = orig_regularize(*args, **kwargs)
                 if (
                     active_cfg.enable_overflow_guard

@@ -248,3 +248,40 @@ def test_install_and_remove_exl3_hooks_thread_safe_and_idempotent() -> None:
     assert mock_mod.refit_scales is orig_refit_scales
     assert mock_mod.quantize_tiles is orig_quantize_tiles
     assert remove_exl3_hooks(target_module=mock_mod) is False
+
+
+def test_install_exl3_hooks_stock_positional_regularize() -> None:
+    """Verify live stock exllamav3 v1.7.5 positional regularize() uses H_diag via (e/h)^(1/4)."""
+    mock_mod = types.SimpleNamespace()
+    mock_mod.had_k = 16
+    mock_mod.had_n = 16
+    mock_mod.codebook_scale = 1.24371088
+    mock_mod.block_rms = lambda x, dim, keepdim=False: x.float().square().mean(dim=dim, keepdim=keepdim).sqrt()
+    mock_mod.blockwise_preapply_had_r_ = lambda x, n: x
+    mock_mod.blockwise_preapply_had_l_ = lambda x, k: x
+    mock_mod.g_scale_gss = lambda w, flag, qa, pb=None: (0.75, torch.tensor(0.01))
+    mock_mod.regularize = lambda *a, **kw: ("orig",)
+
+    install_exl3_hooks(Exl3HookConfig(enable_eh14=True), target_module=mock_mod)
+    try:
+        torch.manual_seed(0)
+        w = torch.randn((32, 32), dtype=torch.float32)
+        su = torch.ones((32, 1), dtype=torch.float32)
+        sv = torch.ones((1, 32), dtype=torch.float32)
+        h_diag = torch.ones(32, dtype=torch.float32)
+        h_diag[0] = 1000.0  # Hot channel should get smaller su magnitude than cold channel
+        quant_args = {"apply_out_scales": True}
+
+        apply_os, w_out, g_scale, su_out, sv_out = mock_mod.regularize(
+            w.clone(), su, sv, quant_args, False, h_diag, None
+        )
+        assert apply_os is True
+        assert g_scale == 0.75
+        assert w_out.shape == (32, 32)
+        assert abs(float(su_out[0, 0])) < abs(float(su_out[1:, 0].mean()))
+        # Confirm su/sv are FP16-representable (cast-before-encode)
+        assert torch.equal(su_out, su_out.half().float())
+        assert torch.equal(sv_out, sv_out.half().float())
+    finally:
+        remove_exl3_hooks(target_module=mock_mod)
+

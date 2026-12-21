@@ -150,8 +150,9 @@ def fit_global_tempquant(
     Finds global temperature tau_q and nucleus threshold rho_q for quantized logits z_cal that
     best match the full-precision target distribution TopP(softmax(u_cal / tau_req), rho_req).
     """
-    u32 = u_cal.detach().to(torch.float32)
-    z32 = z_cal.detach().to(torch.float32)
+    device = torch.device("cuda") if (torch.cuda.is_available() and u_cal.device.type == "cpu") else u_cal.device
+    u32 = u_cal.detach().to(device=device, dtype=torch.float32)
+    z32 = z_cal.detach().to(device=device, dtype=torch.float32)
     if u32.ndim == 1:
         u32 = u32.unsqueeze(0)
         z32 = z32.unsqueeze(0)

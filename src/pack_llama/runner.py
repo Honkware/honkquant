@@ -690,6 +690,12 @@ def compile_recipe_from_sc_measure(
     return yaml_text, sol.bits_by_group
 
 
+def _snap_valid_exl3_bit(bits: float) -> float:
+    """Snap any bitrate to the nearest valid stock exllamav3 mul1 rate (1-8, 16, or 1.5/2.5/3.5)."""
+    valid = (1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0, 16.0)
+    return min(valid, key=lambda v: (abs(v - float(bits)), -v))
+
+
 def build_launch_recipe(
     topo: ModelTopology,
     target_bpw: float,
@@ -699,15 +705,16 @@ def build_launch_recipe(
     vision_bits: int = 6,
 ) -> str:
     """Build trait-driven stock exllamav3 YAML recipe with bitrate-calibrated structural floors."""
-    hb = 8.0 if head_bits is None else head_bits
-    entries: list[tuple[str, float]] = [("*", target_bpw)]
+    hb = _snap_valid_exl3_bit(8.0 if head_bits is None else head_bits)
+    base_b = _snap_valid_exl3_bit(target_bpw)
+    entries: list[tuple[str, float]] = [("*", base_b)]
 
     if topo.has_qsa_indexer:
         entries.append(("*.self_attn.indexer.index_qk_proj", 8.0))
         entries.append(("*.index_qk_proj", 8.0))
 
     if topo.is_moe:
-        attn_floor = min(8.0, max(4.0, round((target_bpw + 2.0) * 2.0) / 2.0))
+        attn_floor = _snap_valid_exl3_bit(min(8.0, max(4.0, target_bpw + 2.0)))
         if target_bpw <= 2.0:
             gu_b, dn_b = 1.5, 2.0
         elif target_bpw <= 2.6:
@@ -750,8 +757,8 @@ def build_launch_recipe(
     elif topo.nope_layers or topo.is_hybrid:
         slide_b = 4.0 if target_bpw <= 4.1 else 5.0
         nope_b = 5.0 if target_bpw <= 4.1 else 6.0
-        mlp_gu = max(2.0, round((target_bpw - 0.5) * 2.0) / 2.0)
-        mlp_dn = min(6.0, round(target_bpw * 2.0) / 2.0)
+        mlp_gu = _snap_valid_exl3_bit(max(2.0, target_bpw - 0.5))
+        mlp_dn = _snap_valid_exl3_bit(min(6.0, target_bpw))
         entries.extend(
             [
                 ("*.self_attn.*", slide_b),
@@ -763,9 +770,9 @@ def build_launch_recipe(
         for l_idx in topo.nope_layers:
             entries.append((f"*.layers.{l_idx}.self_attn.*", nope_b))
     else:
-        mlp_gu = max(1.5, round((target_bpw - 0.25) * 2.0) / 2.0)
-        mlp_dn = min(8.0, round((target_bpw + 0.25) * 2.0) / 2.0)
-        attn_b = min(8.0, round((target_bpw + 1.0) * 2.0) / 2.0)
+        mlp_gu = _snap_valid_exl3_bit(max(1.5, target_bpw - 0.25))
+        mlp_dn = _snap_valid_exl3_bit(min(8.0, target_bpw + 0.25))
+        attn_b = _snap_valid_exl3_bit(min(8.0, target_bpw + 1.0))
         entries.extend(
             [
                 ("*.self_attn.*", attn_b),
@@ -862,27 +869,28 @@ def inspect_model(
     profile_out: Path | str | None = None,
 ) -> dict[str, Any]:
     """Stage 1: inspect model topology, traits, and optional checkpoint geometry (0 VRAM)."""
-    topo = inspect_model_topology(model_path)
     traits_mod = _optional_import("traits")
     geometry_mod = _optional_import("geometry")
+    p = Path(model_path)
+
+    if traits_mod is not None and hasattr(traits_mod, "inspect_topology"):
+        try:
+            topo = traits_mod.inspect_topology(p)
+        except Exception:
+            topo = inspect_model_topology(model_path)
+    else:
+        topo = inspect_model_topology(model_path)
 
     detected_traits = topo.traits
-    if traits_mod is not None and hasattr(traits_mod, "detect_traits"):
-        try:
-            detected_traits = traits_mod.detect_traits(model_path)
-        except Exception:
-            detected_traits = topo.traits
-
     layers_geo: list[dict[str, Any]] = []
     pinned_bf16: list[str] = []
-    p = Path(model_path)
     if (
         geometry_mod is not None
         and p.is_dir()
-        and hasattr(geometry_mod, "scan_checkpoint_geometry")
+        and hasattr(geometry_mod, "inspect_checkpoint")
     ):
         try:
-            scanned = geometry_mod.scan_checkpoint_geometry(p)
+            _, scanned = geometry_mod.inspect_checkpoint(p)
             for item in scanned:
                 entry = {
                     "name": item.name,
@@ -918,6 +926,7 @@ def inspect_model(
         "has_mtp": topo.has_mtp,
         "has_qsa_indexer": topo.has_qsa_indexer,
         "has_gdn_or_mamba": topo.has_gdn_or_mamba,
+        "nope_layers": list(topo.nope_layers),
         "min_cal_seqlen": min_cal_seqlen(topo),
         "traits": _trait_names(detected_traits),
         "layers_scanned": len(layers_geo),
@@ -932,11 +941,28 @@ def inspect_model(
 
 
 def run_doctor(work_dir: Path | str = ".") -> dict[str, Any]:
-    """Probe host GPUs, RAM, /dev/shm, disk, exllamav3, cuda_patch, and Xet readiness."""
+    """Probe host GPUs, RAM, /dev/shm, disk, exllamav3, cuda_patch, Triton, and Xet readiness."""
     profile = probe_host(work_dir)
-    has_exllamav3 = importlib.util.find_spec("exllamav3") is not None
+    exl3_spec = importlib.util.find_spec("exllamav3")
+    has_exllamav3 = exl3_spec is not None
     cuda_patch_mod = _optional_import("cuda_patch")
-    viterbi_v2_ready = cuda_patch_mod is not None and hasattr(cuda_patch_mod, "apply_viterbi_v2_patch")
+    viterbi_v2_ready = False
+    if has_exllamav3 and cuda_patch_mod is not None and hasattr(cuda_patch_mod, "verify_cuda_patch"):
+        origin = getattr(exl3_spec, "origin", None)
+        if origin:
+            qdir = Path(origin).parent / "exllamav3_ext" / "quant"
+            if qdir.is_dir():
+                status = cuda_patch_mod.verify_cuda_patch(qdir)
+                viterbi_v2_ready = bool(status) and all(status.values())
+
+    triton_gather_ready = False
+    if importlib.util.find_spec("triton") is not None:
+        try:
+            triton_lang = importlib.import_module("triton.language")
+            triton_gather_ready = hasattr(triton_lang, "gather")
+        except Exception:
+            triton_gather_ready = False
+
     return {
         "gpus": [
             {
@@ -958,6 +984,7 @@ def run_doctor(work_dir: Path | str = ".") -> dict[str, Any]:
         "cuda_available": bool(torch.cuda.is_available()),
         "has_exllamav3": has_exllamav3,
         "viterbi_v2_ready": viterbi_v2_ready,
+        "triton_gather_ready": triton_gather_ready,
     }
 
 
@@ -1000,7 +1027,14 @@ def run_quant_job(
     exl3_moe_aff_mod: Any | None = None,
 ) -> dict[str, Any]:
     """Run stock exllamav3 conversion with pack-llama v2 hooks, provenance stamp, and contract gate."""
-    topo = inspect_model_topology(cfg.in_dir)
+    traits_mod = _optional_import("traits")
+    if traits_mod is not None and hasattr(traits_mod, "inspect_topology"):
+        try:
+            topo = traits_mod.inspect_topology(cfg.in_dir)
+        except Exception:
+            topo = inspect_model_topology(cfg.in_dir)
+    else:
+        topo = inspect_model_topology(cfg.in_dir)
     cfg.work_dir.mkdir(parents=True, exist_ok=True)
     cfg.out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1057,25 +1091,48 @@ def run_quant_job(
     if convert_mod is None:
         from exllamav3.conversion import convert_model as convert_mod  # type: ignore[no-redef]
 
-    with install_pack_llama_hooks(
-        exl3_quant_mod=exl3_quant_mod,
-        exl3_linear_mod=exl3_linear_mod,
-        exl3_moe_aff_mod=exl3_moe_aff_mod,
-        enable_salience_suh=cfg.enable_salience_suh,
-        enable_slab_out_scales=cfg.enable_slab_out_scales,
-        enable_quadratic_moe_h=cfg.enable_quadratic_moe_h,
-        enable_hot_first=cfg.enable_hot_first,
-        enable_two_sided_refit=cfg.enable_two_sided_refit,
-        enable_fp16_gauge_balance=cfg.enable_fp16_gauge_balance,
-        enable_viterbi_v2=cfg.enable_viterbi_v2,
-        enable_ungated_moe_affinity=cfg.enable_ungated_moe_affinity,
-        sigma_reg_out_floor=cfg.sigma_reg_out_floor,
-    ) as hook_stats:
-        parsed = convert_mod.parser.parse_args(argv)
-        in_args, job_state, ok, err = convert_mod.prepare(parsed)
-        if not ok:
-            raise RuntimeError(f"exllamav3 prepare failed: {err}")
-        convert_mod.main(in_args, job_state)
+    encode_mod = _optional_import("encode")
+    encode_hook_status: dict[str, bool] = {}
+    if encode_mod is not None and hasattr(encode_mod, "install_exl3_hooks"):
+        try:
+            enc_cfg = encode_mod.Exl3HookConfig(
+                enable_eh14=cfg.enable_salience_suh,
+                enable_overflow_guard=True,
+                enable_kron_refit=cfg.enable_two_sided_refit,
+                enable_gdn_out=topo.has_gdn_or_mamba,
+                enforce_gate_up_lockstep=True,
+                traits=topo.traits,
+            )
+            encode_hook_status = encode_mod.install_exl3_hooks(
+                enc_cfg,
+                target_module=exl3_quant_mod,
+            )
+        except ModuleNotFoundError:
+            encode_hook_status = {}
+
+    try:
+        with install_pack_llama_hooks(
+            exl3_quant_mod=exl3_quant_mod,
+            exl3_linear_mod=exl3_linear_mod,
+            exl3_moe_aff_mod=exl3_moe_aff_mod,
+            enable_salience_suh=cfg.enable_salience_suh,
+            enable_slab_out_scales=cfg.enable_slab_out_scales,
+            enable_quadratic_moe_h=cfg.enable_quadratic_moe_h,
+            enable_hot_first=cfg.enable_hot_first,
+            enable_two_sided_refit=cfg.enable_two_sided_refit,
+            enable_fp16_gauge_balance=cfg.enable_fp16_gauge_balance,
+            enable_viterbi_v2=cfg.enable_viterbi_v2,
+            enable_ungated_moe_affinity=cfg.enable_ungated_moe_affinity,
+            sigma_reg_out_floor=cfg.sigma_reg_out_floor,
+        ) as hook_stats:
+            parsed = convert_mod.parser.parse_args(argv)
+            in_args, job_state, ok, err = convert_mod.prepare(parsed)
+            if not ok:
+                raise RuntimeError(f"exllamav3 prepare failed: {err}")
+            convert_mod.main(in_args, job_state)
+    finally:
+        if encode_hook_status and encode_mod is not None and hasattr(encode_mod, "remove_exl3_hooks"):
+            encode_mod.remove_exl3_hooks(target_module=exl3_quant_mod)
 
     polish_applied = False
     if cfg.polish_mode != "off" and cfg.target_bpw <= POLISH_MAX_BPW:
@@ -1092,6 +1149,7 @@ def run_quant_job(
             "pack_llama_effort": cfg.effort,
             "pack_llama_polish_applied": polish_applied,
             "pack_llama_hooks": hook_stats,
+            "pack_llama_encode_hooks": encode_hook_status,
         },
     )
     assert_export_contract(cfg.out_dir, topo=topo, require_provenance=True)
