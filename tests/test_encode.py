@@ -282,6 +282,11 @@ def test_install_exl3_hooks_stock_positional_regularize() -> None:
         # Confirm su/sv are FP16-representable (cast-before-encode)
         assert torch.equal(su_out, su_out.half().float())
         assert torch.equal(sv_out, sv_out.half().float())
+
+        # Well-conditioned H_diag (< 1000) delegates to stock orig_regularize() without distortion
+        h_well = torch.ones(32, dtype=torch.float32)
+        h_well[0] = 5.0
+        assert mock_mod.regularize(w.clone(), su, sv, quant_args, False, h_well, None) == ("orig",)
     finally:
         remove_exl3_hooks(target_module=mock_mod)
 

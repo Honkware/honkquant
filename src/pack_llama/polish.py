@@ -573,3 +573,98 @@ def evaluate_polish_rollback(
         True,
         f"accepted: mean {b_mean:.5g}->{a_mean:.5g}, med {b_med:.5g}->{a_med:.5g}, p99 {b_p99:.5g}->{a_p99:.5g}",
     )
+
+
+def run_polish_job(
+    out_dir: Any,
+    *,
+    bits: float,
+    mode: str = "fast",
+    svh_params: list[tuple[str, torch.nn.Parameter]] | None = None,
+    step_loss_fn: Any | None = None,
+    eval_kld_fn: Any | None = None,
+    shard_map: dict[str, Any] | None = None,
+    steps: int = 12,
+    damp: float = 5e-3,
+    tr_radius: float = 0.03,
+    max_p99_regress: float = 0.03,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Run Stage 5 post-refit D-Fisher TR svh polish strictly gated to bpw <= 3.0 with rollback.
+
+    When `svh_params`, `step_loss_fn`, and `eval_kld_fn` are provided, runs `steps` iterations of
+    `DiagonalFisherTrustRegion`, evaluates held-out Mean/Med/p99 KLD, and commits FP16 `svh`
+    updates via `patch_tensor_in_place` only if `evaluate_polish_rollback` accepts.
+    """
+    from pathlib import Path
+
+    from .contract import patch_tensor_in_place
+
+    if mode == "off" or not should_run_polish(bits, force=force):
+        return {
+            "applied": False,
+            "accepted": False,
+            "reason": f"skipped: polish disabled for bpw={bits:.2f} (hard gate bpw <= 3.0)",
+        }
+
+    if not svh_params or step_loss_fn is None or eval_kld_fn is None:
+        return {
+            "applied": False,
+            "accepted": False,
+            "reason": "skipped: missing svh_params, step_loss_fn, or eval_kld_fn",
+        }
+
+    originals = {name: p.detach().clone() for name, p in svh_params}
+    before_kld = dict(eval_kld_fn())
+    opt = DiagonalFisherTrustRegion(
+        [p for _, p in svh_params],
+        damp=damp,
+        tr_radius=tr_radius,
+        ste_fp16_round=True,
+    )
+
+    losses: list[float] = []
+    for _ in range(max(1, int(steps))):
+        opt.zero_grad()
+        loss = step_loss_fn()
+        loss.backward()
+        opt.step()
+        losses.append(float(loss.detach().item()))
+
+    # Snap to exact FP16 before held-out evaluation so export matches eval identically
+    with torch.no_grad():
+        for _, p in svh_params:
+            p.copy_(p.to(torch.float16).to(p.dtype))
+
+    after_kld = dict(eval_kld_fn())
+    accepted, reason = evaluate_polish_rollback(
+        before_kld,
+        after_kld,
+        max_p99_regress=max_p99_regress,
+    )
+
+    patched_keys: list[str] = []
+    if not accepted:
+        with torch.no_grad():
+            for name, p in svh_params:
+                p.copy_(originals[name])
+    elif shard_map:
+        root = Path(out_dir)
+        for name, p in svh_params:
+            shard_rel = shard_map.get(name)
+            if shard_rel is not None:
+                patch_tensor_in_place(root / str(shard_rel), name, p.detach().to(torch.float16).cpu())
+                patched_keys.append(name)
+
+    return {
+        "applied": True,
+        "accepted": accepted,
+        "reason": reason,
+        "steps": len(losses),
+        "loss_start": losses[0] if losses else None,
+        "loss_end": losses[-1] if losses else None,
+        "before_kld": before_kld,
+        "after_kld": after_kld,
+        "patched_keys": patched_keys,
+    }
+

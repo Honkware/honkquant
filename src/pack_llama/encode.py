@@ -599,6 +599,7 @@ class Exl3HookConfig:
     traits: ArchTrait = ArchTrait.NONE
     refit_rounds: int = 2
     overflow_limit: float = FP16_OVERFLOW_LIMIT
+    eh14_cond_threshold: float = 1000.0
 
 
 def _resolve_exl3_convert_module(target_module: Any) -> Any:
@@ -703,6 +704,13 @@ def install_exl3_hooks(
                     q_fallback = bool(args[8]) if len(args) >= 9 else bool(kwargs.get("q_fallback", False))
 
                     if not q_fallback and H_diag.numel() == weight.shape[0]:
+                        h_chk = H_diag.detach().to(torch.float32).clamp(min=1e-12)
+                        h_cond = float((h_chk.max() / h_chk.median().clamp(min=1e-12)).item())
+                        use_eh14 = _is_gdn_out_role(role) or (h_cond >= active_cfg.eh14_cond_threshold)
+                    else:
+                        use_eh14 = False
+
+                    if use_eh14:
                         had_k = int(getattr(mod, "had_k", 128))
                         had_n = int(getattr(mod, "had_n", 128))
                         codebook_scale = float(getattr(mod, "codebook_scale", 1.24371088))

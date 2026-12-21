@@ -756,10 +756,11 @@ def build_launch_recipe(
                 ]
             )
     elif topo.nope_layers or topo.is_hybrid:
-        slide_b = 4.0 if target_bpw <= 4.1 else 5.0
-        nope_b = 5.0 if target_bpw <= 4.1 else 6.0
-        mlp_gu = _snap_valid_exl3_bit(max(2.0, target_bpw - 0.5))
-        mlp_dn = _snap_valid_exl3_bit(min(6.0, target_bpw))
+        slide_b = 4 if target_bpw <= 4.1 else 5
+        nope_b = 5 if target_bpw <= 4.1 else 6
+        # Never blindly drop MLP projections below base_b without real sc_measure KL curves
+        mlp_gu = base_b
+        mlp_dn = base_b
         entries.extend(
             [
                 ("*.self_attn.*", slide_b),
@@ -771,8 +772,8 @@ def build_launch_recipe(
         for l_idx in topo.nope_layers:
             entries.append((f"*.layers.{l_idx}.self_attn.*", nope_b))
     else:
-        mlp_gu = _snap_valid_exl3_bit(max(1.5, target_bpw - 0.25))
-        mlp_dn = _snap_valid_exl3_bit(min(8.0, target_bpw + 0.25))
+        mlp_gu = base_b
+        mlp_dn = base_b
         attn_b = _snap_valid_exl3_bit(min(8.0, target_bpw + 1.0))
         entries.extend(
             [
