@@ -608,3 +608,203 @@ def test_effort_max_auto_builds_and_reuses_probe_cache(tmp_path: Path, monkeypat
     assert res2["hout_diag_count"] == 2
     assert counters == {"adj": 1, "bkl": 1, "probe": 1, "main": 2}
 
+
+def test_preflight_and_runner_select_layer_streamed_on_24gb_30b_model(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import argparse
+    import sys
+
+    from pack_llama import allocate as alloc_mod
+    from pack_llama import runner as runner_mod
+
+    in_dir = tmp_path / "base"
+    work_dir = tmp_path / "work"
+    out_dir = tmp_path / "out_40"
+    in_dir.mkdir()
+    (in_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["MuseGlimmerForConditionalGeneration"],
+                "hidden_size": 128,
+                "num_hidden_layers": 52,
+                "vocab_size": 256,
+                "eos_token_id": 200008,
+            }
+        ),
+        encoding="utf-8",
+    )
+    save_file(
+        {
+            "model.language_model.layers.0.self_attn.q_proj.weight": torch.zeros(
+                (128, 128), dtype=torch.bfloat16
+            ),
+            "model.language_model.layers.0.mlp.down_proj.weight": torch.zeros(
+                (128, 128), dtype=torch.bfloat16
+            ),
+            "lm_head.weight": torch.zeros((256, 128), dtype=torch.bfloat16),
+        },
+        str(in_dir / "model.safetensors"),
+    )
+
+    host_4090 = HostProfile(
+        gpus=(GpuInfo(index=0, name="NVIDIA GeForce RTX 4090", vram_gb=24.0, vram_free_gb=24.0),),
+        ram_gb=54.9,
+        ram_available_gb=53.2,
+        shm_free_gb=16.0,
+        disk_free_gb=500.0,
+    )
+    topo = ModelTopology(
+        arch="MuseGlimmerForConditionalGeneration",
+        num_layers=52,
+        hidden_size=128,
+        intermediate_size=256,
+        vocab_size=256,
+        head_dim=64,
+        num_q_heads=2,
+        num_kv_heads=2,
+    )
+    glimmer_fp = {
+        "has_weights": True,
+        "bf16_gb": 55.5,
+        "max_layer_bf16_gb": 1.05,
+        "head_bf16_gb": 2.5,
+        "embed_bf16_gb": 2.5,
+        "est_exl3_gb": 16.0,
+        "tensor_numels": {
+            "model.language_model.layers.0.self_attn.q_proj": 128 * 128,
+            "model.language_model.layers.0.mlp.down_proj": 128 * 128,
+        },
+    }
+    plan = plan_preflight(
+        QuantJobConfig(
+            in_dir=in_dir, work_dir=work_dir, out_dir=out_dir, target_bpw=4.0, effort="max"
+        ),
+        topo,
+        host_4090,
+        glimmer_fp,
+    )
+    assert plan["gpu_only_fits"] is False
+    assert plan["stream_fits"] is True
+    assert plan["bf16_fits"] is True
+    assert plan["hout_mode"] == "streamed"
+    assert plan["auto_degrades"] == []
+    assert "layer-streamed" in plan["hout_action"]
+    assert "layer-streamed" in plan["recipe_action"]
+
+    seen = {"streamed_adj": 0, "streaming_flag": None}
+
+    class _FailAutoModel:
+        @classmethod
+        def from_pretrained(cls, *a, **kw):
+            raise AssertionError("resident AutoModelForCausalLM.from_pretrained must not be called")
+
+    monkeypatch.setitem(
+        sys.modules, "transformers", SimpleNamespace(AutoModelForCausalLM=_FailAutoModel)
+    )
+    monkeypatch.setattr(runner_mod, "probe_host", lambda *a, **kw: host_4090)
+    monkeypatch.setattr(runner_mod, "estimate_model_footprint", lambda *a, **kw: glimmer_fp)
+    monkeypatch.setattr(
+        runner_mod,
+        "_load_auto_cal_rows",
+        lambda *a, **kw: [torch.randint(0, 256, (1, 16), dtype=torch.long)],
+    )
+
+    def _fake_streamed_adj(ref_dir, batches, *, hout_dir, export_full_hout=True, device=None):
+        seen["streamed_adj"] += 1
+        h_p = Path(hout_dir)
+        h_p.mkdir(parents=True, exist_ok=True)
+        save_file(
+            {"hout_diag": torch.ones((128,))},
+            str(h_p / "model.language_model.layers.0.self_attn.q_proj.safetensors"),
+        )
+        save_file(
+            {"hout_diag": torch.ones((128,))},
+            str(h_p / "model.language_model.layers.0.mlp.down_proj.safetensors"),
+        )
+        return []
+
+    def _fake_bkl(ref_dir, probe_dir, eval_batches, target_bpw, **kw):
+        seen["streaming_flag"] = kw.get("streaming")
+        Path(kw["out_path"]).write_text("target_bpw: 4\nhead_bits: 6\n", encoding="utf-8")
+        return (
+            {},
+            None,
+            {
+                "model.language_model.layers.0.self_attn": 0.02,
+                "model.language_model.layers.0.mlp": 0.01,
+            },
+        )
+
+    monkeypatch.setattr(alloc_mod, "measure_adjoint_sensitivities_streamed", _fake_streamed_adj)
+    monkeypatch.setattr(alloc_mod, "measure_exact_block_kl_recipe", _fake_bkl)
+
+    mock_parser = argparse.ArgumentParser()
+    for flag, dest in (
+        ("-i", "in_dir"),
+        ("-w", "work_dir"),
+        ("-o", "out_dir"),
+        ("-cb", "codebook"),
+        ("-ss", "shard_size"),
+        ("-cr", "cal_rows"),
+        ("-cc", "cal_cols"),
+        ("-d", "devices"),
+        ("-eb", "embed_bits"),
+        ("-b", "bits"),
+        ("-hb", "head_bits"),
+        ("-rcp", "recipe"),
+        ("-hess", "hessians"),
+    ):
+        mock_parser.add_argument(flag, f"--{dest}", dest=dest, default=None)
+    mock_parser.add_argument("--out_scales", default=None)
+    mock_parser.add_argument("-h1", action="store_true")
+
+    def _mock_main(in_args, _state):
+        o_p = Path(in_args.out_dir)
+        o_p.mkdir(parents=True, exist_ok=True)
+        (o_p / "config.json").write_text(
+            (in_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (o_p / "quantization_config.json").write_text(
+            json.dumps({"quant_method": "exl3", "format": "mul1", "bits": 4.0, "head_bits": 6}),
+            encoding="utf-8",
+        )
+        save_file(
+            {
+                "model.language_model.layers.0.self_attn.q_proj.trellis": torch.zeros(
+                    (8, 8, 40), dtype=torch.int16
+                ),
+                "model.language_model.layers.0.self_attn.q_proj.suh": torch.ones(
+                    (128,), dtype=torch.float16
+                ),
+                "model.language_model.layers.0.self_attn.q_proj.svh": torch.ones(
+                    (128,), dtype=torch.float16
+                ),
+                "model.language_model.layers.0.self_attn.q_proj.mul1": torch.tensor(
+                    [1], dtype=torch.int32
+                ),
+            },
+            str(o_p / "model.safetensors"),
+        )
+
+    res = run_quant_job(
+        QuantJobConfig(
+            in_dir=in_dir,
+            work_dir=work_dir,
+            out_dir=out_dir,
+            target_bpw=4.0,
+            effort="max",
+            polish_mode="off",
+        ),
+        convert_mod=SimpleNamespace(
+            parser=mock_parser, prepare=lambda a: (a, {}, True, ""), main=_mock_main
+        ),
+        exl3_quant_mod=SimpleNamespace(),
+        exl3_linear_mod=SimpleNamespace(),
+    )
+    assert res["recipe_source"] == "two_level_milp"
+    assert res["hout_diag_count"] == 2
+    assert seen["streamed_adj"] == 1
+    assert seen["streaming_flag"] is True
+
+

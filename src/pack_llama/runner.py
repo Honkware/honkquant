@@ -1145,9 +1145,24 @@ def plan_preflight(
     ram_avail_gb = host.ram_available_gb if host.ram_available_gb > 0.0 else host.ram_gb
     bf16_gb = float(footprint.get("bf16_gb", 0.0))
     adjoint_req_gb = round(1.08 * bf16_gb + 4.0, 2) if bf16_gb > 0.0 else 0.0
-    combined_cap_gb = round(selected_vram_gb + 0.75 * ram_avail_gb, 2)
-    bf16_fits = (not footprint.get("has_weights")) or (combined_cap_gb >= adjoint_req_gb)
+    max_layer_gb = float(footprint.get("max_layer_bf16_gb", 0.0))
+    head_gb = float(footprint.get("head_bf16_gb", 0.0))
+    embed_gb = float(footprint.get("embed_bf16_gb", 0.0))
+    eff_layer_gb = (
+        max_layer_gb
+        if max_layer_gb > 0.0
+        else (bf16_gb / max(int(topo.num_layers), 1) if bf16_gb > 0.0 else 0.0)
+    )
+    stream_vram_req_gb = (
+        round(max(eff_layer_gb, embed_gb) + head_gb + 3.0, 2) if bf16_gb > 0.0 else 0.0
+    )
+    stream_ram_req_gb = 4.0 if bf16_gb > 0.0 else 0.0
     gpu_only_fits = (not footprint.get("has_weights")) or (selected_vram_gb >= adjoint_req_gb)
+    stream_fits = (not footprint.get("has_weights")) or (
+        selected_vram_gb >= stream_vram_req_gb and ram_avail_gb >= stream_ram_req_gb
+    )
+    bf16_fits = gpu_only_fits or stream_fits
+    hout_mode = "resident" if gpu_only_fits else ("streamed" if stream_fits else "skip")
 
     auto_degrades: list[str] = []
     if effort == "fast":
@@ -1160,14 +1175,19 @@ def plan_preflight(
         hout_action = "disabled (--no-auto-hout)"
     elif not footprint.get("has_weights"):
         hout_action = "skip (no base safetensors)"
-    elif not bf16_fits:
+    elif hout_mode == "skip":
         hout_action = "skip (auto-degraded: insufficient VRAM+RAM)"
         auto_degrades.append(
-            f"auto hout_diag needs ~{adjoint_req_gb:.1f} GB (VRAM+0.75*RAM={combined_cap_gb:.1f} GB)"
+            f"auto hout_diag needs ~{stream_vram_req_gb:.1f} GB VRAM + ~{stream_ram_req_gb:.1f} GB RAM "
+            f"(have {selected_vram_gb:.1f} GB VRAM, {ram_avail_gb:.1f} GB RAM)"
         )
+    elif hout_mode == "streamed":
+        cal_src = "respects -cd" if cfg.cal_data else "standard_cal_data"
+        hout_action = f"auto 1-pass Fisher (layer-streamed, ~{stream_vram_req_gb:.1f} GB VRAM, {cal_src})"
     else:
         hout_action = "auto 1-pass Fisher (respects -cd)" if cfg.cal_data else "auto 1-pass Fisher (standard_cal_data)"
 
+    stream_tag = " (layer-streamed)" if hout_mode == "streamed" else ""
     if cfg.recipe_path is not None:
         recipe_action = f"user recipe ({cfg.recipe_path})"
     elif effort == "max":
@@ -1175,17 +1195,17 @@ def plan_preflight(
         if (prep_root / "block_kl.json").is_file() and (prep_root / "hout_diag").is_dir():
             recipe_action = f"two-level Block-KL MILP (cached {prep_root})"
         elif (prep_root / f"probe_{cfg.probe_bpw:g}bpw").is_dir() and bf16_fits:
-            recipe_action = f"two-level Block-KL MILP (probe={prep_root / f'probe_{cfg.probe_bpw:g}bpw'})"
+            recipe_action = f"two-level Block-KL MILP{stream_tag} (probe={prep_root / f'probe_{cfg.probe_bpw:g}bpw'})"
         elif cfg.enable_adjoint_alloc and bf16_fits and footprint.get("has_weights"):
             recipe_action = (
-                f"two-level Block-KL MILP (auto-builds probe_{cfg.probe_bpw:g}bpw once -> {prep_root})"
+                f"two-level Block-KL MILP{stream_tag} (auto-builds probe_{cfg.probe_bpw:g}bpw once -> {prep_root})"
             )
         else:
-            recipe_action = "0-VRAM MoE hybrid / launch recipe"
+            recipe_action = "0-VRAM MoE hybrid" if topo.is_moe else "0-VRAM launch recipe"
     elif effort == "fast" or not cfg.enable_adjoint_alloc or not bf16_fits or not footprint.get("has_weights"):
         recipe_action = "0-VRAM MoE hybrid" if topo.is_moe else "0-VRAM launch recipe"
     else:
-        recipe_action = "1-pass Fisher MILP"
+        recipe_action = f"1-pass Fisher MILP{stream_tag}"
 
     if cfg.polish_mode == "off":
         polish_action = "off"
@@ -1227,6 +1247,9 @@ def plan_preflight(
         "disk_free_gb": round(host.disk_free_gb, 2),
         "bf16_fits": bf16_fits,
         "gpu_only_fits": gpu_only_fits,
+        "stream_fits": stream_fits,
+        "stream_vram_req_gb": stream_vram_req_gb,
+        "hout_mode": hout_mode,
         "hout_action": hout_action,
         "recipe_action": recipe_action,
         "polish_action": polish_action,
@@ -1589,6 +1612,7 @@ def run_quant_job(
     allow_auto_hout = (
         cfg.enable_adjoint_alloc and effort != "fast" and bool(plan["bf16_fits"])
     )
+    use_streamed_hout = plan.get("hout_mode") == "streamed"
 
     if recipe_path is not None:
         if eff_hessians_dir is None:
@@ -1597,27 +1621,39 @@ def run_quant_job(
             elif allow_auto_hout and has_base_weights:
                 hf_model: Any = None
                 try:
-                    from transformers import AutoModelForCausalLM
-
-                    from .allocate import measure_adjoint_sensitivities
-
                     batches = _load_auto_cal_rows(
                         cfg.in_dir, cfg.cal_data, max_rows=4, max_cols=512
                     )
-                    hf_model = AutoModelForCausalLM.from_pretrained(
-                        str(cfg.in_dir),
-                        torch_dtype=torch.bfloat16,
-                        device_map=hf_device_map,
-                        trust_remote_code=True,
-                    )
-                    if hasattr(hf_model, "gradient_checkpointing_enable"):
-                        hf_model.gradient_checkpointing_enable()
-                    measure_adjoint_sensitivities(
-                        hf_model,
-                        batches,
-                        hout_dir=adj_hout_dir,
-                        export_full_hout=not cfg.hessians_one_sided,
-                    )
+                    if use_streamed_hout:
+                        from .allocate import measure_adjoint_sensitivities_streamed
+
+                        measure_adjoint_sensitivities_streamed(
+                            cfg.in_dir,
+                            batches,
+                            hout_dir=adj_hout_dir,
+                            export_full_hout=not cfg.hessians_one_sided,
+                            device=primary_dev,
+                        )
+                    else:
+                        from .allocate import (
+                            _load_hf_model_resident,
+                            measure_adjoint_sensitivities,
+                        )
+
+                        hf_model = _load_hf_model_resident(
+                            cfg.in_dir,
+                            dtype=torch.bfloat16,
+                            device_map=hf_device_map,
+                            trust_remote_code=True,
+                        )
+                        if hasattr(hf_model, "gradient_checkpointing_enable"):
+                            hf_model.gradient_checkpointing_enable()
+                        measure_adjoint_sensitivities(
+                            hf_model,
+                            batches,
+                            hout_dir=adj_hout_dir,
+                            export_full_hout=not cfg.hessians_one_sided,
+                        )
                     _write_hout_meta(adj_hout_dir, cal_key, one_sided=cfg.hessians_one_sided)
                     eff_hessians_dir = adj_hout_dir
                 except Exception as exc:
@@ -1657,27 +1693,39 @@ def run_quant_job(
                     if eff_hessians_dir is None and not has_valid_cached_hout:
                         hf_model_m: Any = None
                         try:
-                            from transformers import AutoModelForCausalLM
-
-                            from .allocate import measure_adjoint_sensitivities
-
                             h_batches = _load_auto_cal_rows(
                                 cfg.in_dir, cfg.cal_data, max_rows=4, max_cols=512
                             )
-                            hf_model_m = AutoModelForCausalLM.from_pretrained(
-                                str(cfg.in_dir),
-                                torch_dtype=torch.bfloat16,
-                                device_map=hf_device_map,
-                                trust_remote_code=True,
-                            )
-                            if hasattr(hf_model_m, "gradient_checkpointing_enable"):
-                                hf_model_m.gradient_checkpointing_enable()
-                            measure_adjoint_sensitivities(
-                                hf_model_m,
-                                h_batches,
-                                hout_dir=adj_hout_dir,
-                                export_full_hout=not cfg.hessians_one_sided,
-                            )
+                            if use_streamed_hout:
+                                from .allocate import measure_adjoint_sensitivities_streamed
+
+                                measure_adjoint_sensitivities_streamed(
+                                    cfg.in_dir,
+                                    h_batches,
+                                    hout_dir=adj_hout_dir,
+                                    export_full_hout=not cfg.hessians_one_sided,
+                                    device=primary_dev,
+                                )
+                            else:
+                                from .allocate import (
+                                    _load_hf_model_resident,
+                                    measure_adjoint_sensitivities,
+                                )
+
+                                hf_model_m = _load_hf_model_resident(
+                                    cfg.in_dir,
+                                    dtype=torch.bfloat16,
+                                    device_map=hf_device_map,
+                                    trust_remote_code=True,
+                                )
+                                if hasattr(hf_model_m, "gradient_checkpointing_enable"):
+                                    hf_model_m.gradient_checkpointing_enable()
+                                measure_adjoint_sensitivities(
+                                    hf_model_m,
+                                    h_batches,
+                                    hout_dir=adj_hout_dir,
+                                    export_full_hout=not cfg.hessians_one_sided,
+                                )
                             _write_hout_meta(adj_hout_dir, cal_key, one_sided=cfg.hessians_one_sided)
                             has_valid_cached_hout = True
                         finally:
@@ -1745,6 +1793,7 @@ def run_quant_job(
                         head_bits=int(round(eff_hb)),
                         out_path=recipe_path,
                         device=primary_dev,
+                        streaming=use_streamed_hout,
                     )
                     prep_root.mkdir(parents=True, exist_ok=True)
                     (prep_root / "block_kl.json").write_text(
@@ -1776,32 +1825,48 @@ def run_quant_job(
             elif has_base_weights:
                 hf_model = None
                 try:
-                    from transformers import AutoModelForCausalLM
-
-                    from .allocate import build_adjoint_milp_recipe
-
                     batches = _load_auto_cal_rows(
                         cfg.in_dir, cfg.cal_data, max_rows=4, max_cols=512
                     )
-                    hf_model = AutoModelForCausalLM.from_pretrained(
-                        str(cfg.in_dir),
-                        torch_dtype=torch.bfloat16,
-                        device_map=hf_device_map,
-                        trust_remote_code=True,
-                    )
-                    if hasattr(hf_model, "gradient_checkpointing_enable"):
-                        hf_model.gradient_checkpointing_enable()
                     target_hout_dir = eff_hessians_dir or adj_hout_dir
-                    build_adjoint_milp_recipe(
-                        hf_model,
-                        batches,
-                        cfg.target_bpw,
-                        head_bits=int(round(eff_hb)),
-                        topo=topo,
-                        out_path=recipe_path,
-                        hout_dir=target_hout_dir,
-                        export_full_hout=not cfg.hessians_one_sided,
-                    )
+                    if use_streamed_hout:
+                        from .allocate import build_adjoint_milp_recipe_streamed
+
+                        build_adjoint_milp_recipe_streamed(
+                            cfg.in_dir,
+                            batches,
+                            cfg.target_bpw,
+                            head_bits=int(round(eff_hb)),
+                            topo=topo,
+                            out_path=recipe_path,
+                            hout_dir=target_hout_dir,
+                            export_full_hout=not cfg.hessians_one_sided,
+                            device=primary_dev,
+                        )
+                    else:
+                        from .allocate import (
+                            _load_hf_model_resident,
+                            build_adjoint_milp_recipe,
+                        )
+
+                        hf_model = _load_hf_model_resident(
+                            cfg.in_dir,
+                            dtype=torch.bfloat16,
+                            device_map=hf_device_map,
+                            trust_remote_code=True,
+                        )
+                        if hasattr(hf_model, "gradient_checkpointing_enable"):
+                            hf_model.gradient_checkpointing_enable()
+                        build_adjoint_milp_recipe(
+                            hf_model,
+                            batches,
+                            cfg.target_bpw,
+                            head_bits=int(round(eff_hb)),
+                            topo=topo,
+                            out_path=recipe_path,
+                            hout_dir=target_hout_dir,
+                            export_full_hout=not cfg.hessians_one_sided,
+                        )
                     if eff_hessians_dir is None:
                         _write_hout_meta(target_hout_dir, cal_key, one_sided=cfg.hessians_one_sided)
                         eff_hessians_dir = target_hout_dir

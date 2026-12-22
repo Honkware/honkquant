@@ -21,10 +21,10 @@ One knob picks the quality vs memory trade-off. Explicit flags (`-rcp`, `-hb`, `
 | Profile | Extra VRAM/RAM beyond stock | Allocation & `hout_diag` | Polish (`--polish auto`) |
 | :--- | :--- | :--- | :--- |
 | `fast` | None | Skips BF16 `hout_diag`; uses 0-VRAM MoE hybrid / launch recipe | Off (override with `--polish ridge`) |
-| `standard` *(default)* | BF16 size + ~4 GB (auto-degrades if short) | 1-pass `hout_diag` + Fisher MILP (or keeps user `-rcp`) | `<= 3.0`: Stage 5 `fast` (ridge fallback); `> 3.0`: ridge |
-| `max` *(alias `high`)* | BF16 size + ~4 GB | Auto-builds `probe_2.5bpw` + `block_kl.json` + `hout_diag` once (reused across bitrates) for two-level MILP; keeps user `-rcp` if passed | `<= 3.0`: Stage 5 `full` (128 steps); `> 3.0`: ridge |
+| `standard` *(default)* | BF16 size + ~4 GB resident, or 1 layer + head (~8 GB VRAM, ~4 GB RAM) layer-streamed | 1-pass `hout_diag` + Fisher MILP (auto layer-streamed on 24 GB GPUs; keeps user `-rcp`) | `<= 3.0`: Stage 5 `fast` (ridge fallback); `> 3.0`: ridge |
+| `max` *(alias `high`)* | BF16 size + ~4 GB resident, or 1 layer + head (~8 GB VRAM, ~4 GB RAM) layer-streamed | Auto-builds `probe_2.5bpw` + `block_kl.json` + `hout_diag` once (auto layer-streamed on 24 GB GPUs; reused across bitrates) for two-level MILP; keeps user `-rcp` if passed | `<= 3.0`: Stage 5 `full` (128 steps); `> 3.0`: ridge |
 
-**Preflight guardrail:** Before loading weights, `pack-llama` reads safetensors headers (0 VRAM) and checks free GPU VRAM + available RAM. If the BF16 `hout_diag` pass cannot fit, it prints a `[pack-llama] note:` line and degrades cleanly instead of OOMing mid-run.
+**Preflight guardrail:** Before loading weights, `pack-llama` reads safetensors headers (0 VRAM) and checks free GPU VRAM + available RAM. If the full BF16 checkpoint does not fit in GPU VRAM, `standard` and `max` automatically switch to exact layer-streamed `hout_diag` and `block_kl` (streaming 1 BF16 layer at a time onto the GPU, enabling full `standard`/`max` runs on 24 GB GPUs such as an RTX 4090 for 30B-70B models). If even 1 layer + `lm_head` cannot fit, it prints a `[pack-llama] note:` line and degrades cleanly instead of OOMing mid-run.
 
 ## 3. Reusing `-w` safely across bitrates
 

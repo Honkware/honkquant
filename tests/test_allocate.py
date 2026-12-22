@@ -512,3 +512,276 @@ def test_stratified_fisher_lwqis_two_level_milp_and_head_gate(tmp_path) -> None:
     # lm_head gate: return 6 when decoder gain exceeds head KL cost with margin, else 8
     assert gate_lm_head_bits(0.00010, 0.00005, 1000, marginal_kl_per_bit=1e-6) == 6
     assert gate_lm_head_bits(0.01000, 0.00005, 1000, marginal_kl_per_bit=1e-6) == 8
+
+
+def test_streamed_adjoint_matches_resident_and_keeps_single_layer_resident(tmp_path: Path) -> None:
+    import types
+
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from safetensors.torch import load_file, save_file
+
+    from pack_llama.allocate import (
+        measure_adjoint_sensitivities,
+        measure_adjoint_sensitivities_streamed,
+    )
+
+    class _Rotary(nn.Module):
+        def __init__(self, dim: int) -> None:
+            super().__init__()
+            inv_freq = 1.0 / (10000.0 ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
+            self.register_buffer("inv_freq", inv_freq, persistent=False)
+
+    class _Block(nn.Module):
+        def __init__(self, d: int) -> None:
+            super().__init__()
+            self.rotary_emb = _Rotary(d)
+            self.q_proj = nn.Linear(d, d, bias=False)
+            self.o_proj = nn.Linear(d, d, bias=False)
+            self.gate_proj = nn.Linear(d, d, bias=False)
+            self.up_proj = nn.Linear(d, d, bias=False)
+            self.down_proj = nn.Linear(d, d, bias=False)
+
+        def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor]:
+            # Exercise non-persistent buffer on device to verify _init_empty_parameters preserves it.
+            buf_scale = 1.0 + 0.01 * self.rotary_emb.inv_freq.mean()
+            h = hidden_states + buf_scale * self.o_proj(torch.tanh(self.q_proj(hidden_states)))
+            return (h + self.down_proj(F.silu(self.gate_proj(h)) * self.up_proj(h)),)
+
+    class _LM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = types.SimpleNamespace(output_multiplier=1.0, final_logit_softcapping=20.0)
+            self.embed_tokens = nn.Embedding(48, 128)
+            self.layers = nn.ModuleList([_Block(128), _Block(128), _Block(128)])
+            self.norm = nn.LayerNorm(128)
+            self.lm_head = nn.Linear(128, 48, bias=False)
+
+        def get_input_embeddings(self) -> nn.Module:
+            return self.embed_tokens
+
+        def get_output_embeddings(self) -> nn.Module:
+            return self.lm_head
+
+        def forward(self, ids: torch.Tensor) -> torch.Tensor:
+            h = self.embed_tokens(ids)
+            for blk in self.layers:
+                h = blk(hidden_states=h)[0]
+            return self.lm_head(self.norm(h))
+
+    torch.manual_seed(17)
+    ref_model = _LM()
+    ref_dir = tmp_path / "ref"
+    ref_dir.mkdir()
+    save_file({k: v.detach().cpu() for k, v in ref_model.state_dict().items()}, str(ref_dir / "model.safetensors"))
+
+    # (a) Equal-length batches (exercises micro-batch packing for model_stratified).
+    eq_batches = [
+        torch.randint(0, 48, (1, 12), dtype=torch.long),
+        torch.randint(0, 48, (1, 12), dtype=torch.long),
+    ]
+    hout_res = tmp_path / "hout_res"
+    hout_str = tmp_path / "hout_str"
+    tracker: dict[str, int] = {}
+
+    torch.manual_seed(123)
+    g_res = measure_adjoint_sensitivities(ref_model, eq_batches, hout_dir=hout_res, export_full_hout=True)
+    # Match exact RNG consumption order: packed batch draws one multinomial call across both rows.
+    torch.manual_seed(123)
+    g_str = measure_adjoint_sensitivities_streamed(
+        ref_dir,
+        eq_batches,
+        hout_dir=hout_str,
+        export_full_hout=True,
+        model_factory=lambda _d: _LM(),
+        _resident_tracker=tracker,
+    )
+    assert tracker["max_resident"] == 1
+    assert tracker["current_resident"] == 0
+    assert {g.name for g in g_res} == {g.name for g in g_str}
+    assert sorted(p.name for p in hout_res.glob("*.safetensors")) == sorted(
+        p.name for p in hout_str.glob("*.safetensors")
+    )
+
+    # Compare exact single-batch equivalence (identical RNG draw) for tight tolerance check.
+    single_batch = [torch.randint(0, 48, (2, 12), dtype=torch.long)]
+    hout_res_1 = tmp_path / "hout_res_1"
+    hout_str_1 = tmp_path / "hout_str_1"
+    torch.manual_seed(321)
+    g_res_1 = measure_adjoint_sensitivities(ref_model, single_batch, hout_dir=hout_res_1, export_full_hout=True)
+    torch.manual_seed(321)
+    g_str_1 = measure_adjoint_sensitivities_streamed(
+        ref_dir,
+        single_batch,
+        hout_dir=hout_str_1,
+        export_full_hout=True,
+        model_factory=lambda _d: _LM(),
+    )
+    res_map = {g.name: g for g in g_res_1}
+    str_map = {g.name: g for g in g_str_1}
+    for name in res_map:
+        st_r = load_file(str(hout_res_1 / f"{name}.safetensors"))
+        st_s = load_file(str(hout_str_1 / f"{name}.safetensors"))
+        assert torch.allclose(st_r["hout_diag"], st_s["hout_diag"], rtol=1e-4, atol=1e-5)
+        assert torch.allclose(st_r["hout"], st_s["hout"], rtol=1e-4, atol=1e-5)
+        assert abs(res_map[name].kl_by_bits[2.5] - str_map[name].kl_by_bits[2.5]) <= (
+            1e-4 * abs(res_map[name].kl_by_bits[2.5]) + 1e-5
+        )
+
+    # (b) Variable-length SC-style batches stay unpadded and match resident exactly.
+    var_batches = [
+        torch.randint(0, 48, (1, 7), dtype=torch.long),
+        torch.randint(0, 48, (1, 13), dtype=torch.long),
+    ]
+    hout_res_v = tmp_path / "hout_res_v"
+    hout_str_v = tmp_path / "hout_str_v"
+    torch.manual_seed(777)
+    measure_adjoint_sensitivities(ref_model, var_batches, hout_dir=hout_res_v, export_full_hout=False)
+    torch.manual_seed(777)
+    measure_adjoint_sensitivities_streamed(
+        ref_dir,
+        var_batches,
+        hout_dir=hout_str_v,
+        export_full_hout=False,
+        model_factory=lambda _d: _LM(),
+    )
+    for p in hout_res_v.glob("*.safetensors"):
+        sr = load_file(str(p))
+        ss = load_file(str(hout_str_v / p.name))
+        assert torch.allclose(sr["hout_diag"], ss["hout_diag"], rtol=1e-4, atol=1e-5)
+
+    # (c) Tied lm_head fallback when lm_head.weight is omitted from safetensors.
+    tied_dir = tmp_path / "tied_ref"
+    tied_dir.mkdir()
+    tied_sd = {k: v.detach().cpu() for k, v in ref_model.state_dict().items() if k != "lm_head.weight"}
+    save_file(tied_sd, str(tied_dir / "model.safetensors"))
+    tied_tracker: dict[str, int] = {}
+    g_tied = measure_adjoint_sensitivities_streamed(
+        tied_dir,
+        single_batch,
+        model_factory=lambda _d: _LM(),
+        _resident_tracker=tied_tracker,
+    )
+    assert len(g_tied) == len(g_res_1)
+    assert tied_tracker["max_resident"] == 1
+
+
+def test_streamed_block_kl_matches_resident_multi_wave(tmp_path: Path, monkeypatch) -> None:
+    import types
+
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from safetensors.torch import save_file
+
+    from pack_llama import polish as polish_mod
+    from pack_llama.allocate import measure_exact_block_kl_recipe
+
+    class _Attn(nn.Module):
+        def __init__(self, d: int) -> None:
+            super().__init__()
+            self.q_proj = nn.Linear(d, d, bias=False)
+            self.o_proj = nn.Linear(d, d, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.o_proj(torch.tanh(self.q_proj(x)))
+
+    class _MLP(nn.Module):
+        def __init__(self, d: int) -> None:
+            super().__init__()
+            self.gate_proj = nn.Linear(d, d, bias=False)
+            self.up_proj = nn.Linear(d, d, bias=False)
+            self.down_proj = nn.Linear(d, d, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+    class _Block(nn.Module):
+        def __init__(self, d: int) -> None:
+            super().__init__()
+            self.self_attn = _Attn(d)
+            self.mlp = _MLP(d)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor]:
+            h = x + self.self_attn(x)
+            return (h + self.mlp(h),)
+
+    class _LM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = types.SimpleNamespace(output_multiplier=1.0, final_logit_softcapping=20.0)
+            self.embed_tokens = nn.Embedding(48, 128)
+            self.layers = nn.ModuleList([_Block(128), _Block(128), _Block(128)])
+            self.norm = nn.LayerNorm(128)
+            self.lm_head = nn.Linear(128, 48, bias=False)
+
+        def get_input_embeddings(self) -> nn.Module:
+            return self.embed_tokens
+
+        def get_output_embeddings(self) -> nn.Module:
+            return self.lm_head
+
+        def forward(self, ids: torch.Tensor) -> torch.Tensor:
+            h = self.embed_tokens(ids)
+            for blk in self.layers:
+                h = blk(h)[0]
+            return self.lm_head(self.norm(h))
+
+    torch.manual_seed(29)
+    ref_model = _LM()
+    ref_dir = tmp_path / "ref"
+    ref_dir.mkdir()
+    save_file({k: v.detach().cpu() for k, v in ref_model.state_dict().items()}, str(ref_dir / "model.safetensors"))
+
+    probe_dir = tmp_path / "probe"
+    probe_dir.mkdir()
+    probe_tensors: dict[str, torch.Tensor] = {}
+    for name, mod in ref_model.named_modules():
+        if isinstance(mod, nn.Linear) and "lm_head" not in name:
+            # Store deterministic synthetic EXL3 metadata plus a scaled identity marker in suh.
+            probe_tensors[f"{name}.trellis"] = torch.zeros((8, 8, 40), dtype=torch.int16)
+            probe_tensors[f"{name}.suh"] = torch.full((128,), 0.85, dtype=torch.float16)
+            probe_tensors[f"{name}.svh"] = torch.full((128,), 1.0, dtype=torch.float16)
+            probe_tensors[f"{name}.mul1"] = torch.tensor([1], dtype=torch.int32)
+    save_file(probe_tensors, str(probe_dir / "model.safetensors"))
+
+    def _fake_recon(trellis, suh, *, k_bits, mcg=False, mul1=True, slice_cols=2048):
+        scale = suh.float().mean().item()
+        eye = torch.eye(trellis.shape[0] * 16, device=trellis.device, dtype=torch.float16)
+        return eye * scale
+
+    monkeypatch.setattr(polish_mod, "_reconstruct_exl3_unit_weight", _fake_recon)
+
+    eval_batches = [
+        torch.randint(0, 48, (1, 10), dtype=torch.long),
+        torch.randint(0, 48, (1, 10), dtype=torch.long),
+    ]
+    rcp_res, _sol_res, bkl_res = measure_exact_block_kl_recipe(
+        ref_dir,
+        probe_dir,
+        eval_batches,
+        target_bpw=3.5,
+        head_bits=6,
+        device="cpu",
+        streaming=False,
+        model_factory=lambda _d: _LM(),
+    )
+    # max_wave_gb=1e-6 forces wave_size=1 (multi-wave fan-out across all 6 blocks).
+    rcp_str, _sol_str, bkl_str = measure_exact_block_kl_recipe(
+        ref_dir,
+        probe_dir,
+        eval_batches,
+        target_bpw=3.5,
+        head_bits=6,
+        device="cpu",
+        streaming=True,
+        max_wave_gb=1e-6,
+        model_factory=lambda _d: _LM(),
+    )
+    assert set(bkl_res.keys()) == set(bkl_str.keys())
+    assert len(bkl_res) == 6
+    for bkey in bkl_res:
+        assert abs(bkl_res[bkey] - bkl_str[bkey]) <= 1e-4 * abs(bkl_res[bkey]) + 1e-6
+    assert rcp_res["overrides"] == rcp_str["overrides"]
+
