@@ -465,5 +465,130 @@ def test_align_moe_router_ridge_and_recommend_stage5_tuning() -> None:
     assert t80["slice_cols"] == 4096 and t80["checkpoint_stride"] == 2
     t_tight = recommend_stage5_tuning(vram_gib=18.0, model_vram_gib=10.5)
     assert t_tight["micro_batch_size"] == 1
+    assert t24["stream_layers"] is False
+    t_big = recommend_stage5_tuning(vram_gib=24.0, model_vram_gib=40.0)
+    assert t_big["stream_layers"] is True
+
+
+def test_streamed_layer_stage5_step_matches_full_autograd_exact() -> None:
+    import types
+
+    from pack_llama.polish import TemporaryDeviceContext, streamed_layer_stage5_step
+
+    class _ToyBlock(torch.nn.Module):
+        def __init__(self, dim: int, seed: int) -> None:
+            super().__init__()
+            g = torch.Generator().manual_seed(seed)
+            self.register_buffer("w_frozen", torch.randn((dim, dim), generator=g) * 0.25)
+            # Non-module .inner.trellis-style frozen tensor matching LinearEXL3 layout.
+            self.inner = types.SimpleNamespace(trellis=torch.randn((dim, dim), generator=g) * 0.25)
+            self.delta_suh = torch.nn.Parameter(torch.zeros(dim))
+            self.delta_svh = torch.nn.Parameter(torch.zeros(dim))
+            self.norm_delta = torch.nn.Parameter(torch.zeros(dim))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            y = ((x * (1.0 + self.delta_suh)) @ self.w_frozen) * (1.0 + self.delta_svh)
+            y = torch.tanh(y + (x @ self.inner.trellis) * 0.5)
+            return x + y * (1.0 + self.norm_delta)
+
+    dim = 16  # 16 * 16 * 4 = 1024 bytes > min_offload_bytes=256
+    blocks_ref = torch.nn.ModuleList([_ToyBlock(dim, 100 + i) for i in range(4)])
+    blocks_str = torch.nn.ModuleList([_ToyBlock(dim, 100 + i) for i in range(4)])
+
+    torch.manual_seed(42)
+    micro_inputs = [torch.randn((3, dim)) for _ in range(3)]
+    targets = [torch.randn((3, dim)) for _ in range(3)]
+    head_w = torch.randn((dim, dim)) * 0.3
+
+    # Full-resident reference autograd across all 3 micro-batches.
+    ref_loss = 0.0
+    for _m, (inp, tgt) in enumerate(zip(micro_inputs, targets, strict=True)):
+        h = inp.clone()
+        for blk in blocks_ref:
+            h = blk(h)
+        loss_m = ((h @ head_w) - tgt).square().mean() / float(len(micro_inputs))
+        loss_m.backward()
+        ref_loss += float(loss_m.detach().item())
+
+    def _loss_fn(h: torch.Tensor, m: int) -> torch.Tensor:
+        with TemporaryDeviceContext(head_w, h.device) as hw:
+            return ((h @ hw) - targets[m]).square().mean()
+
+    res = streamed_layer_stage5_step(
+        blocks_str,
+        micro_inputs,
+        _loss_fn,
+        compute_device="cpu",
+        min_offload_bytes=256,
+        pin_memory=False,
+    )
+    assert abs(res["loss"] - ref_loss) < 1e-6
+    assert res["max_resident_blocks"] == 1
+    assert res["transfer_count"] == 2 * len(blocks_str)
+    assert res["offloaded_bytes"] == 4 * 2 * (dim * dim * 4)
+
+    for b_ref, b_str in zip(blocks_ref, blocks_str, strict=True):
+        assert b_str.w_frozen.device.type == "cpu"
+        assert b_str.inner.trellis.device.type == "cpu"
+        for (n_r, p_r), (n_s, p_s) in zip(b_ref.named_parameters(), b_str.named_parameters(), strict=True):
+            assert n_r == n_s
+            assert p_r.grad is not None and p_s.grad is not None
+            assert torch.allclose(p_s.grad, p_r.grad, atol=1e-5, rtol=1e-4)
+
+
+def test_active_expert_streaming_skips_zero_token_experts_and_matches_exact() -> None:
+    from pack_llama.polish import active_expert_ids_for_batch, stream_active_moe_experts
+
+    class _ToyExpert(torch.nn.Module):
+        def __init__(self, dim: int, seed: int) -> None:
+            super().__init__()
+            g = torch.Generator().manual_seed(seed)
+            self.w = torch.nn.Parameter(torch.randn((dim, dim), generator=g) * 0.3)
+            self.calls = 0
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self.calls += 1
+            return torch.relu(x @ self.w)
+
+    dim = 8
+    n_experts = 8
+    exp_ref = torch.nn.ModuleList([_ToyExpert(dim, 200 + i) for i in range(n_experts)])
+    exp_str = torch.nn.ModuleList([_ToyExpert(dim, 200 + i) for i in range(n_experts)])
+
+    torch.manual_seed(77)
+    x = torch.randn((5, dim))
+    # Route tokens strictly to experts {1, 4, 6}; experts {0, 2, 3, 5, 7} get zero tokens.
+    topk_idx = torch.tensor([[1, 4], [4, 6], [1, 6], [6, 1], [4, 1]], dtype=torch.long)
+    topk_w = torch.tensor([[0.6, 0.4], [0.7, 0.3], [0.5, 0.5], [0.8, 0.2], [0.9, 0.1]])
+
+    assert active_expert_ids_for_batch(topk_idx, n_experts) == [1, 4, 6]
+
+    # Reference dense evaluation over all experts.
+    x_ref = x.clone().requires_grad_(True)
+    y_ref = torch.zeros_like(x_ref)
+    for t in range(x_ref.shape[0]):
+        for s in range(2):
+            eid = int(topk_idx[t, s].item())
+            y_ref[t] = y_ref[t] + topk_w[t, s] * exp_ref[eid](x_ref[t : t + 1]).squeeze(0)
+    y_ref.sum().backward()
+
+    x_str = x.clone().requires_grad_(True)
+    y_str, stats = stream_active_moe_experts(
+        exp_str, x_str, topk_idx, topk_w, compute_device="cpu", chunk_experts=2
+    )
+    y_str.sum().backward()
+
+    assert stats == {"active_experts": 3, "skipped_experts": 5}
+    for eid in (0, 2, 3, 5, 7):
+        assert exp_str[eid].calls == 0
+        assert exp_str[eid].w.grad is None
+    for eid in (1, 4, 6):
+        assert exp_str[eid].calls == 1
+        assert exp_str[eid].w.grad is not None and exp_ref[eid].w.grad is not None
+        assert torch.allclose(exp_str[eid].w.grad, exp_ref[eid].w.grad, atol=1e-6, rtol=1e-5)
+    assert torch.allclose(y_str, y_ref, atol=1e-6, rtol=1e-5)
+    assert x_str.grad is not None and x_ref.grad is not None
+    assert torch.allclose(x_str.grad, x_ref.grad, atol=1e-6, rtol=1e-5)
+
 
 
