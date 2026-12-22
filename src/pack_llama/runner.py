@@ -95,14 +95,20 @@ ConvertConfig = QuantJobConfig
 
 def _clamp_slab_scales(scales: torch.Tensor, slab_size: int = 128) -> torch.Tensor:
     """Per-128-column-slab RMS normalization preventing mul1 Zipf overload clipping."""
-    flat = scales.detach().to(torch.float64).reshape(-1)
-    out = torch.empty_like(flat)
+    flat = scales.detach().to(torch.float32).reshape(-1)
     n = flat.numel()
-    for c0 in range(0, n, slab_size):
-        c1 = min(n, c0 + slab_size)
-        blk = flat[c0:c1]
-        rms = max(float(torch.sqrt((blk * blk).mean()).item()), 1e-12)
-        out[c0:c1] = torch.clamp(blk / rms, min=0.25, max=4.0)
+    if n == 0:
+        return scales.clone()
+    out = torch.empty_like(flat)
+    n_full = (n // slab_size) * slab_size
+    if n_full > 0:
+        blocks = flat[:n_full].view(-1, slab_size)
+        rms = torch.sqrt((blocks * blocks).mean(dim=1, keepdim=True)).clamp(min=1e-12)
+        out[:n_full] = torch.clamp(blocks / rms, min=0.25, max=4.0).reshape(-1)
+    if n_full < n:
+        tail = flat[n_full:]
+        rms_t = torch.sqrt((tail * tail).mean()).clamp(min=1e-12)
+        out[n_full:] = torch.clamp(tail / rms_t, min=0.25, max=4.0)
     return out.reshape(scales.shape).to(scales.dtype)
 
 
@@ -1443,7 +1449,7 @@ def quantize_moe_experts_parallel[TOut](
     if not expert_items:
         return []
     dev_list = list(devices) if devices else ["cpu"]
-    n_workers = len(dev_list) if max_workers is None else max(1, int(max_workers))
+    n_workers = max(1, len(dev_list)) if max_workers is None else max(1, int(max_workers))
     if len(dev_list) <= 1 and n_workers == 1:
         return [quantize_one_fn(e_id, payload, dev_list[0]) for e_id, payload in expert_items]
 

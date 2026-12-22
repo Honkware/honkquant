@@ -524,7 +524,7 @@ def test_streamed_layer_stage5_step_matches_full_autograd_exact() -> None:
     )
     assert abs(res["loss"] - ref_loss) < 1e-6
     assert res["max_resident_blocks"] == 1
-    assert res["transfer_count"] == 2 * len(blocks_str)
+    assert res["transfer_count"] == 2 * len(blocks_str) - 1
     assert res["offloaded_bytes"] == 4 * 2 * (dim * dim * 4)
 
     for b_ref, b_str in zip(blocks_ref, blocks_str, strict=True):

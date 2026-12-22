@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 import yaml
 from scipy.optimize import Bounds, LinearConstraint, brentq, milp
+from scipy.sparse import csc_matrix
 
 from .geometry import classify_tensor_role
 from .specs import ArchTrait, LayerGeometry, ModelTopology, RungPlan
@@ -630,46 +631,62 @@ def solve_joint_milp(
 
     has_long = any(g.long_kl_by_bits is not None for g in groups)
     n_rows = len(groups) + 1 + int(has_long) + int(polish_budget > 0.0) + len(coupling_rows)
-    A = np.zeros((n_rows, n_vars), dtype=np.float64)
+    a_rows: list[int] = []
+    a_cols: list[int] = []
+    a_vals: list[float] = []
     lb = np.full(n_rows, -np.inf, dtype=np.float64)
     ub = np.full(n_rows, np.inf, dtype=np.float64)
 
     for gi, (s, e) in enumerate(group_slices):
-        A[gi, s:e] = 1.0
+        a_rows.extend([gi] * (e - s))
+        a_cols.extend(range(s, e))
+        a_vals.extend([1.0] * (e - s))
         lb[gi] = 1.0
         ub[gi] = 1.0
 
     row = len(groups)
-    A[row, :] = np.asarray(bit_cost, dtype=np.float64)
+    a_rows.extend([row] * n_vars)
+    a_cols.extend(range(n_vars))
+    a_vals.extend(bit_cost)
     ub[row] = total_budget * (1.0 + 1e-6)
     row += 1
 
     long_row_idx = -1
     if has_long:
         long_row_idx = row
-        A[row, :] = np.asarray(long_cost, dtype=np.float64)
+        a_rows.extend([row] * n_vars)
+        a_cols.extend(range(n_vars))
+        a_vals.extend(long_cost)
         ub[row] = flat_long * (1.0 + long_nonreg_eps)
         row += 1
 
     if polish_budget > 0.0:
-        A[row, :] = np.asarray(pol_cost, dtype=np.float64)
+        a_rows.extend([row] * n_vars)
+        a_cols.extend(range(n_vars))
+        a_vals.extend(pol_cost)
         ub[row] = polish_budget
         row += 1
 
     for ref, other, b in coupling_rows:
         for idx in group_rate_vars[ref].get(b, ()):
-            A[row, idx] = 1.0
+            a_rows.append(row)
+            a_cols.append(idx)
+            a_vals.append(1.0)
         for idx in group_rate_vars[other].get(b, ()):
-            A[row, idx] = -1.0
+            a_rows.append(row)
+            a_cols.append(idx)
+            a_vals.append(-1.0)
         lb[row] = 0.0
         ub[row] = 0.0
         row += 1
 
+    A = csc_matrix((np.asarray(a_vals, dtype=np.float64), (np.asarray(a_rows, dtype=np.int32), np.asarray(a_cols, dtype=np.int32))), shape=(n_rows, n_vars))
     res = milp(c=c, integrality=integrality, bounds=bounds, constraints=LinearConstraint(A, lb, ub))
     if (not res.success or res.x is None) and long_row_idx >= 0:
-        A_relax = np.delete(A, long_row_idx, axis=0)
-        lb_relax = np.delete(lb, long_row_idx)
-        ub_relax = np.delete(ub, long_row_idx)
+        keep = np.arange(n_rows) != long_row_idx
+        A_relax = A.tocsr()[keep].tocsc()
+        lb_relax = lb[keep]
+        ub_relax = ub[keep]
         res = milp(
             c=c,
             integrality=integrality,

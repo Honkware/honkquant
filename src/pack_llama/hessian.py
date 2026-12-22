@@ -50,9 +50,14 @@ def pack_upper_tri(H: torch.Tensor) -> torch.Tensor:
         raise ValueError(f"Expected square 2D matrix, got shape {tuple(H.shape)}")
     dim = H.shape[0]
     h32 = H.detach().to(torch.float32)
-    h_sym = 0.5 * (h32 + h32.T)
-    idx = torch.triu_indices(dim, dim, device=h_sym.device)
-    return h_sym[idx[0], idx[1]].contiguous()
+    out = torch.empty((dim * (dim + 1) // 2,), dtype=torch.float32, device=h32.device)
+    offset = 0
+    for i in range(dim):
+        n_rem = dim - i
+        row = 0.5 * (h32[i, i:] + h32[i:, i])
+        out[offset : offset + n_rem] = row
+        offset += n_rem
+    return out
 
 
 def unpack_upper_tri(packed: torch.Tensor, dim: int) -> torch.Tensor:
@@ -65,12 +70,16 @@ def unpack_upper_tri(packed: torch.Tensor, dim: int) -> torch.Tensor:
             f"Expected 1D tensor of length {expected} for dim={dim}, got shape {tuple(packed.shape)}"
         )
     p32 = packed.detach().to(torch.float32)
-    out = torch.zeros((dim, dim), dtype=torch.float32, device=p32.device)
+    out = torch.empty((dim, dim), dtype=torch.float32, device=p32.device)
     if dim == 0:
         return out
-    idx = torch.triu_indices(dim, dim, device=p32.device)
-    out[idx[0], idx[1]] = p32
-    out[idx[1], idx[0]] = p32
+    offset = 0
+    for i in range(dim):
+        n_rem = dim - i
+        row = p32[offset : offset + n_rem]
+        out[i, i:] = row
+        out[i:, i] = row
+        offset += n_rem
     return out
 
 
@@ -314,16 +323,25 @@ def shrink_lw_qis(
         h_bw = (min(c * c, 1.0 / (c * c)) ** 0.35) / (float(p) ** 0.35)
         h_bw = max(1e-3, min(1.0, h_bw))
 
+        def _chunked_qis_theta(inv_l_vec: torch.Tensor, bw: float, chunk: int = 512) -> tuple[torch.Tensor, torch.Tensor]:
+            m = inv_l_vec.numel()
+            lj = inv_l_vec.unsqueeze(0)
+            h2 = (bw * lj) * (bw * lj)
+            theta_out = torch.empty((m,), dtype=inv_l_vec.dtype, device=inv_l_vec.device)
+            htheta_out = torch.empty((m,), dtype=inv_l_vec.dtype, device=inv_l_vec.device)
+            for s in range(0, m, chunk):
+                e = min(s + chunk, m)
+                li = inv_l_vec[s:e].unsqueeze(1)
+                diff = lj - li
+                denom = diff * diff + h2
+                theta_out[s:e] = (lj * diff / denom).mean(dim=1)
+                htheta_out[s:e] = (bw * lj * lj / denom).mean(dim=1)
+            return theta_out, htheta_out
+
         if c < 1.0:
             lam_pos = lam.clamp(min=rg * lam_max)
             inv_l = 1.0 / lam_pos
-            li = inv_l.unsqueeze(1)
-            lj = inv_l.unsqueeze(0)
-            diff = lj - li
-            h2 = (h_bw * lj) ** 2
-            denom = diff * diff + h2
-            theta = (lj * diff / denom).mean(dim=1)
-            htheta = (h_bw * lj * lj / denom).mean(dim=1)
+            theta, htheta = _chunked_qis_theta(inv_l, h_bw)
             a_theta2 = theta * theta + htheta * htheta
             inv_delta = (
                 ((1.0 - c) ** 2) * inv_l
@@ -335,13 +353,7 @@ def shrink_lw_qis(
             k = min(p, max(1, int(math.floor(n))))
             lam_pos = lam[p - k :].clamp(min=rg * lam_max)
             inv_l = 1.0 / lam_pos
-            li = inv_l.unsqueeze(1)
-            lj = inv_l.unsqueeze(0)
-            diff = lj - li
-            h2 = (h_bw * lj) ** 2
-            denom = diff * diff + h2
-            theta = (lj * diff / denom).mean(dim=1)
-            htheta = (h_bw * lj * lj / denom).mean(dim=1)
+            theta, htheta = _chunked_qis_theta(inv_l, h_bw)
             a_theta2 = theta * theta + htheta * htheta
             delta_pos = 1.0 / (inv_l * a_theta2).clamp(min=1e-18)
             if p > k:
@@ -530,26 +542,29 @@ def moe_eb_shared_hessian(
     computes the weighted empirical covariance H_exp, and delegates strictly to
     shrink_eb_shared (gate_proj/up_proj only). Zero-token experts return H_shared.
     """
-    x_2d = x_cat.detach().to(torch.float64).reshape(-1, x_cat.shape[-1])
-    rw = router_w.detach().to(device=x_2d.device, dtype=torch.float64).reshape(-1)
-    if x_2d.shape[0] != rw.shape[0]:
+    n_rows = int(router_w.numel())
+    x_2d_raw = x_cat.detach().reshape(-1, x_cat.shape[-1])
+    rw_raw = router_w.detach().reshape(-1)
+    if x_2d_raw.shape[0] != n_rows:
         raise ValueError(
-            f"x_cat rows ({x_2d.shape[0]}) must match router_w length ({rw.shape[0]})"
+            f"x_cat rows ({x_2d_raw.shape[0]}) must match router_w length ({n_rows})"
         )
-    if x_2d.shape[1] != H_shared.shape[0] or H_shared.ndim != 2 or H_shared.shape[0] != H_shared.shape[1]:
+    if x_2d_raw.shape[1] != H_shared.shape[0] or H_shared.ndim != 2 or H_shared.shape[0] != H_shared.shape[1]:
         raise ValueError(
-            f"x_cat dim ({x_2d.shape[1]}) incompatible with H_shared shape {tuple(H_shared.shape)}"
+            f"x_cat dim ({x_2d_raw.shape[1]}) incompatible with H_shared shape {tuple(H_shared.shape)}"
         )
 
-    rw_abs = rw.abs()
+    rw_abs = rw_raw.to(torch.float32).abs()
     pos_mask = rw_abs > 1e-12
     if not bool(pos_mask.any()):
         # Validate role constraint even for zero-token cold experts.
         _ = shrink_eb_shared(H_shared, H_shared, n_eff=0.0, tau=tau, role=role)
         return H_shared.detach().clone(), 0.0
 
-    x_act = x_2d[pos_mask]
-    w_pos = rw_abs[pos_mask]
+    # Filter BEFORE casting to working precision so giant [262k, D] activation matrices stay small.
+    work_dt = torch.float32 if x_cat.is_cuda else torch.float64
+    x_act = x_2d_raw[pos_mask].to(dtype=work_dt)
+    w_pos = rw_abs[pos_mask].to(device=x_act.device, dtype=torch.float64)
     q_val = min(max(float(winsor_q), 0.5), 1.0)
     if q_val < 1.0 and w_pos.numel() > 1:
         cap = torch.quantile(w_pos, q_val)
@@ -565,7 +580,8 @@ def moe_eb_shared_hessian(
 
     w_sq_sum = float(w2.square().sum().item())
     n_eff = (w_sum * w_sum) / max(w_sq_sum, 1e-24)
-    x_w = x_act * (w2 / w_sum).unsqueeze(1)
+    weights = (w2 / w_sum).to(device=x_act.device, dtype=work_dt).unsqueeze(1)
+    x_w = x_act * weights
     h_exp = x_act.T @ x_w
     h_exp = 0.5 * (h_exp + h_exp.T)
     h_eb = shrink_eb_shared(

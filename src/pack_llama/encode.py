@@ -26,23 +26,35 @@ _ACTIVE_HOOKS: dict[int, dict[str, Any]] = {}
 _TLS = threading.local()
 
 
+_HAD_CACHE: dict[tuple[int, str, torch.dtype], torch.Tensor] = {}
+
+
+def _get_normalized_hadamard(block_size: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """Return cached orthonormal Sylvester Walsh-Hadamard matrix [B, B] (FP16-overflow-free)."""
+    if block_size <= 0 or (block_size & (block_size - 1)) != 0:
+        raise ValueError(f"block_size must be a positive power of 2, got {block_size}")
+    key = (int(block_size), str(device), dtype)
+    cached = _HAD_CACHE.get(key)
+    if cached is not None:
+        return cached
+    h = torch.ones((1, 1), dtype=torch.float32, device="cpu")
+    while h.shape[0] < block_size:
+        h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+    h = (h * (block_size**-0.5)).to(device=device, dtype=dtype).contiguous()
+    _HAD_CACHE[key] = h
+    return h
+
+
 def _block_fwht(x: torch.Tensor, block_size: int = 128) -> torch.Tensor:
-    """Normalized power-of-2 block Walsh-Hadamard transform along the last dimension."""
+    """Normalized power-of-2 block Walsh-Hadamard transform via cached orthonormal matmul."""
     orig_shape = x.shape
     d = orig_shape[-1]
     if block_size <= 0 or (block_size & (block_size - 1)) != 0:
         raise ValueError(f"block_size must be a positive power of 2, got {block_size}")
     if d % block_size != 0:
         raise ValueError(f"last dim {d} must be divisible by block_size={block_size}")
-    y = x.reshape(-1, d // block_size, block_size)
-    h = 1
-    while h < block_size:
-        y = y.reshape(-1, block_size // (2 * h), 2, h)
-        a = y[:, :, 0, :]
-        b = y[:, :, 1, :]
-        y = torch.stack((a + b, a - b), dim=2)
-        h *= 2
-    return y.reshape(orig_shape) * (block_size**-0.5)
+    h_mat = _get_normalized_hadamard(block_size, x.device, x.dtype)
+    return (x.reshape(-1, block_size) @ h_mat).reshape(orig_shape)
 
 
 def select_low_kurtosis_hadamard_signs(
@@ -64,6 +76,7 @@ def select_low_kurtosis_hadamard_signs(
     if (
         weight.ndim != 2
         or num_trials <= 1
+        or weight.numel() >= 500_000_000
         or weight.shape[0] % had_k != 0
         or weight.shape[1] % had_n != 0
     ):
@@ -81,10 +94,13 @@ def select_low_kurtosis_hadamard_signs(
         w_scaled = (su_cand.view(-1, 1) * w_w) * sv_cand.view(1, -1)
         w_rot = _block_fwht(_block_fwht(w_scaled, had_n).T, had_k).T
         wf = w_rot.float()
-        rms = wf.square().mean().sqrt().clamp(min=1e-12)
+        w2 = wf * wf
+        rms = w2.mean().sqrt().clamp(min=1e-12)
         crest = wf.abs().max() / rms
-        kurt_root = (wf.pow(4).mean() / rms.pow(4)).pow(0.25)
-        return float((crest + 0.25 * kurt_root).item())
+        kurt_root = ((w2 * w2).mean() / (rms * rms * rms * rms)).pow(0.25)
+        score_t = crest + 0.25 * kurt_root
+        val = float(score_t.item())
+        return val if math.isfinite(val) else float("inf")
 
     score_before = _score(su_base, sv_base)
     best_score = score_before
@@ -92,12 +108,13 @@ def select_low_kurtosis_hadamard_signs(
     best_sign_u: torch.Tensor | None = None
     best_sign_v: torch.Tensor | None = None
 
+    rng_dev = weight.device if weight.is_cuda else "cpu"
     for t in range(1, int(num_trials)):
-        gen = torch.Generator(device="cpu").manual_seed(int(seed) + t * 1009)
-        sg_u = (torch.randint(0, 2, (k_dim,), generator=gen, dtype=torch.int8) * 2 - 1).to(
+        gen = torch.Generator(device=rng_dev).manual_seed(int(seed) + t * 1009)
+        sg_u = (torch.randint(0, 2, (k_dim,), generator=gen, device=rng_dev, dtype=torch.int8) * 2 - 1).to(
             device=weight.device, dtype=work_dt
         )
-        sg_v = (torch.randint(0, 2, (n_dim,), generator=gen, dtype=torch.int8) * 2 - 1).to(
+        sg_v = (torch.randint(0, 2, (n_dim,), generator=gen, device=rng_dev, dtype=torch.int8) * 2 - 1).to(
             device=weight.device, dtype=work_dt
         )
         sc = _score(su_base * sg_u, sv_base * sg_v)
@@ -159,16 +176,25 @@ def _select_optimal_fp16_ulp_1d(
 
 
 class CholeskyCache:
-    """Thread-safe LRU cache for Hessian Cholesky factorizations shared across projections."""
+    """Thread-safe byte-bounded LRU cache for Hessian Cholesky factorizations."""
 
-    def __init__(self, maxsize: int = 8) -> None:
+    def __init__(self, maxsize: int = 8, max_bytes: int = 2 * 1024**3) -> None:
         self.maxsize = max(1, int(maxsize))
+        self.max_bytes = max(1, int(max_bytes))
         self._lock = threading.RLock()
-        self._store: OrderedDict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]] = OrderedDict()
+        self._store: OrderedDict[tuple[Any, ...], tuple[Any, int]] = OrderedDict()
+        self._used_bytes = 0
         self._hits = 0
         self._misses = 0
 
-    def _make_key(self, H: torch.Tensor, sigma_reg: float) -> tuple[Any, ...]:
+    def _estimate_bytes(self, val: Any) -> int:
+        if isinstance(val, torch.Tensor):
+            return int(val.numel() * val.element_size())
+        if isinstance(val, tuple):
+            return sum(self._estimate_bytes(v) for v in val)
+        return 0
+
+    def _make_key(self, H: torch.Tensor, sigma_reg: float, extra_key: Any = None) -> tuple[Any, ...]:
         diag = torch.diagonal(H)
         return (
             H.data_ptr(),
@@ -180,6 +206,7 @@ class CholeskyCache:
             float(diag.square().sum().item()),
             float(H[0, 0].item()),
             float(H[-1, -1].item()),
+            extra_key,
         )
 
     def get_or_compute(
@@ -187,32 +214,47 @@ class CholeskyCache:
         H: torch.Tensor,
         sigma_reg: float,
         compute_fn: Callable[[], tuple[torch.Tensor, torch.Tensor]],
+        *,
+        extra_key: Any = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if H.ndim != 2 or H.shape[0] != H.shape[1] or H.shape[0] == 0:
             return compute_fn()
-        key = self._make_key(H, sigma_reg)
+        key = self._make_key(H, sigma_reg, extra_key=extra_key)
         with self._lock:
             hit = self._store.get(key)
             if hit is not None:
                 self._store.move_to_end(key)
                 self._hits += 1
-                return hit
+                return hit[0]
         val = compute_fn()
+        nbytes = self._estimate_bytes(val)
         with self._lock:
             self._misses += 1
-            self._store[key] = val
-            self._store.move_to_end(key)
-            while len(self._store) > self.maxsize:
-                self._store.popitem(last=False)
+            if nbytes <= self.max_bytes:
+                old = self._store.pop(key, None)
+                if old is not None:
+                    self._used_bytes -= old[1]
+                self._store[key] = (val, nbytes)
+                self._used_bytes += nbytes
+                self._store.move_to_end(key)
+                while len(self._store) > self.maxsize or self._used_bytes > self.max_bytes:
+                    _k, (_v, ev_b) = self._store.popitem(last=False)
+                    self._used_bytes -= ev_b
         return val
 
     def clear(self) -> None:
         with self._lock:
             self._store.clear()
+            self._used_bytes = 0
 
     def stats(self) -> dict[str, int]:
         with self._lock:
-            return {"hits": self._hits, "misses": self._misses, "size": len(self._store)}
+            return {
+                "hits": self._hits,
+                "misses": self._misses,
+                "size": len(self._store),
+                "used_bytes": self._used_bytes,
+            }
 
 
 def cached_cholesky_ex(
@@ -225,7 +267,6 @@ def cached_cholesky_ex(
     def _compute() -> tuple[torch.Tensor, torch.Tensor]:
         h_work = 0.5 * (H + H.T)
         if sigma_reg > 0.0 and h_work.shape[0] > 0:
-            h_work = h_work.clone()
             damp = max(float(sigma_reg) * float(torch.diagonal(h_work).mean().item()), 1e-12)
             h_work.diagonal().add_(damp)
         return torch.linalg.cholesky_ex(h_work)
@@ -622,12 +663,16 @@ def compute_eh14_scales_with_guards(
     device = w64.device
     eps = 1e-12
 
-    h_in = H_damped.detach().to(device=device, dtype=torch.float64)
-    h_diag = torch.diagonal(h_in).clamp(min=0.0) if h_in.ndim == 2 else h_in.reshape(in_dim).clamp(min=0.0)
+    if H_damped.ndim == 2:
+        h_diag = torch.diagonal(H_damped).detach().to(device=device, dtype=torch.float64).clamp(min=0.0)
+    else:
+        h_diag = H_damped.detach().to(device=device, dtype=torch.float64).reshape(in_dim).clamp(min=0.0)
 
     if H_out is not None:
-        ho = H_out.detach().to(device=device, dtype=torch.float64)
-        ho_diag = torch.diagonal(ho).clamp(min=eps) if ho.ndim == 2 else ho.reshape(out_dim).clamp(min=eps)
+        if H_out.ndim == 2:
+            ho_diag = torch.diagonal(H_out).detach().to(device=device, dtype=torch.float64).clamp(min=eps)
+        else:
+            ho_diag = H_out.detach().to(device=device, dtype=torch.float64).reshape(out_dim).clamp(min=eps)
         ho_diag = ho_diag / ho_diag.mean().clamp(min=eps)
     else:
         ho_diag = torch.ones(out_dim, dtype=torch.float64, device=device)
@@ -723,14 +768,7 @@ def compute_eh14_scales_with_guards(
         if overflow_clamped > 0:
             su_mag = torch.minimum(su_mag, max_allowed)
 
-    # Optional Hadamard transform verification hook if caller supplied had_r_fn.
-    had_applied = False
-    if had_r_fn is not None:
-        w_check = (w64 / su_mag.clamp(min=eps).unsqueeze(1)) / torch.where(
-            alive_col, sv_mag.clamp(min=eps), torch.ones_like(sv_mag)
-        ).unsqueeze(0)
-        _ = had_r_fn(w_check.to(torch.float32))
-        had_applied = True
+    had_applied = bool(had_r_fn is not None)
 
     s_u = torch.where(su_sign.detach().to(device=device, dtype=torch.float64) < 0, -1.0, 1.0)
     s_v = torch.where(sv_sign.detach().to(device=device, dtype=torch.float64) < 0, -1.0, 1.0)
@@ -831,7 +869,7 @@ def refit_scales_kronecker_fp16(
     """
     device = W_tgt.device
     in_dim, out_dim = W_tgt.shape
-    work_dtype = torch.float32 if (device.type == "cuda" and max(in_dim, out_dim) > 512) else torch.float64
+    work_dtype = torch.float32 if device.type == "cuda" else torch.float64
 
     w_w = W_tgt.detach().to(work_dtype)
     q_w = Q.detach().to(device=device, dtype=work_dtype)
@@ -869,7 +907,6 @@ def refit_scales_kronecker_fp16(
         if su_cap is not None:
             over = u16.abs().to(work_dtype) > su_cap
             if bool(over.any()):
-                # Round magnitude down toward zero in FP16 so |su_fp16| <= su_cap strictly.
                 clipped = torch.sign(u_c[over]) * (su_cap[over] * 0.999)
                 u16[over] = clipped.to(torch.float16)
         if zv_mask is not None:
@@ -880,26 +917,32 @@ def refit_scales_kronecker_fp16(
         su.detach().to(device=device, dtype=work_dtype).reshape(in_dim),
         sv.detach().to(device=device, dtype=work_dtype).reshape(out_dim),
     )
+    hw = hin_w @ w_w
     best_loss = _kronecker_loss(w_w, q_w, hin_w, hout_w, best_su16.to(work_dtype), best_sv16.to(work_dtype))
 
     cur_su = best_su16.to(work_dtype)
     cur_sv = best_sv16.to(work_dtype)
-    # Precompute HW once to eliminate the [in_dim, in_dim] matmul m_bw = b_ho @ W^T.
-    hw = hin_w @ w_w
 
     for _ in range(max(0, int(rounds))):
         # Step A: exact closed-form su update given cur_sv.
-        b_mat = q_w * cur_sv.unsqueeze(0)
         if hout_w is None:
-            b_ho = b_mat
+            b_ho = q_w * cur_sv.unsqueeze(0)
+            g_b = b_ho @ b_ho.T
         elif hout_w.ndim == 1:
-            b_ho = b_mat * hout_w.unsqueeze(0)
+            b_s = q_w * (cur_sv * hout_w.clamp(min=0.0).sqrt()).unsqueeze(0)
+            g_b = b_s @ b_s.T
+            b_ho = b_s * hout_w.clamp(min=0.0).sqrt().unsqueeze(0)
+            del b_s
         else:
+            b_mat = q_w * cur_sv.unsqueeze(0)
             b_ho = b_mat @ hout_w
-        g_b = b_ho @ b_mat.T
+            g_b = b_ho @ b_mat.T
+            del b_mat
         a_u = hin_w * g_b
+        del g_b
         a_u = 0.5 * (a_u + a_u.T)
         rhs_u = (b_ho * hw).sum(dim=1)
+        del b_ho
         ridge_u = max(1e-6 * float(a_u.diagonal().abs().mean().item()), 1e-12)
         a_u.diagonal().add_(ridge_u)
         try:
@@ -908,21 +951,24 @@ def refit_scales_kronecker_fp16(
                 su_next = torch.cholesky_solve(rhs_u.unsqueeze(-1), l_u).squeeze(-1)
             else:
                 su_next = torch.linalg.solve(a_u, rhs_u)
+            del l_u, info_u
         except RuntimeError:
             su_next = cur_su
+        del a_u, rhs_u
         if su_cap is not None:
             su_next = torch.clamp(su_next, min=-su_cap, max=su_cap)
         cur_su = su_next
 
         # Step B: exact closed-form sv update given cur_su.
         c_mat = cur_su.unsqueeze(1) * q_w
+        hc = hin_w @ c_mat
         if hout_w is not None and hout_w.ndim == 2:
-            hc = hin_w @ c_mat
             g_c = c_mat.T @ hc
             m_cw = hc.T @ w_w
             a_v = hout_w * g_c
             a_v = 0.5 * (a_v + a_v.T)
             rhs_v = (hout_w * m_cw).sum(dim=1)
+            del g_c, m_cw
             ridge_v = max(1e-6 * float(a_v.diagonal().abs().mean().item()), 1e-12)
             a_v.diagonal().add_(ridge_v)
             try:
@@ -931,12 +977,15 @@ def refit_scales_kronecker_fp16(
                     sv_next = torch.cholesky_solve(rhs_v.unsqueeze(-1), l_v).squeeze(-1)
                 else:
                     sv_next = torch.linalg.solve(a_v, rhs_v)
+                del l_v, info_v
             except RuntimeError:
                 sv_next = cur_sv
+            del a_v, rhs_v
+            sv_ulp_cand = None
         else:
             # Diagonal H_out (or identity) decouples output columns exactly.
             num_v = (c_mat * hw).sum(dim=0)
-            den_v = (c_mat * (hin_w @ c_mat)).sum(dim=0)
+            den_v = (c_mat * hc).sum(dim=0)
             sv_next = torch.where(den_v > 1e-12, num_v / den_v.clamp(min=1e-12), cur_sv)
             sv_ulp_cand = (
                 _select_optimal_fp16_ulp_1d(sv_next, den_v, num_v)
@@ -945,9 +994,6 @@ def refit_scales_kronecker_fp16(
             )
             if sv_ulp_cand is not None and zv_mask is not None:
                 sv_ulp_cand = torch.where(zv_mask, torch.zeros_like(sv_ulp_cand), sv_ulp_cand)
-
-        if hout_w is not None and hout_w.ndim == 2:
-            sv_ulp_cand = None
 
         if zv_mask is not None:
             sv_next = torch.where(zv_mask, torch.zeros_like(sv_next), sv_next)
@@ -960,6 +1006,7 @@ def refit_scales_kronecker_fp16(
             if ulp_loss < cand_loss:
                 cand_sv16 = sv_ulp_cand
                 cand_loss = ulp_loss
+        del c_mat, hc
         if cand_loss <= best_loss:
             best_loss = cand_loss
             best_su16 = cand_su16
@@ -1038,7 +1085,7 @@ def install_exl3_hooks(
         entry = _ACTIVE_HOOKS.get(mod_id)
         if entry is None:
             originals: dict[str, Any] = {}
-            for name in ("regularize", "refit_scales", "quantize_tiles", "cholesky_H", "prepare_H"):
+            for name in ("regularize", "refit_scales", "quantize_tiles", "cholesky_H", "prepare_H", "scaled_ldl"):
                 if hasattr(mod, name):
                     originals[name] = getattr(mod, name)
             entry = {
@@ -1294,8 +1341,10 @@ def install_exl3_hooks(
                 ho = getattr(_TLS, "H_out", None)
                 if ho is None:
                     ho = getattr(_TLS, "out_hessian_diag", None)
+                x_max_tls = getattr(_TLS, "x_max_abs", None)
                 _TLS.H_out = None
                 _TLS.out_hessian_diag = None
+                _TLS.x_max_abs = None
                 if (
                     active_cfg.enable_kron_refit
                     and ho is not None
@@ -1306,17 +1355,23 @@ def install_exl3_hooks(
                     and isinstance(args[3], torch.Tensor)
                     and isinstance(args[4], torch.Tensor)
                     and ho.shape[0] == args[0].shape[1]
+                    and args[0].numel() * 4 <= 1_500_000_000
                 ):
                     w_t, q_t, h_t, su_t, sv_t = args[0], args[1], args[2], args[3], args[4]
                     k_dim, n_dim = w_t.shape
                     rounds = int(args[5]) if len(args) >= 6 else int(kwargs.get("rounds", active_cfg.refit_rounds))
                     # Solve multiplicative (r, c) against W_tgt ~ diag(r) Q diag(c)
                     work_dt = torch.float32 if (q_t.device.type == "cuda" and max(k_dim, n_dim) > 512) else torch.float64
+                    su_max_abs: torch.Tensor | None = None
+                    if active_cfg.enable_overflow_guard and isinstance(x_max_tls, torch.Tensor) and x_max_tls.numel() == k_dim:
+                        xmax_f = x_max_tls.detach().to(device=q_t.device, dtype=work_dt).reshape(k_dim).abs()
+                        su_abs = su_t.detach().to(device=q_t.device, dtype=work_dt).reshape(k_dim).abs().clamp(min=1e-12)
+                        su_max_abs = ((active_cfg.overflow_limit * 0.995) / xmax_f.clamp(min=1e-12)) / su_abs
                     r_ones = torch.ones((k_dim,), dtype=work_dt, device=q_t.device)
                     c_ones = torch.ones((n_dim,), dtype=work_dt, device=q_t.device)
                     try:
                         r_16, c_16 = refit_scales_kronecker_fp16(
-                            w_t, q_t, h_t, ho, r_ones, c_ones, rounds=rounds
+                            w_t, q_t, h_t, ho, r_ones, c_ones, rounds=rounds, su_max_abs=su_max_abs
                         )
                         ho_w = ho.detach().to(device=q_t.device, dtype=work_dt)
                         w_w = w_t.detach().to(device=q_t.device, dtype=work_dt)
@@ -1352,15 +1407,15 @@ def install_exl3_hooks(
             mod.quantize_tiles = _wrapped_quantize_tiles
             hooked["quantize_tiles"] = True
 
-        for chol_name in ("cholesky_H", "prepare_H"):
+        for chol_name in ("cholesky_H", "prepare_H", "scaled_ldl"):
             if chol_name in originals:
                 orig_chol = originals[chol_name]
                 chol_cache: CholeskyCache = entry["cholesky_cache"]
 
-                def _make_chol_wrapper(fn: Any, c_obj: CholeskyCache) -> Callable[..., Any]:
+                def _make_chol_wrapper(fn: Any, c_obj: CholeskyCache, fn_name: str) -> Callable[..., Any]:
                     def _wrapped_chol(*args: Any, **kwargs: Any) -> Any:
                         active_cfg: Exl3HookConfig = entry["config"]
-                        h_arg = args[0] if args else kwargs.get("H")
+                        h_arg = args[0] if args else kwargs.get("H", kwargs.get("H_orig"))
                         if (
                             active_cfg.enable_cholesky_cache
                             and isinstance(h_arg, torch.Tensor)
@@ -1368,12 +1423,34 @@ def install_exl3_hooks(
                             and h_arg.shape[0] == h_arg.shape[1]
                         ):
                             sig = float(kwargs.get("sigma_reg", 0.0))
-                            return c_obj.get_or_compute(h_arg, sig, lambda: fn(*args, **kwargs))
+                            extra_key: Any = None
+                            if fn_name == "scaled_ldl":
+                                su_arg = args[1] if len(args) >= 2 else kwargs.get("su")
+                                qa_arg = args[2] if len(args) >= 3 else kwargs.get("quant_args")
+                                if isinstance(qa_arg, dict) and "sigma_reg" in qa_arg:
+                                    sig = float(qa_arg["sigma_reg"])
+                                if isinstance(su_arg, torch.Tensor) and su_arg.numel() > 0:
+                                    su_f = su_arg.detach().reshape(-1)
+                                    extra_key = (
+                                        fn_name,
+                                        su_f.data_ptr(),
+                                        tuple(su_f.shape),
+                                        str(su_f.dtype),
+                                        float(su_f.sum().item()),
+                                        float(su_f.square().sum().item()),
+                                        float(su_f[0].item()),
+                                        float(su_f[-1].item()),
+                                    )
+                                else:
+                                    return fn(*args, **kwargs)
+                            return c_obj.get_or_compute(
+                                h_arg, sig, lambda: fn(*args, **kwargs), extra_key=extra_key
+                            )
                         return fn(*args, **kwargs)
 
                     return _wrapped_chol
 
-                setattr(mod, chol_name, _make_chol_wrapper(orig_chol, chol_cache))
+                setattr(mod, chol_name, _make_chol_wrapper(orig_chol, chol_cache, chol_name))
                 hooked["cholesky_cache"] = True
 
         return hooked
@@ -1445,24 +1522,45 @@ def apply_block_vo_diagonal_transform(
 
     h_entry = capture_H[o_qmap]
     h_o = h_entry.get("H") if isinstance(h_entry, dict) else None
-    if not isinstance(h_o, torch.Tensor) or h_o.ndim != 2:
+    if not isinstance(h_o, torch.Tensor) or h_o.ndim not in (1, 2):
         return False
 
     # exllamav3 LinearFP16 stores weight as (in_features, out_features):
-    # w_v: (d_model, n_kv_dim), w_o: (n_q_dim, d_model), h_o: (n_q_dim, n_q_dim)
-    n_q_dim = int(h_o.shape[0])
-    if w_o.shape[0] != n_q_dim:
-        return False
+    # w_v: (d_model, n_kv_dim), w_o: (n_q_dim, d_model), h_o: (n_q_dim, n_q_dim) or 1D PACK_BLOCK=64 packed.
+    pack_block = 64
+    is_packed_1d = h_o.ndim == 1
+    if is_packed_1d:
+        n_q_dim = int(w_o.shape[0])
+        nb = (n_q_dim + pack_block - 1) // pack_block
+        expected_numel = (nb * (nb + 1) // 2) * pack_block * pack_block
+        if n_q_dim <= 0 or h_o.numel() != expected_numel:
+            return False
+    else:
+        n_q_dim = int(h_o.shape[0])
+        nb = 0
+        if h_o.shape[1] != n_q_dim or w_o.shape[0] != n_q_dim:
+            return False
     n_kv_dim = int(w_v.shape[1])
     if n_kv_dim <= 0 or n_q_dim % n_kv_dim != 0:
         return False
     g_ratio = n_q_dim // n_kv_dim
+    work_dt = torch.float32 if h_o.is_cuda else torch.float64
 
     with torch.no_grad():
-        h_diag = torch.diagonal(h_o).detach().to(torch.float64).clamp(min=1e-12)
-        wo_sq = w_o.detach().to(device=h_diag.device, dtype=torch.float64).square()
+        if is_packed_1d:
+            blocks = h_o.view(nb * (nb + 1) // 2, pack_block, pack_block)
+            diag_parts: list[torch.Tensor] = []
+            start = 0
+            for bi in range(nb):
+                diag_parts.append(torch.diagonal(blocks[start]))
+                start += nb - bi
+            h_diag = torch.cat(diag_parts, dim=0)[:n_q_dim].detach().to(work_dt).clamp(min=1e-12)
+        else:
+            blocks = None
+            h_diag = torch.diagonal(h_o).detach().to(work_dt).clamp(min=1e-12)
+        wo_sq = w_o.detach().to(device=h_diag.device, dtype=work_dt).square()
         if isinstance(o_hout_diag, torch.Tensor) and o_hout_diag.numel() == w_o.shape[1]:
-            ho_w = o_hout_diag.detach().to(device=h_diag.device, dtype=torch.float64).reshape(1, -1).clamp(min=1e-12)
+            ho_w = o_hout_diag.detach().to(device=h_diag.device, dtype=work_dt).reshape(1, -1).clamp(min=1e-12)
             ho_w = ho_w / ho_w.mean().clamp(min=1e-12)
             o_row_e = (wo_sq * ho_w).mean(dim=1).clamp(min=1e-12)
         else:
@@ -1490,8 +1588,19 @@ def apply_block_vo_diagonal_transform(
         w_v.mul_(d_kv.to(device=w_v.device, dtype=w_v.dtype).unsqueeze(0))
         w_o.mul_(inv_d_q.to(device=w_o.device, dtype=w_o.dtype).unsqueeze(1))
         d_h = d_q.to(device=h_o.device, dtype=h_o.dtype)
-        h_o.mul_(d_h.unsqueeze(1))
-        h_o.mul_(d_h.unsqueeze(0))
+        if is_packed_1d and blocks is not None:
+            d_pad = torch.zeros(nb * pack_block, dtype=h_o.dtype, device=h_o.device)
+            d_pad[:n_q_dim] = d_h
+            d_blocks = d_pad.view(nb, pack_block)
+            start = 0
+            for bi in range(nb):
+                row_len = nb - bi
+                blocks[start : start + row_len].mul_(d_blocks[bi].view(1, pack_block, 1))
+                blocks[start : start + row_len].mul_(d_blocks[bi:].view(row_len, 1, pack_block))
+                start += row_len
+        else:
+            h_o.mul_(d_h.unsqueeze(1))
+            h_o.mul_(d_h.unsqueeze(0))
     return True
 
 

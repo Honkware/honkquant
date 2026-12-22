@@ -515,3 +515,117 @@ def test_refit_scales_kronecker_fp16_ulp_monotonic_and_cholesky_cache() -> None:
         remove_exl3_hooks(target_module=mock_cmod)
         assert mock_cmod.cholesky_H is _mock_chol
 
+
+def _pack_block64_upper(full: torch.Tensor) -> torch.Tensor:
+    b = 64
+    n = full.shape[0]
+    nb = (n + b - 1) // b
+    if nb * b != n:
+        pad = torch.zeros((nb * b, nb * b), dtype=full.dtype, device=full.device)
+        pad[:n, :n] = full
+        full = pad
+    fv = full.view(nb, b, nb, b)
+    packed = torch.empty((nb * (nb + 1) // 2) * b * b, dtype=full.dtype, device=full.device)
+    blocks = packed.view(-1, b, b)
+    start = 0
+    for bi in range(nb):
+        blocks[start : start + nb - bi] = fv[bi, :, bi:, :].permute(1, 0, 2)
+        start += nb - bi
+    return packed
+
+
+def _unpack_block64_upper(packed: torch.Tensor, n: int) -> torch.Tensor:
+    b = 64
+    nb = (n + b - 1) // b
+    blocks = packed.view(nb * (nb + 1) // 2, b, b)
+    full = torch.empty((nb * b, nb * b), dtype=packed.dtype, device=packed.device)
+    fv = full.view(nb, b, nb, b)
+    start = 0
+    for bi in range(nb):
+        row = blocks[start : start + nb - bi]
+        fv[bi, :, bi:, :] = row.permute(1, 0, 2)
+        if bi + 1 < nb:
+            fv[bi + 1 :, :, bi, :] = row[1:].transpose(1, 2)
+        start += nb - bi
+    return full[:n, :n].contiguous()
+
+
+def test_apply_block_vo_diagonal_transform_packed64_matches_dense() -> None:
+    from pack_llama.encode import apply_block_vo_diagonal_transform
+
+    torch.manual_seed(13)
+    d_model, n_kv_dim, n_q_dim = 64, 128, 256
+    w_v_orig = torch.randn((d_model, n_kv_dim), dtype=torch.float32)
+    w_o_orig = torch.randn((n_q_dim, d_model), dtype=torch.float32)
+    scales = torch.linspace(0.25, 4.0, n_q_dim)
+    x_o = torch.randn((64, n_q_dim), dtype=torch.float32) * scales.unsqueeze(0)
+    h_o_dense = (x_o.T @ x_o) / 64.0
+    h_o_packed = _pack_block64_upper(h_o_dense)
+    o_ho = torch.linspace(0.5, 4.0, d_model)
+
+    v_dense = types.SimpleNamespace(key="layers.0.self_attn.v_proj", inner=types.SimpleNamespace(weight=w_v_orig.clone(), bias=None))
+    o_dense = types.SimpleNamespace(key="layers.0.self_attn.o_proj", qmap="blk.o", inner=types.SimpleNamespace(weight=w_o_orig.clone(), bias=None))
+    cap_dense = {"blk.o": {"H": h_o_dense.clone()}}
+
+    v_pack = types.SimpleNamespace(key="layers.0.self_attn.v_proj", inner=types.SimpleNamespace(weight=w_v_orig.clone(), bias=None))
+    o_pack = types.SimpleNamespace(key="layers.0.self_attn.o_proj", qmap="blk.o", inner=types.SimpleNamespace(weight=w_o_orig.clone(), bias=None))
+    cap_pack = {"blk.o": {"H": h_o_packed}}
+
+    assert apply_block_vo_diagonal_transform([v_dense, o_dense], cap_dense, traits=ArchTrait.HAS_ATTN_GATE, o_hout_diag=o_ho) is True
+    assert apply_block_vo_diagonal_transform([v_pack, o_pack], cap_pack, traits=ArchTrait.HAS_ATTN_GATE, o_hout_diag=o_ho) is True
+
+    assert torch.allclose(v_pack.inner.weight, v_dense.inner.weight, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(o_pack.inner.weight, o_dense.inner.weight, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(_unpack_block64_upper(cap_pack["blk.o"]["H"], n_q_dim), cap_dense["blk.o"]["H"], atol=1e-4, rtol=1e-4)
+
+
+def test_select_low_kurtosis_hadamard_signs_outlier_finite_and_scaled_ldl_cache() -> None:
+    import math
+
+    from pack_llama.encode import _ACTIVE_HOOKS, select_low_kurtosis_hadamard_signs
+
+    torch.manual_seed(31)
+    for dt in (torch.float16, torch.float32):
+        w = torch.randn((128, 128), dtype=dt)
+        w[0, 0] = 300.0
+        w[15, 31] = -300.0
+        su = torch.ones((128, 1), dtype=dt)
+        sv = torch.ones((1, 128), dtype=dt)
+        su_out, sv_out, meta = select_low_kurtosis_hadamard_signs(w, su, sv, had_k=128, had_n=128, num_trials=4, seed=5)
+        assert math.isfinite(meta["score_before"])
+        assert math.isfinite(meta["score_after"])
+        assert torch.isfinite(su_out).all()
+        assert torch.isfinite(sv_out).all()
+        assert meta["score_after"] <= meta["score_before"]
+
+    # scaled_ldl cache key must isolate distinct su vectors sharing the same H_orig.
+    calls = 0
+
+    def _mock_scaled_ldl(h_orig: torch.Tensor, su_t: torch.Tensor, quant_args: dict) -> torch.Tensor:
+        nonlocal calls
+        calls += 1
+        s = su_t.reshape(-1).float()
+        return h_orig * s.unsqueeze(0) * s.unsqueeze(1) + float(quant_args.get("sigma_reg", 0.0))
+
+    mock_mod = types.SimpleNamespace(scaled_ldl=_mock_scaled_ldl)
+    hooked = install_exl3_hooks(Exl3HookConfig(enable_cholesky_cache=True), target_module=mock_mod)
+    try:
+        assert hooked["cholesky_cache"] is True
+        h = torch.eye(16, dtype=torch.float32)
+        su_a = torch.ones((16,), dtype=torch.float32)
+        su_b = torch.full((16,), 2.0, dtype=torch.float32)
+        out1 = mock_mod.scaled_ldl(h, su_a, {"sigma_reg": 0.01})
+        out2 = mock_mod.scaled_ldl(h, su_a, {"sigma_reg": 0.01})
+        out3 = mock_mod.scaled_ldl(h, su_b, {"sigma_reg": 0.01})
+        out4 = mock_mod.scaled_ldl(h, su_a, {"sigma_reg": 0.05})
+        assert torch.equal(out1, out2)
+        assert not torch.equal(out1, out3)
+        assert not torch.equal(out1, out4)
+        assert calls == 3
+        stats = _ACTIVE_HOOKS[id(mock_mod)]["cholesky_cache"].stats()
+        assert stats["hits"] == 1 and stats["misses"] == 3
+    finally:
+        remove_exl3_hooks(target_module=mock_mod)
+        assert mock_mod.scaled_ldl is _mock_scaled_ldl
+
+

@@ -289,6 +289,52 @@ def patch_tensor_in_place(
         os.close(fd)
 
 
+def patch_tensors_in_place_batched(
+    shard_path: Path | str,
+    updates: dict[str, torch.Tensor],
+    header_cache: dict[Path, tuple[dict[str, Any], int]] | None = None,
+) -> int:
+    """Overwrite multiple tensors in place inside one safetensors shard with a single fsync."""
+    if not updates:
+        return 0
+    path = Path(shard_path)
+    if header_cache is not None and path in header_cache:
+        header, base = header_cache[path]
+    else:
+        header, base = read_safetensors_header(path)
+        if header_cache is not None:
+            header_cache[path] = (header, base)
+
+    prepared: list[tuple[str, int, bytes]] = []
+    for key, tensor in updates.items():
+        if key not in header:
+            raise KeyError(f"tensor {key!r} not found in {path}")
+        meta = header[key]
+        expected_dtype = _SAFETENSORS_DTYPE_TO_TORCH.get(meta["dtype"])
+        if expected_dtype is None:
+            raise ValueError(f"unsupported safetensors dtype {meta['dtype']!r} for {key}")
+        if list(tensor.shape) != list(meta["shape"]):
+            raise ValueError(f"shape mismatch for {key}: got {list(tensor.shape)}, expected {meta['shape']}")
+        start, end = meta["data_offsets"]
+        expected_nbytes = end - start
+        arr = tensor.detach().to(device="cpu", dtype=expected_dtype).contiguous()
+        raw = arr.view(torch.uint8).numpy().tobytes()
+        if len(raw) != expected_nbytes:
+            raise ValueError(f"byte length mismatch for {key}: got {len(raw)}, expected {expected_nbytes}")
+        prepared.append((key, base + start, raw))
+
+    fd = os.open(path, os.O_RDWR)
+    try:
+        for key, offset, raw in prepared:
+            written = os.pwrite(fd, raw, offset)
+            if written != len(raw):
+                raise OSError(f"short pwrite for {key}: {written} != {len(raw)}")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return len(prepared)
+
+
 def _infer_exl3_bits(trellis_shape: list[int]) -> float:
     # trellis shape is [K/16, N/16, 16 * K_bits] stored as int16 (for half-bits, last dim is 16*K_bits).
     if len(trellis_shape) != 3:

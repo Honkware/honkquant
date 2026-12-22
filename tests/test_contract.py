@@ -98,6 +98,29 @@ def test_patch_tensor_in_place_preserves_siblings_and_header_cache_base(tmp_path
     assert torch.equal(reloaded["c"], orig_c)
 
 
+def test_patch_tensors_in_place_batched_preserves_siblings(tmp_path: Path) -> None:
+    from pack_llama.contract import patch_tensors_in_place_batched
+
+    shard = tmp_path / "batched.safetensors"
+    orig_a = torch.arange(32, dtype=torch.float16)
+    orig_b = torch.linspace(-2.0, 2.0, 64, dtype=torch.float16)
+    orig_c = torch.arange(16, dtype=torch.int16)
+    save_file({"a": orig_a, "b": orig_b, "c": orig_c}, str(shard))
+
+    cache: dict = {}
+    new_a = torch.full((32,), -2.5, dtype=torch.float16)
+    new_b = torch.full((64,), 4.25, dtype=torch.float16)
+    written = patch_tensors_in_place_batched(shard, {"a": new_a, "b": new_b}, header_cache=cache)
+    assert written == 2
+    assert shard in cache
+
+    reloaded = load_file(str(shard))
+    assert torch.equal(reloaded["a"], new_a)
+    assert torch.equal(reloaded["b"], new_b)
+    assert torch.equal(reloaded["c"], orig_c)
+    assert patch_tensors_in_place_batched(shard, {}, header_cache=cache) == 0
+
+
 def test_contract_passes_valid_mul1_checkpoint_with_safe_biases(tmp_path: Path) -> None:
     _write_minimal_exl3_dir(
         tmp_path,

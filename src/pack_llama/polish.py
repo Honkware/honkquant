@@ -16,9 +16,11 @@ try:
     import exllamav3_ext  # type: ignore[import-not-found]
 
     _HAS_EXLLAMAV3_EXT = hasattr(exllamav3_ext, "reconstruct_had_slice")
+    _HAS_HGEMM_RECON = hasattr(exllamav3_ext, "hgemm_recon")
 except ImportError:
     exllamav3_ext = None
     _HAS_EXLLAMAV3_EXT = False
+    _HAS_HGEMM_RECON = False
 
 POLISH_AUTO_MAX_BPW = 3.0
 POLISH_HARD_DISABLE_BPW = 4.0
@@ -244,13 +246,16 @@ class EXL3SvhAutograd(torch.autograd.Function):
 
         dx_flat = torch.zeros_like(x_flat)
         dsvh = torch.zeros((n_dim,), dtype=torch.float32, device=x.device)
-        suh32 = suh_f16.to(torch.float32)
+        suh32 = None if ctx.use_ext else suh_f16.to(torch.float32)
+        max_slice = min(slice_cols, n_dim)
+        unpacked_buf = torch.empty((k_dim * max_slice,), dtype=torch.float16, device=x.device)
+        ones_buf = torch.ones((max_slice,), dtype=torch.float16, device=x.device) if ctx.use_ext else None
 
         for n_offset in range(0, n_dim, slice_cols):
             n_slice = min(slice_cols, n_dim - n_offset)
             # Mandatory Python-side slicing before reconstruct_had_slice.
             svh_slice = svh_f16[n_offset : n_offset + n_slice].contiguous().half()
-            unpacked = torch.empty((k_dim, n_slice), dtype=torch.float16, device=x.device)
+            unpacked = unpacked_buf[: k_dim * n_slice].view(k_dim, n_slice)
             validate_reconstruct_slice_args(
                 unpacked,
                 w_or_trellis,
@@ -265,11 +270,11 @@ class EXL3SvhAutograd(torch.autograd.Function):
 
             dy_slice = dy_flat[:, n_offset : n_offset + n_slice]
             if ctx.use_ext:
-                # Reconstruct unit-svh slice ONCE and reuse it for both dx and dsvh.
-                ones_slice = torch.ones((n_slice,), dtype=torch.float16, device=x.device)
-                unpacked_unit = torch.empty((k_dim, n_slice), dtype=torch.float16, device=x.device)
+                # Reconstruct unit-svh slice ONCE into reused buffer for both dx and dsvh.
+                assert ones_buf is not None
+                ones_slice = ones_buf[:n_slice]
                 exllamav3_ext.reconstruct_had_slice(
-                    unpacked_unit,
+                    unpacked,
                     w_or_trellis,
                     suh_f16,
                     ones_slice,
@@ -278,19 +283,20 @@ class EXL3SvhAutograd(torch.autograd.Function):
                     bool(ctx.mul1),
                     int(n_offset),
                 )
-                w_unit32 = unpacked_unit.to(torch.float32)
+                w_unit32 = unpacked.to(torch.float32)
                 svh_slice32 = svh_slice.to(torch.float32)
-                dx_flat = dx_flat + (dy_slice * svh_slice32) @ w_unit32.T
+                dx_flat.add_((dy_slice * svh_slice32) @ w_unit32.T)
                 u_slice = x_flat @ w_unit32
                 dsvh[n_offset : n_offset + n_slice] = (dy_slice * u_slice).sum(dim=0)
             else:
+                assert suh32 is not None
                 w_rot_slice = w_or_trellis[:, n_offset : n_offset + n_slice].to(torch.float32)
                 # H_128 is block-diagonal with block size 128, so it commutes with 128-aligned column slicing.
                 w_had = _fwht_128(_fwht_128(w_rot_slice).T).T
                 w_unit_slice = suh32.unsqueeze(1) * w_had
                 w_full_slice = w_unit_slice * svh_slice.to(torch.float32).unsqueeze(0)
                 unpacked.copy_(w_full_slice.to(torch.float16))
-                dx_flat = dx_flat + dy_slice @ w_full_slice.T
+                dx_flat.add_(dy_slice @ w_full_slice.T)
                 u_slice = u_saved.reshape(-1, n_dim)[:, n_offset : n_offset + n_slice]
                 dsvh[n_offset : n_offset + n_slice] = (dy_slice * u_slice).sum(dim=0)
 
@@ -369,7 +375,6 @@ class EXL3BilateralAutograd(torch.autograd.Function):
             x_2d = x.detach().to(torch.float16).reshape(-1, k_dim).contiguous()
             y_2d = torch.empty((x_2d.shape[0], n_dim), dtype=torch.float16, device=x.device)
             w_buf = torch.empty((k_dim * min(slice_cols, n_dim),), dtype=torch.float16, device=x.device)
-            has_hgemm_recon = hasattr(exllamav3_ext, "hgemm_recon")
             for n_offset in range(0, n_dim, slice_cols):
                 n_slice = min(slice_cols, n_dim - n_offset)
                 w_slice = w_buf[: k_dim * n_slice].view(k_dim, n_slice)
@@ -385,7 +390,7 @@ class EXL3BilateralAutograd(torch.autograd.Function):
                     int(n_offset),
                 )
                 y_slice = y_2d[:, n_offset : n_offset + n_slice]
-                if has_hgemm_recon:
+                if _HAS_HGEMM_RECON:
                     exllamav3_ext.hgemm_recon(x_2d, w_slice, y_slice)
                 else:
                     torch.matmul(x_2d, w_slice, out=y_slice)
@@ -442,13 +447,17 @@ class EXL3BilateralAutograd(torch.autograd.Function):
         dsvh = torch.zeros((n_dim,), dtype=torch.float32, device=x.device)
 
         if ctx.use_ext:
+            max_slice = min(slice_cols, n_dim)
             ones_k = torch.ones((k_dim,), dtype=torch.float16, device=x.device)
-            w_buf = torch.empty((k_dim * min(slice_cols, n_dim),), dtype=torch.float16, device=x.device)
+            ones_buf = torch.ones((max_slice,), dtype=torch.float16, device=x.device)
+            w_buf = torch.empty((k_dim * max_slice,), dtype=torch.float16, device=x.device)
             use_bf16 = torch.cuda.is_bf16_supported()
             x_s_bf = x_s.to(torch.bfloat16) if use_bf16 else None
+            if use_bf16:
+                del x_s
             for n_offset in range(0, n_dim, slice_cols):
                 n_slice = min(slice_cols, n_dim - n_offset)
-                ones_n = torch.ones((n_slice,), dtype=torch.float16, device=x.device)
+                ones_n = ones_buf[:n_slice]
                 w_had = w_buf[: k_dim * n_slice].view(k_dim, n_slice)
                 exllamav3_ext.reconstruct_had_slice(
                     w_had,
@@ -469,15 +478,15 @@ class EXL3BilateralAutograd(torch.autograd.Function):
                     del u_slice
                     dy_s_bf = dy_s.to(torch.bfloat16)
                     n_rows = dy_s_bf.shape[0]
-                    for r0 in range(0, n_rows, 512):
-                        r1 = min(r0 + 512, n_rows)
+                    for r0 in range(0, n_rows, 2048):
+                        r1 = min(r0 + 2048, n_rows)
                         gx_s[r0:r1].add_((dy_s_bf[r0:r1] @ w_had_bf.T).float())
                     del dy_s_bf, w_had_bf
                 else:
                     w_had32 = w_had.to(torch.float32)
                     u_slice = x_s @ w_had32
                     dsvh[n_offset : n_offset + n_slice] = (dy_slice * u_slice).sum(dim=0)
-                    gx_s = gx_s + dy_s @ w_had32.T
+                    gx_s.add_(dy_s @ w_had32.T)
         else:
             u_flat = u_saved.reshape(-1, n_dim)
             for n_offset in range(0, n_dim, slice_cols):
@@ -871,7 +880,7 @@ def run_polish_job(
     """
     from pathlib import Path
 
-    from .contract import patch_tensor_in_place
+    from .contract import patch_tensors_in_place_batched
 
     if mode == "off" or not should_run_polish(bits, force=force):
         return {
@@ -923,11 +932,15 @@ def run_polish_job(
                 p.copy_(originals[name])
     elif shard_map:
         root = Path(out_dir)
+        by_shard: dict[str, dict[str, torch.Tensor]] = {}
         for name, p in svh_params:
             shard_rel = shard_map.get(name)
             if shard_rel is not None:
-                patch_tensor_in_place(root / str(shard_rel), name, p.detach().to(torch.float16).cpu())
+                by_shard.setdefault(str(shard_rel), {})[name] = p.detach().to(torch.float16).cpu()
                 patched_keys.append(name)
+        header_cache: dict[Any, Any] = {}
+        for shard_rel, updates in by_shard.items():
+            patch_tensors_in_place_batched(root / shard_rel, updates, header_cache=header_cache)
 
     return {
         "applied": True,
@@ -1431,7 +1444,7 @@ def run_exl3_torch_polish(
     from safetensors import safe_open
     from transformers import AutoModelForCausalLM
 
-    from .contract import patch_tensor_in_place
+    from .contract import patch_tensors_in_place_batched
 
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     root = Path(out_dir)
@@ -1770,6 +1783,7 @@ def run_exl3_torch_polish(
     patched_keys: list[str] = []
     if accepted:
         with torch.no_grad():
+            by_shard: dict[str, dict[str, torch.Tensor]] = {}
             for key, _, export_fn, dt, *_ in trainable:
                 rel = shard_map.get(key)
                 if rel is not None:
@@ -1777,8 +1791,11 @@ def run_exl3_torch_polish(
                         val_t = snapped_export[key].to(dt).cpu()
                     else:
                         val_t = export_fn().detach().to(dt).cpu()
-                    patch_tensor_in_place(root / rel, key, val_t)
+                    by_shard.setdefault(rel, {})[key] = val_t
                     patched_keys.append(key)
+            header_cache: dict[Any, Any] = {}
+            for rel, updates in by_shard.items():
+                patch_tensors_in_place_batched(root / rel, updates, header_cache=header_cache)
     else:
         with torch.no_grad():
             for key, p, *_ in trainable:
@@ -1852,14 +1869,23 @@ def solve_diagonal_ridge_fp16(
     lambda scaled by mean channel energy). When base_scale is FP16, picks exact optimal FP16 ULP
     per channel. Accepts strictly only when evaluation MSE improves.
     """
-    yq = y_quant.detach().to(torch.float64).reshape(-1, y_quant.shape[-1])
-    yr = y_ref.detach().to(device=yq.device, dtype=torch.float64).reshape(-1, y_ref.shape[-1])
-    if yq.shape != yr.shape:
-        raise ValueError(f"y_quant shape {tuple(yq.shape)} must match y_ref shape {tuple(yr.shape)}")
-    dim = yq.shape[1]
+    yq_2d = y_quant.detach().reshape(-1, y_quant.shape[-1])
+    yr_2d = y_ref.detach().to(device=yq_2d.device).reshape(-1, y_ref.shape[-1])
+    if yq_2d.shape != yr_2d.shape:
+        raise ValueError(f"y_quant shape {tuple(yq_2d.shape)} must match y_ref shape {tuple(yr_2d.shape)}")
+    n_rows, dim = yq_2d.shape
+    dev = yq_2d.device
+    chunk_rows = 4096
 
-    energy = yq.square().sum(dim=0)
-    cross = (yq * yr).sum(dim=0)
+    energy = torch.zeros((dim,), dtype=torch.float64, device=dev)
+    cross = torch.zeros((dim,), dtype=torch.float64, device=dev)
+    for r0 in range(0, n_rows, chunk_rows):
+        r1 = min(r0 + chunk_rows, n_rows)
+        yq_c = yq_2d[r0:r1].to(torch.float64)
+        yr_c = yr_2d[r0:r1].to(torch.float64)
+        energy.add_(yq_c.square().sum(dim=0))
+        cross.add_((yq_c * yr_c).sum(dim=0))
+
     mean_e = float(energy.mean().item())
     lam = max(0.0, float(ridge_lambda)) * max(mean_e, 1e-12)
     step = max(0.0, float(max_rel_step))
@@ -1874,10 +1900,10 @@ def solve_diagonal_ridge_fp16(
     if base_scale is None:
         orig_out = torch.ones((dim,), dtype=y_quant.dtype, device=y_quant.device)
         cand_out = m_clamped.to(dtype=y_quant.dtype, device=y_quant.device)
-        mult = cand_out.to(device=yq.device, dtype=torch.float64)
+        mult = cand_out.to(device=dev, dtype=torch.float64)
     else:
         b_orig = base_scale.detach()
-        b64 = b_orig.to(device=yq.device, dtype=torch.float64).reshape(dim)
+        b64 = b_orig.to(device=dev, dtype=torch.float64).reshape(dim)
         zero_mask = b64.abs() <= 1e-30
         s_cont = torch.where(zero_mask, torch.zeros_like(b64), b64 * m_clamped)
         if b_orig.dtype == torch.float16:
@@ -1895,18 +1921,30 @@ def solve_diagonal_ridge_fp16(
         mult = torch.where(
             zero_mask,
             torch.ones_like(b64),
-            cand_out.to(device=yq.device, dtype=torch.float64).reshape(dim) / safe_b,
+            cand_out.to(device=dev, dtype=torch.float64).reshape(dim) / safe_b,
         )
 
     if eval_y_quant is not None and eval_y_ref is not None:
-        ev_q = eval_y_quant.detach().to(device=yq.device, dtype=torch.float64).reshape(-1, dim)
-        ev_r = eval_y_ref.detach().to(device=yq.device, dtype=torch.float64).reshape(-1, dim)
+        ev_q_2d = eval_y_quant.detach().to(device=dev).reshape(-1, dim)
+        ev_r_2d = eval_y_ref.detach().to(device=dev).reshape(-1, dim)
     else:
-        ev_q = yq
-        ev_r = yr
+        ev_q_2d = yq_2d
+        ev_r_2d = yr_2d
 
-    before_mse = float((ev_q - ev_r).square().mean().item())
-    after_mse = float((ev_q * mult.unsqueeze(0) - ev_r).square().mean().item())
+    ev_rows = ev_q_2d.shape[0]
+    ev_denom = float(max(1, ev_rows * dim))
+    before_sse = torch.zeros((), dtype=torch.float64, device=dev)
+    after_sse = torch.zeros((), dtype=torch.float64, device=dev)
+    mult_row = mult.unsqueeze(0)
+    for r0 in range(0, ev_rows, chunk_rows):
+        r1 = min(r0 + chunk_rows, ev_rows)
+        eq_c = ev_q_2d[r0:r1].to(torch.float64)
+        er_c = ev_r_2d[r0:r1].to(torch.float64)
+        before_sse.add_((eq_c - er_c).square().sum())
+        after_sse.add_((eq_c * mult_row - er_c).square().sum())
+
+    before_mse = float(before_sse.item() / ev_denom)
+    after_mse = float(after_sse.item() / ev_denom)
     accepted = after_mse < before_mse
 
     meta = {
@@ -1997,30 +2035,40 @@ def align_moe_router_ridge(
         raise ValueError(f"router_weight must be 2D [E, D], got {tuple(router_weight.shape)}")
     n_exp, d_in = router_weight.shape
     w64 = router_weight.detach().to(torch.float64)
-    xq = x_quant_train.detach().to(device=w64.device, dtype=torch.float64).reshape(-1, d_in)
-    xr = x_ref_train.detach().to(device=w64.device, dtype=torch.float64).reshape(-1, d_in)
-    if xq.shape != xr.shape:
-        raise ValueError(f"x_quant_train {tuple(xq.shape)} must match x_ref_train {tuple(xr.shape)}")
+    dev = w64.device
+    xq_2d = x_quant_train.detach().to(device=dev).reshape(-1, d_in)
+    xr_2d = x_ref_train.detach().to(device=dev).reshape(-1, d_in)
+    if xq_2d.shape != xr_2d.shape:
+        raise ValueError(f"x_quant_train {tuple(xq_2d.shape)} must match x_ref_train {tuple(xr_2d.shape)}")
 
-    z_ref = xr @ w64.T
-    z_q = xq @ w64.T
-    residual = z_ref - z_q
+    chunk_rows = 4096
+    use_f32_mm = dev.type == "cuda"
+    mm_dt = torch.float32 if use_f32_mm else torch.float64
+    w_mm_t = w64.to(mm_dt).T
+    gram = torch.zeros((d_in, d_in), dtype=torch.float64, device=dev)
+    rhs = torch.zeros((d_in, n_exp), dtype=torch.float64, device=dev)
+    n_rows = xq_2d.shape[0]
+    for r0 in range(0, n_rows, chunk_rows):
+        r1 = min(r0 + chunk_rows, n_rows)
+        xq_c = xq_2d[r0:r1].to(mm_dt)
+        xr_c = xr_2d[r0:r1].to(mm_dt)
+        res_c = (xr_c - xq_c) @ w_mm_t
+        gram.add_((xq_c.T @ xq_c).to(torch.float64))
+        rhs.add_((xq_c.T @ res_c).to(torch.float64))
 
-    gram = xq.T @ xq
     gram = 0.5 * (gram + gram.T)
     mean_diag = max(float(torch.diagonal(gram).mean().item()), 1e-12)
     damp = max(float(ridge_lambda) * mean_diag, 1e-12)
-    gram_d = gram + damp * torch.eye(d_in, dtype=torch.float64, device=w64.device)
-    rhs = xq.T @ residual
+    gram.diagonal().add_(damp)
 
     try:
-        l_mat, info = torch.linalg.cholesky_ex(gram_d)
+        l_mat, info = torch.linalg.cholesky_ex(gram)
         if int(info.item()) == 0:
             dw_t = torch.cholesky_solve(rhs, l_mat)
         else:
-            dw_t = torch.linalg.solve(gram_d, rhs)
+            dw_t = torch.linalg.solve(gram, rhs)
     except RuntimeError:
-        dw_t = torch.linalg.lstsq(gram_d, rhs).solution
+        dw_t = torch.linalg.lstsq(gram, rhs).solution
 
     dw = dw_t.T
     w_norm = float(torch.linalg.norm(w64).item())
@@ -2032,23 +2080,40 @@ def align_moe_router_ridge(
         dw = torch.zeros_like(dw)
 
     w_cand = (w64 + dw).to(dtype=router_weight.dtype, device=router_weight.device)
-    wc64 = w_cand.detach().to(device=w64.device, dtype=torch.float64)
+    wc64 = w_cand.detach().to(device=dev, dtype=torch.float64)
+    wc_mm_t = wc64.to(mm_dt).T
 
     if x_quant_val is not None and x_ref_val is not None:
-        ev_xq = x_quant_val.detach().to(device=w64.device, dtype=torch.float64).reshape(-1, d_in)
-        ev_xr = x_ref_val.detach().to(device=w64.device, dtype=torch.float64).reshape(-1, d_in)
+        ev_xq_2d = x_quant_val.detach().to(device=dev).reshape(-1, d_in)
+        ev_xr_2d = x_ref_val.detach().to(device=dev).reshape(-1, d_in)
     else:
-        ev_xq = xq
-        ev_xr = xr
+        ev_xq_2d = xq_2d
+        ev_xr_2d = xr_2d
 
-    ev_z_ref = ev_xr @ w64.T
-    ev_z_before = ev_xq @ w64.T
-    ev_z_after = ev_xq @ wc64.T
+    ev_rows = ev_xq_2d.shape[0]
+    agree_b_sum = 0.0
+    agree_a_sum = 0.0
+    mse_b_sse = torch.zeros((), dtype=torch.float64, device=dev)
+    mse_a_sse = torch.zeros((), dtype=torch.float64, device=dev)
+    for r0 in range(0, ev_rows, chunk_rows):
+        r1 = min(r0 + chunk_rows, ev_rows)
+        weight_r = float(r1 - r0)
+        exq_c = ev_xq_2d[r0:r1].to(mm_dt)
+        exr_c = ev_xr_2d[r0:r1].to(mm_dt)
+        ez_ref = exr_c @ w_mm_t
+        ez_bef = exq_c @ w_mm_t
+        ez_aft = exq_c @ wc_mm_t
+        agree_b_sum += _topk_agreement(ez_bef, ez_ref, top_k=top_k) * weight_r
+        agree_a_sum += _topk_agreement(ez_aft, ez_ref, top_k=top_k) * weight_r
+        mse_b_sse.add_((ez_bef.to(torch.float64) - ez_ref.to(torch.float64)).square().sum())
+        mse_a_sse.add_((ez_aft.to(torch.float64) - ez_ref.to(torch.float64)).square().sum())
 
-    agree_before = _topk_agreement(ev_z_before, ev_z_ref, top_k=top_k)
-    agree_after = _topk_agreement(ev_z_after, ev_z_ref, top_k=top_k)
-    mse_before = float((ev_z_before - ev_z_ref).square().mean().item())
-    mse_after = float((ev_z_after - ev_z_ref).square().mean().item())
+    denom_r = float(max(1, ev_rows))
+    denom_e = float(max(1, ev_rows * n_exp))
+    agree_before = agree_b_sum / denom_r
+    agree_after = agree_a_sum / denom_r
+    mse_before = float(mse_b_sse.item() / denom_e)
+    mse_after = float(mse_a_sse.item() / denom_e)
     accepted = (agree_after >= agree_before) and (mse_after < mse_before)
 
     meta = {
@@ -2282,6 +2347,8 @@ def TemporaryDeviceContext(
             yield target
         finally:
             if orig_dev != dst:
+                if dst.type == "cuda" and orig_dev.type == "cpu" and torch.cuda.is_available():
+                    torch.cuda.current_stream(dst).synchronize()
                 target.to(orig_dev, non_blocking=non_blocking)
     else:
         orig_dev = target.device
@@ -2307,7 +2374,8 @@ def streamed_layer_stage5_step(
 
     Streams each block once forward (0 -> L-1) and once backward (L-1 -> 0) across all
     micro-batches, keeping at most 1 active (+ 1 prefetched) block in VRAM with exact
-    gradients identical to full-resident autograd.
+    gradients identical to full-resident autograd. Block L-1 stays warm across the
+    head/loss boundary so it is not re-transferred for backward (2*L - 1 transfers).
     """
     if not micro_inputs:
         raise ValueError("micro_inputs must be non-empty")
@@ -2347,7 +2415,8 @@ def streamed_layer_stage5_step(
                     out_m = fwd_fn(blocks[i], inp_dev, m)
                 cur_h[m] = _to_cpu_pinned(out_m, use_pin)
                 del inp_dev, out_m
-            offloader.evict(i)
+            if i < num_blocks - 1:
+                offloader.evict(i)
 
         # Head / loss pass on boundary activations.
         cur_grad: list[torch.Tensor] = []
@@ -2362,9 +2431,7 @@ def streamed_layer_stage5_step(
                 cur_grad.append(_to_cpu_pinned(h_m.grad, use_pin))
             del h_m, loss_m
 
-        # Backward pass: stream L-1 -> 0, accumulating exact parameter grads per block.
-        if num_blocks > 0:
-            offloader.prefetch(num_blocks - 1)
+        # Backward pass: stream L-1 -> 0, reusing warm block L-1 from end of forward.
         for i in range(num_blocks - 1, -1, -1):
             offloader.activate(i)
             if i - 1 >= 0:
@@ -2416,16 +2483,33 @@ def stream_active_moe_experts(
 ) -> tuple[torch.Tensor, dict[str, int]]:
     """Run MoE experts only for active IDs in chunks, skipping zero-token experts entirely."""
     n_experts = len(experts)
-    active_ids = active_expert_ids_for_batch(topk_indices, n_experts)
-    skipped = n_experts - len(active_ids)
-    if not active_ids:
-        return torch.zeros_like(x_flat), {"active_experts": 0, "skipped_experts": skipped}
+    if topk_indices.numel() == 0 or n_experts <= 0:
+        return torch.zeros_like(x_flat), {"active_experts": 0, "skipped_experts": max(0, n_experts)}
 
     dev = x_flat.device if compute_device is None else torch.device(compute_device)
     c_size = max(1, int(chunk_experts))
     idx_2d = topk_indices.reshape(x_flat.shape[0], -1)
-    w_2d = topk_weights.reshape(x_flat.shape[0], -1)
-    out = torch.zeros_like(x_flat)
+    n_slots = idx_2d.shape[1]
+    flat_ids = idx_2d.detach().reshape(-1)
+    w_flat = topk_weights.reshape(-1)
+
+    # Sort token-slot assignments once per layer (no per-expert torch.nonzero host syncs).
+    valid_mask = (flat_ids >= 0) & (flat_ids < n_experts)
+    if not bool(valid_mask.any().item()):
+        return torch.zeros_like(x_flat), {"active_experts": 0, "skipped_experts": n_experts}
+    counts = torch.bincount(flat_ids[valid_mask], minlength=n_experts).cpu().tolist()
+    active_ids = [eid for eid, cnt in enumerate(counts) if cnt > 0]
+    skipped = n_experts - len(active_ids)
+
+    order = torch.argsort(flat_ids, stable=True)
+    sorted_ids = flat_ids[order]
+    # Compute starting offsets in sorted_ids via searchsorted once on CPU/GPU.
+    active_t = torch.tensor(active_ids, dtype=sorted_ids.dtype, device=sorted_ids.device)
+    starts = torch.searchsorted(sorted_ids, active_t, right=False).cpu().tolist()
+    tok_order = torch.div(order, n_slots, rounding_mode="floor")
+    out = torch.zeros(x_flat.shape, dtype=x_flat.dtype, device=x_flat.device)
+    grad_on = torch.is_grad_enabled()
+    pos_map = {eid: (st, st + counts[eid]) for eid, st in zip(active_ids, starts, strict=True)}
 
     for c0 in range(0, len(active_ids), c_size):
         chunk = active_ids[c0 : c0 + c_size]
@@ -2434,17 +2518,19 @@ def stream_active_moe_experts(
                 offloader.activate(eid)
         try:
             for eid in chunk:
-                pos = torch.nonzero(idx_2d == eid, as_tuple=False)
-                if pos.numel() == 0:
-                    continue
-                tok_idx = pos[:, 0]
-                slot_idx = pos[:, 1]
+                st, en = pos_map[eid]
+                tok_idx = tok_order[st:en]
+                slot_pos = order[st:en]
                 x_e = x_flat.index_select(0, tok_idx).to(dev)
-                w_e = w_2d[tok_idx, slot_idx].to(device=x_flat.device, dtype=x_flat.dtype).unsqueeze(-1)
+                w_e = w_flat.index_select(0, slot_pos).to(device=x_flat.device, dtype=x_flat.dtype).unsqueeze(-1)
                 y_e = experts[eid](x_e).to(device=x_flat.device, dtype=x_flat.dtype)
-                out = out.index_add(0, tok_idx, y_e * w_e)
+                contrib = y_e * w_e
+                if grad_on:
+                    out = out.index_add(0, tok_idx, contrib)
+                else:
+                    out.index_add_(0, tok_idx, contrib)
         finally:
-            if offloader is not None and not torch.is_grad_enabled():
+            if offloader is not None and not grad_on:
                 for eid in chunk:
                     offloader.evict(eid)
 

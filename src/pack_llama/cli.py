@@ -98,8 +98,6 @@ def _cmd_polish(args: argparse.Namespace) -> int:
         Path(args.out_dir),
         bits=args.bits,
         mode=args.mode,
-        base_model=Path(args.base_model) if args.base_model else None,
-        devices=args.devices,
     )
     print(json.dumps(result, indent=2))
     return 0
