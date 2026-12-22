@@ -1177,7 +1177,9 @@ def plan_preflight(
         elif (prep_root / f"probe_{cfg.probe_bpw:g}bpw").is_dir() and bf16_fits:
             recipe_action = f"two-level Block-KL MILP (probe={prep_root / f'probe_{cfg.probe_bpw:g}bpw'})"
         elif cfg.enable_adjoint_alloc and bf16_fits and footprint.get("has_weights"):
-            recipe_action = "1-pass Fisher MILP (no block_kl.json/probe found)"
+            recipe_action = (
+                f"two-level Block-KL MILP (auto-builds probe_{cfg.probe_bpw:g}bpw once -> {prep_root})"
+            )
         else:
             recipe_action = "0-VRAM MoE hybrid / launch recipe"
     elif effort == "fast" or not cfg.enable_adjoint_alloc or not bf16_fits or not footprint.get("has_weights"):
@@ -1647,20 +1649,96 @@ def run_quant_job(
                         recipe_source = "two_level_milp"
                 except Exception as exc:
                     _warn(f"cached two-level MILP failed: {exc}")
-            elif (
-                allow_auto_hout
-                and has_base_weights
-                and (prep_root / f"probe_{cfg.probe_bpw:g}bpw").is_dir()
-            ):
+            elif allow_auto_hout and has_base_weights:
                 try:
                     from .allocate import measure_exact_block_kl_recipe
 
+                    # 1. Ensure hout_diag is measured once under prep_root/hout_diag.
+                    if eff_hessians_dir is None and not has_valid_cached_hout:
+                        hf_model_m: Any = None
+                        try:
+                            from transformers import AutoModelForCausalLM
+
+                            from .allocate import measure_adjoint_sensitivities
+
+                            h_batches = _load_auto_cal_rows(
+                                cfg.in_dir, cfg.cal_data, max_rows=4, max_cols=512
+                            )
+                            hf_model_m = AutoModelForCausalLM.from_pretrained(
+                                str(cfg.in_dir),
+                                torch_dtype=torch.bfloat16,
+                                device_map=hf_device_map,
+                                trust_remote_code=True,
+                            )
+                            if hasattr(hf_model_m, "gradient_checkpointing_enable"):
+                                hf_model_m.gradient_checkpointing_enable()
+                            measure_adjoint_sensitivities(
+                                hf_model_m,
+                                h_batches,
+                                hout_dir=adj_hout_dir,
+                                export_full_hout=not cfg.hessians_one_sided,
+                            )
+                            _write_hout_meta(adj_hout_dir, cal_key, one_sided=cfg.hessians_one_sided)
+                            has_valid_cached_hout = True
+                        finally:
+                            if hf_model_m is not None:
+                                del hf_model_m
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
+                    if eff_hessians_dir is None and has_valid_cached_hout:
+                        eff_hessians_dir = adj_hout_dir
+
+                    # 2. Build reusable uniform probe checkpoint once if missing.
+                    probe_dir = prep_root / f"probe_{cfg.probe_bpw:g}bpw"
+                    if not (probe_dir.is_dir() and any(probe_dir.glob("*.safetensors"))):
+                        print(
+                            f"[pack-llama] max: building reusable {cfg.probe_bpw:g} bpw probe -> {probe_dir}",
+                            file=sys.stderr,
+                        )
+                        conv_mod_eff = convert_mod
+                        if conv_mod_eff is None:
+                            from exllamav3.conversion import (  # type: ignore[import-not-found]
+                                convert_model as conv_mod_eff,
+                            )
+                        probe_work = prep_root / f"probe_{cfg.probe_bpw:g}bpw_work"
+                        probe_dir.mkdir(parents=True, exist_ok=True)
+                        probe_work.mkdir(parents=True, exist_ok=True)
+                        probe_cfg = QuantJobConfig(
+                            in_dir=cfg.in_dir,
+                            work_dir=probe_work,
+                            out_dir=probe_dir,
+                            target_bpw=cfg.probe_bpw,
+                            head_bits=6.0,
+                            embed_bits=cfg.embed_bits,
+                            vision_bits=cfg.vision_bits,
+                            mtp_bits=cfg.mtp_bits,
+                            cal_rows=min(128, cfg.cal_rows),
+                            cal_cols=cfg.cal_cols,
+                            cal_data=cfg.cal_data,
+                            devices=cfg.devices,
+                            shard_size_mb=cfg.shard_size_mb,
+                            moe_affinity_eps=cfg.moe_affinity_eps,
+                            no_swap=cfg.no_swap,
+                            effort="fast",
+                            polish_mode="off",
+                            enable_adjoint_alloc=False,
+                        )
+                        probe_argv = build_convert_argv(probe_cfg, topo)
+                        probe_parsed = conv_mod_eff.parser.parse_args(probe_argv)
+                        p_in, p_state, p_ok, p_err = conv_mod_eff.prepare(probe_parsed)
+                        if not p_ok:
+                            raise RuntimeError(f"probe prepare failed: {p_err}")
+                        conv_mod_eff.main(p_in, p_state)
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+
+                    # 3. Measure exact per-block E2E KL and cache block_kl.json.
                     eval_batches = _load_auto_cal_rows(
                         cfg.in_dir, cfg.cal_data, max_rows=8, max_cols=1024
                     )
                     _rcp, _sol, bkl = measure_exact_block_kl_recipe(
                         cfg.in_dir,
-                        prep_root / f"probe_{cfg.probe_bpw:g}bpw",
+                        probe_dir,
                         eval_batches,
                         cfg.target_bpw,
                         probe_bpw=cfg.probe_bpw,
@@ -1673,10 +1751,21 @@ def run_quant_job(
                         json.dumps({"probe_bpw": cfg.probe_bpw, "block_kl": bkl}, indent=2) + "\n",
                         encoding="utf-8",
                     )
+
+                    # 4. Combine exact block_kl.json + per-tensor hout_diag Fisher sensitivity when available.
+                    if (prep_root / "hout_diag").is_dir():
+                        _build_two_level_from_cached_prep(
+                            prep_root,
+                            footprint,
+                            cfg.target_bpw,
+                            head_bits=int(round(eff_hb)),
+                            recipe_path=recipe_path,
+                            probe_bpw=cfg.probe_bpw,
+                        )
                     built_recipe = True
                     recipe_source = "two_level_milp"
                 except Exception as exc:
-                    _warn(f"exact block-KL probe pass failed: {exc}")
+                    _warn(f"max auto-probe/block-KL pass failed (falling back to 1-pass Fisher MILP): {exc}")
 
         if not built_recipe and allow_auto_hout:
             if cfg.resume and recipe_path.is_file() and (eff_hessians_dir is not None or has_valid_cached_hout):

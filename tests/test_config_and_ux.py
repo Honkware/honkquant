@@ -418,3 +418,193 @@ def test_receipt_reports_real_encode_call_keys_when_target_mod_resolved(tmp_path
     assert Path(summary["run_config_path"]).is_file()
     err = capsys.readouterr().err
     assert "eh14=1 kron=0+3" in err
+
+
+def test_effort_max_auto_builds_and_reuses_probe_cache(tmp_path: Path, monkeypatch) -> None:
+    import argparse
+    import sys
+
+    from pack_llama import allocate as alloc_mod
+    from pack_llama import runner as runner_mod
+
+    in_dir = tmp_path / "base"
+    work_dir = tmp_path / "work"
+    out_40 = tmp_path / "out_40"
+    out_35 = tmp_path / "out_35"
+    in_dir.mkdir()
+    (in_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["LlamaForCausalLM"],
+                "hidden_size": 128,
+                "num_hidden_layers": 1,
+                "vocab_size": 256,
+            }
+        ),
+        encoding="utf-8",
+    )
+    save_file(
+        {
+            "model.layers.0.self_attn.q_proj.weight": torch.zeros((128, 128), dtype=torch.bfloat16),
+            "model.layers.0.mlp.down_proj.weight": torch.zeros((128, 128), dtype=torch.bfloat16),
+            "lm_head.weight": torch.zeros((256, 128), dtype=torch.bfloat16),
+        },
+        str(in_dir / "model.safetensors"),
+    )
+
+    # Verify preflight advertises auto-build before any cache exists.
+    fp = estimate_model_footprint(in_dir, target_bpw=4.0)
+    host = HostProfile(
+        gpus=(GpuInfo(index=0, name="BigGPU", vram_gb=80.0, vram_free_gb=80.0),),
+        ram_gb=64.0,
+        ram_available_gb=60.0,
+        shm_free_gb=16.0,
+        disk_free_gb=200.0,
+    )
+    topo = ModelTopology(
+        arch="LlamaForCausalLM",
+        num_layers=1,
+        hidden_size=128,
+        intermediate_size=256,
+        vocab_size=256,
+        head_dim=64,
+        num_q_heads=2,
+        num_kv_heads=2,
+    )
+    plan = plan_preflight(
+        QuantJobConfig(
+            in_dir=in_dir, work_dir=work_dir, out_dir=out_40, target_bpw=4.0, effort="max"
+        ),
+        topo,
+        host,
+        fp,
+    )
+    assert "auto-builds probe_2.5bpw once" in plan["recipe_action"]
+
+    counters = {"adj": 0, "bkl": 0, "probe": 0, "main": 0}
+
+    class _FakeAutoModel:
+        @classmethod
+        def from_pretrained(cls, *a, **kw):
+            return SimpleNamespace()
+
+    monkeypatch.setitem(
+        sys.modules, "transformers", SimpleNamespace(AutoModelForCausalLM=_FakeAutoModel)
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "_load_auto_cal_rows",
+        lambda *a, **kw: [torch.randint(0, 256, (1, 16), dtype=torch.long)],
+    )
+
+    def _fake_adj(model, batches, *, hout_dir, export_full_hout=True):
+        counters["adj"] += 1
+        h_p = Path(hout_dir)
+        h_p.mkdir(parents=True, exist_ok=True)
+        save_file(
+            {"hout_diag": torch.ones((128,))},
+            str(h_p / "model.layers.0.self_attn.q_proj.safetensors"),
+        )
+        save_file(
+            {"hout_diag": torch.ones((128,))},
+            str(h_p / "model.layers.0.mlp.down_proj.safetensors"),
+        )
+        return []
+
+    def _fake_bkl(ref_dir, probe_dir, eval_batches, target_bpw, **kw):
+        counters["bkl"] += 1
+        assert Path(probe_dir) == work_dir / "prep" / "probe_2.5bpw"
+        Path(kw["out_path"]).write_text("target_bpw: 4\nhead_bits: 6\n", encoding="utf-8")
+        return {}, None, {"model.layers.0.self_attn": 0.02, "model.layers.0.mlp": 0.01}
+
+    monkeypatch.setattr(alloc_mod, "measure_adjoint_sensitivities", _fake_adj)
+    monkeypatch.setattr(alloc_mod, "measure_exact_block_kl_recipe", _fake_bkl)
+
+    mock_parser = argparse.ArgumentParser()
+    for flag, dest in (
+        ("-i", "in_dir"),
+        ("-w", "work_dir"),
+        ("-o", "out_dir"),
+        ("-cb", "codebook"),
+        ("-ss", "shard_size"),
+        ("-cr", "cal_rows"),
+        ("-cc", "cal_cols"),
+        ("-d", "devices"),
+        ("-eb", "embed_bits"),
+        ("-b", "bits"),
+        ("-hb", "head_bits"),
+        ("-rcp", "recipe"),
+        ("-hess", "hessians"),
+    ):
+        mock_parser.add_argument(flag, f"--{dest}", dest=dest, default=None)
+    mock_parser.add_argument("--out_scales", default=None)
+    mock_parser.add_argument("-h1", action="store_true")
+
+    def _mock_main(in_args, _state):
+        o_p = Path(in_args.out_dir)
+        o_p.mkdir(parents=True, exist_ok=True)
+        if o_p.name == "probe_2.5bpw":
+            counters["probe"] += 1
+        else:
+            counters["main"] += 1
+        (o_p / "config.json").write_text(
+            (in_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (o_p / "quantization_config.json").write_text(
+            json.dumps({"quant_method": "exl3", "format": "mul1", "bits": 4.0, "head_bits": 6}),
+            encoding="utf-8",
+        )
+        save_file(
+            {
+                "model.layers.0.self_attn.q_proj.trellis": torch.zeros(
+                    (8, 8, 40), dtype=torch.int16
+                ),
+                "model.layers.0.self_attn.q_proj.suh": torch.ones((128,), dtype=torch.float16),
+                "model.layers.0.self_attn.q_proj.svh": torch.ones((128,), dtype=torch.float16),
+                "model.layers.0.self_attn.q_proj.mul1": torch.tensor([1], dtype=torch.int32),
+            },
+            str(o_p / "model.safetensors"),
+        )
+
+    mock_conv = SimpleNamespace(
+        parser=mock_parser, prepare=lambda a: (a, {}, True, ""), main=_mock_main
+    )
+
+    # Run 1 (4.0 bpw): auto-builds probe_2.5bpw, measures hout_diag + block_kl.json.
+    res1 = run_quant_job(
+        QuantJobConfig(
+            in_dir=in_dir,
+            work_dir=work_dir,
+            out_dir=out_40,
+            target_bpw=4.0,
+            effort="max",
+            polish_mode="off",
+        ),
+        convert_mod=mock_conv,
+        exl3_quant_mod=SimpleNamespace(),
+        exl3_linear_mod=SimpleNamespace(),
+    )
+    assert res1["recipe_source"] == "two_level_milp"
+    assert res1["hout_diag_count"] == 2
+    assert (work_dir / "prep" / "probe_2.5bpw").is_dir()
+    assert (work_dir / "prep" / "block_kl.json").is_file()
+    assert counters == {"adj": 1, "bkl": 1, "probe": 1, "main": 1}
+
+    # Run 2 (3.5 bpw, same work_dir): reuses cached block_kl.json + hout_diag with zero probe rebuild.
+    res2 = run_quant_job(
+        QuantJobConfig(
+            in_dir=in_dir,
+            work_dir=work_dir,
+            out_dir=out_35,
+            target_bpw=3.5,
+            effort="max",
+            polish_mode="off",
+        ),
+        convert_mod=mock_conv,
+        exl3_quant_mod=SimpleNamespace(),
+        exl3_linear_mod=SimpleNamespace(),
+    )
+    assert res2["recipe_source"] == "two_level_milp"
+    assert res2["hout_diag_count"] == 2
+    assert counters == {"adj": 1, "bkl": 1, "probe": 1, "main": 2}
+

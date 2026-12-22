@@ -22,7 +22,7 @@ One knob picks the quality vs memory trade-off. Explicit flags (`-rcp`, `-hb`, `
 | :--- | :--- | :--- | :--- |
 | `fast` | None | Skips BF16 `hout_diag`; uses 0-VRAM MoE hybrid / launch recipe | Off (override with `--polish ridge`) |
 | `standard` *(default)* | BF16 size + ~4 GB (auto-degrades if short) | 1-pass `hout_diag` + Fisher MILP (or keeps user `-rcp`) | `<= 3.0`: Stage 5 `fast` (ridge fallback); `> 3.0`: ridge |
-| `max` *(alias `high`)* | BF16 size + ~4 GB | Reuses `prep/block_kl.json` + `hout_diag/` (two-level MILP) if present; else runs 1-pass Fisher MILP | `<= 3.0`: Stage 5 `full` (128 steps); `> 3.0`: ridge |
+| `max` *(alias `high`)* | BF16 size + ~4 GB | Auto-builds `probe_2.5bpw` + `block_kl.json` + `hout_diag` once (reused across bitrates) for two-level MILP; keeps user `-rcp` if passed | `<= 3.0`: Stage 5 `full` (128 steps); `> 3.0`: ridge |
 
 **Preflight guardrail:** Before loading weights, `pack-llama` reads safetensors headers (0 VRAM) and checks free GPU VRAM + available RAM. If the BF16 `hout_diag` pass cannot fit, it prints a `[pack-llama] note:` line and degrades cleanly instead of OOMing mid-run.
 
