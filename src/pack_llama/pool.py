@@ -93,27 +93,29 @@ def probe_host(work_dir: Path | str = ".") -> HostProfile:
             out = subprocess.check_output(
                 [
                     smi,
-                    "--query-gpu=index,name,memory.total,compute_cap,pci.bus_id",
+                    "--query-gpu=index,name,memory.total,memory.free,compute_cap,pci.bus_id",
                     "--format=csv,noheader,nounits",
                 ],
                 text=True,
                 timeout=10,
                 stderr=subprocess.DEVNULL,
             )
+            parsed_gpus: list[GpuInfo] = []
             for line in out.strip().splitlines():
                 parts = [p.strip() for p in line.split(",")]
-                if len(parts) < 3:
+                if len(parts) < 4:
                     continue
                 idx = int(parts[0])
                 name = parts[1]
                 vram_gb = round(float(parts[2]) / 1024.0, 2)
-                cc = parts[3] if len(parts) >= 4 else ""
-                bdf = parts[4] if len(parts) >= 5 else ""
+                vram_free_gb = round(float(parts[3]) / 1024.0, 2)
+                cc = parts[4] if len(parts) >= 5 else ""
+                bdf = parts[5] if len(parts) >= 6 else ""
                 # Heuristic relative throughput weight refined when micro-benchmark runs on GPU.
                 tps = 1.6 if "5090" in name or "b200" in name.lower() else (
                     1.3 if "h100" in name.lower() or "h200" in name.lower() else 1.0
                 )
-                gpus.append(
+                parsed_gpus.append(
                     GpuInfo(
                         index=idx,
                         name=name,
@@ -122,22 +124,45 @@ def probe_host(work_dir: Path | str = ".") -> HostProfile:
                         numa_node=_read_numa_node(bdf),
                         pci_bdf=bdf,
                         tile_tps=tps,
+                        vram_free_gb=vram_free_gb,
                     )
                 )
+            cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+            if cvd:
+                if cvd.lower() in ("none", "-1"):
+                    gpus = []
+                else:
+                    try:
+                        vis_ids = [int(tok.strip()) for tok in cvd.split(",") if tok.strip()]
+                        by_idx = {g.index: g for g in parsed_gpus}
+                        gpus = [
+                            replace(by_idx[phys], index=logical)
+                            for logical, phys in enumerate(vis_ids)
+                            if phys in by_idx
+                        ]
+                    except ValueError:
+                        gpus = parsed_gpus
+            else:
+                gpus = parsed_gpus
         except (OSError, subprocess.SubprocessError, ValueError):
             # ignore: CPU-only host or nvidia-smi unavailable
             gpus = []
 
     ram_gb = 0.0
+    ram_available_gb = 0.0
     try:
         with open("/proc/meminfo", encoding="utf-8") as f:
             for line in f:
                 if line.startswith("MemTotal:"):
                     ram_gb = round(int(line.split()[1]) / (1024.0 * 1024.0), 2)
-                    break
+                elif line.startswith("MemAvailable:"):
+                    ram_available_gb = round(int(line.split()[1]) / (1024.0 * 1024.0), 2)
     except OSError:
         # ignore: non-Linux host fallback
         ram_gb = 0.0
+        ram_available_gb = 0.0
+    if ram_available_gb <= 0.0:
+        ram_available_gb = ram_gb
 
     shm_free_gb = 0.0
     if Path("/dev/shm").exists():
@@ -155,6 +180,7 @@ def probe_host(work_dir: Path | str = ".") -> HostProfile:
         shm_free_gb=shm_free_gb,
         disk_free_gb=disk_free_gb,
         has_xet=has_xet,
+        ram_available_gb=ram_available_gb,
     )
 
 

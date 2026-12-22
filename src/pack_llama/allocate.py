@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,6 +20,18 @@ from .specs import ArchTrait, LayerGeometry, ModelTopology, RungPlan
 CODEBOOK_LOCK = "mul1"
 VALID_EXL3_BITS: tuple[float, ...] = (1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0, 16.0)
 _STANDARD_EXL3_BITS: tuple[float, ...] = (1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 8.0)
+_EXPERT_IDX_RE = re.compile(r"\.experts\.\d+\.")
+_EMPIRICAL_EXL3_RD: dict[float, float] = {
+    1.5: 9.50,
+    2.0: 3.10,
+    2.5: 1.00,
+    3.0: 0.42,
+    3.5: 0.21,
+    4.0: 0.11,
+    5.0: 0.035,
+    6.0: 0.011,
+    8.0: 0.001,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -951,18 +964,36 @@ def generate_recipe(
                 overrides[key] = max(overrides[key], float(floor_b))
             elif key != "lm_head" and (geometries is not None):
                 overrides[key] = float(floor_b)
-        if "lm_head" in floors:
-            head_bits = max(head_bits, int(round(floors["lm_head"])))
 
-    # Enforce hard K_gate == K_up lockstep (exllamav3 Issue #502) by taking max(K_gate, K_up).
+    # Enforce hard K_gate == K_up lockstep (exllamav3 Issue #502) for gate_proj/up_proj and w1/w3.
     for key in list(overrides.keys()):
-        role, _ = classify_tensor_role(key)
-        if role in ("ffn_gate", "expert_gate", "shared_gate") and "gate_proj" in key:
+        if "gate_proj" in key:
             mate = key.replace("gate_proj", "up_proj")
-            if mate in overrides and overrides[key] != overrides[mate]:
-                locked = max(overrides[key], overrides[mate])
-                overrides[key] = locked
-                overrides[mate] = locked
+        elif key.endswith(".w1"):
+            mate = key[:-3] + ".w3"
+        else:
+            role, _ = classify_tensor_role(key)
+            mate = (
+                key.replace("gate_proj", "up_proj")
+                if role in ("ffn_gate", "expert_gate", "shared_gate") and "gate_proj" in key
+                else ""
+            )
+        if mate and mate in overrides and overrides[key] != overrides[mate]:
+            locked = max(overrides[key], overrides[mate])
+            overrides[key] = locked
+            overrides[mate] = locked
+
+    # Enforce uniform expert bitrate per (layer, role) for exl3_moe_coop_dp4a.
+    expert_groups: dict[str, list[str]] = {}
+    for key in overrides:
+        if _EXPERT_IDX_RE.search(key):
+            grp = _EXPERT_IDX_RE.sub(".experts.*.", key)
+            expert_groups.setdefault(grp, []).append(key)
+    for grp_keys in expert_groups.values():
+        if len(grp_keys) > 1:
+            uniform_b = max(overrides[k] for k in grp_keys)
+            for k in grp_keys:
+                overrides[k] = uniform_b
 
     clean_map = {k: _yaml_bit_scalar(overrides[k]) for k in sorted(overrides.keys())}
     recipe: dict[str, Any] = {
@@ -1099,8 +1130,30 @@ def measure_adjoint_sensitivities(
     prev_grad_flags = [(p, p.requires_grad) for p in model.parameters()]
     for p, _ in prev_grad_flags:
         p.requires_grad_(False)
-    for mod in linears.values():
-        mod.weight.requires_grad_(True)
+
+    # Keep all weight.requires_grad=False (halves BF16 VRAM & skips weight.grad compute);
+    # enable grad flow from input embedding outputs so full backward hooks receive grad_out.
+    emb_mods: list[torch.nn.Module] = []
+    if callable(getattr(model, "get_input_embeddings", None)):
+        emb_cand = model.get_input_embeddings()
+        if isinstance(emb_cand, torch.nn.Module):
+            emb_mods.append(emb_cand)
+    if not emb_mods:
+        emb_mods = [m for m in model.modules() if isinstance(m, torch.nn.Embedding)]
+
+    def _enable_out_grad(_mod: Any, _inputs: Any, output: Any) -> Any:
+        if isinstance(output, torch.Tensor) and output.is_floating_point() and not output.requires_grad:
+            output.requires_grad_(True)
+        return output
+
+    if emb_mods:
+        for emb_m in emb_mods:
+            handles.append(emb_m.register_forward_hook(_enable_out_grad))
+    else:
+        for mod in linears.values():
+            mod.weight.requires_grad_(True)
+
+    is_gc = bool(getattr(model, "is_gradient_checkpointing", False))
 
     try:
         for batch in input_batches:
@@ -1110,40 +1163,52 @@ def measure_adjoint_sensitivities(
             dev = next(model.parameters()).device
             ids = ids.to(dev)
             model.zero_grad(set_to_none=True)
-            out = model(ids)
-            logits = out.logits if hasattr(out, "logits") else out
-            if logits.shape[1] < 2:
-                continue
-            shift_logits = logits[:, :-1, :].contiguous().to(torch.float32) * out_mult
-            if softcap > 0.0:
-                shift_logits = softcap * torch.tanh(shift_logits / softcap)
-            flat_logits = shift_logits.view(-1, shift_logits.shape[-1])
+
+            def _fwd_log_probs(tok_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                out_t = model(tok_ids)
+                logits_t = out_t.logits if hasattr(out_t, "logits") else out_t
+                if logits_t.shape[1] < 2:
+                    return logits_t, logits_t
+                sh = logits_t[:, :-1, :].contiguous().to(torch.float32) * out_mult
+                if softcap > 0.0:
+                    sh = softcap * torch.tanh(sh / softcap)
+                flat = sh.view(-1, sh.shape[-1])
+                return flat, F.log_softmax(flat, dim=-1) if fisher_mode == "model_stratified" else flat
+
             if fisher_mode == "model_stratified":
-                log_p = F.log_softmax(flat_logits, dim=-1)
+                flat_logits, log_p = _fwd_log_probs(ids)
+                if flat_logits.shape[1] < 2 and log_p.shape[1] < 2:
+                    continue
                 with torch.no_grad():
                     p = torch.exp(log_p)
                     w1, c1 = p.max(dim=-1)
                     w2 = (1.0 - w1).clamp(min=0.0)
                     has_tail = bool((w2 > 1e-9).any())
                     if has_tail:
-                        p_tail = p.clone()
-                        p_tail.scatter_(1, c1.unsqueeze(1), 0.0)
-                        p_tail = p_tail / p_tail.sum(dim=-1, keepdim=True).clamp(min=1e-12)
-                        c2 = torch.multinomial(p_tail, 1).squeeze(-1)
+                        p.scatter_(1, c1.unsqueeze(1), 0.0)
+                        p.div_(p.sum(dim=-1, keepdim=True).clamp(min=1e-12))
+                        c2 = torch.multinomial(p, 1).squeeze(-1)
                     else:
                         c2 = c1
+                    del p
                 count_toks[0] = True
                 nll1 = -log_p.gather(1, c1.unsqueeze(1)).squeeze(1)
                 loss1 = (w1.detach().sqrt() * nll1).sum()
-                loss1.backward(retain_graph=has_tail)
+                loss1.backward(retain_graph=(has_tail and not is_gc))
                 if has_tail:
                     model.zero_grad(set_to_none=True)
                     count_toks[0] = False
+                    if is_gc:
+                        del log_p, flat_logits, nll1, loss1
+                        _flat2, log_p = _fwd_log_probs(ids)
                     nll2 = -log_p.gather(1, c2.unsqueeze(1)).squeeze(1)
                     loss2 = (w2.detach().sqrt() * nll2).sum()
                     loss2.backward()
                     count_toks[0] = True
             else:
+                flat_logits, _ = _fwd_log_probs(ids)
+                if flat_logits.ndim < 2 or flat_logits.shape[0] == 0:
+                    continue
                 shift_labels = ids[:, 1:].contiguous()
                 loss = F.cross_entropy(flat_logits, shift_labels.view(-1))
                 loss.backward()
@@ -1194,34 +1259,25 @@ def measure_adjoint_sensitivities(
         else:
             raw_sens[name] = max(float((w32 * w32).sum().item()) / 12.0, 1e-18)
 
-    # Empirical EXL3 mul1 relative distortion curve (normalized to 1.0 at 2.5 bpw);
-    # reflects the steep sub-2.5 bpw trellis cliff rather than idealized 4^(-b).
-    _EXL3_RD_CURVE: dict[float, float] = {
-        1.5: 9.50,
-        2.0: 3.10,
-        2.5: 1.00,
-        3.0: 0.42,
-        3.5: 0.21,
-        4.0: 0.11,
-        5.0: 0.035,
-        6.0: 0.011,
-        8.0: 0.001,
-    }
-
     # Normalize + square-root damp raw 1-pass Fisher variance so MILP never starves wide MLPs.
     med_sens = float(np.median(list(raw_sens.values()))) if raw_sens else 1.0
     for name, mod in linears.items():
         rel_sens = max(raw_sens[name] / max(med_sens, 1e-18), 1e-6)
         base_sens = float(rel_sens**0.5)
         kl_map = {
-            float(b): base_sens * _EXL3_RD_CURVE.get(float(b), 4.0 ** (-(float(b) - 2.5)))
+            float(b): base_sens * _EMPIRICAL_EXL3_RD.get(float(b), 4.0 ** (-(float(b) - 2.5)))
             for b in valid_bits
         }
-        coupled = None
-        if "gate_proj" in name:
-            coupled = name.replace("gate_proj", "mlp_swiglu")
-        elif "up_proj" in name:
-            coupled = name.replace("up_proj", "mlp_swiglu")
+        coupled: str | None = None
+        norm_name = _EXPERT_IDX_RE.sub(".experts.*.", name)
+        if "gate_proj" in norm_name:
+            coupled = norm_name.replace("gate_proj", "mlp_swiglu")
+        elif "up_proj" in norm_name:
+            coupled = norm_name.replace("up_proj", "mlp_swiglu")
+        elif norm_name.endswith((".w1", ".w3")):
+            coupled = norm_name[:-3] + ".mlp_swiglu"
+        elif _EXPERT_IDX_RE.search(name):
+            coupled = norm_name
 
         groups.append(
             TensorGroupSens(
@@ -1296,19 +1352,6 @@ def _block_group_key(linear_name: str) -> str:
             return ".".join(parts[:6])
         return ".".join(parts[:5])
     return linear_name
-
-
-_EMPIRICAL_EXL3_RD: dict[float, float] = {
-    1.5: 9.50,
-    2.0: 3.10,
-    2.5: 1.00,
-    3.0: 0.42,
-    3.5: 0.21,
-    4.0: 0.11,
-    5.0: 0.035,
-    6.0: 0.011,
-    8.0: 0.001,
-}
 
 
 def disaggregate_block_kl_to_tensors(
@@ -1466,6 +1509,7 @@ def measure_exact_block_kl_recipe(
     tensor_fisher_sens: dict[str, float] | None = None,
     lambda_long: float = 0.15,
     long_nonreg_eps: float = 0.02,
+    device: str | Any | None = None,
 ) -> tuple[dict[str, Any], AllocationSolution, dict[str, float]]:
     """Measure exact single-block E2E KL perturbation from a probe EXL3 checkpoint and solve HiGHS MILP.
 
@@ -1488,10 +1532,19 @@ def measure_exact_block_kl_recipe(
 
     if allowed_bits is None:
         lo = max(2.0, round((target_bpw - 0.5) * 2.0) / 2.0)
-        hi = min(5.0, round((target_bpw + 1.5) * 2.0) / 2.0)
+        hi = min(6.0, round((target_bpw + 1.5) * 2.0) / 2.0)
         allowed_bits = tuple(b for b in VALID_EXL3_BITS if lo <= b <= hi)
 
-    dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    dev = (
+        torch.device(device)
+        if device is not None
+        else torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    )
+    load_dt = (
+        torch.bfloat16
+        if (dev.type == "cuda" and torch.cuda.is_bf16_supported())
+        else torch.float16
+    )
     root = Path(probe_exl3_dir)
     shard_map = load_shard_map(root)
     shard_cache: dict[str, dict[str, torch.Tensor]] = {}
@@ -1507,13 +1560,13 @@ def measure_exact_block_kl_recipe(
 
     model = AutoModelForCausalLM.from_pretrained(
         str(ref_dir),
-        torch_dtype=torch.float16,
+        torch_dtype=load_dt,
         device_map={"": dev},
         trust_remote_code=True,
     )
     model.eval()
     eff_out_mult, eff_softcap = _extract_logit_scaling(getattr(model, "config", None))
-    lm_head_w = model.get_output_embeddings().weight.detach().to(torch.float16).to(dev).clone()
+    lm_head_w = model.get_output_embeddings().weight.detach().to(load_dt).to(dev).clone()
 
     def _get_pre_head(mdl: Any, batch: torch.Tensor) -> torch.Tensor:
         ids = (batch if batch.ndim == 2 else batch.unsqueeze(0)).to(dev)

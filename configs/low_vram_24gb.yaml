@@ -1,0 +1,24 @@
+# Low-VRAM single-GPU preset (24 GB friendly, skips BF16 hout_diag load, runs < 4 GB ridge polish)
+# Usage:
+#   pack-llama quant --config configs/low_vram_24gb.yaml -i /path/to/model -w ./work -o ./out/model-3.5bpw -b 3.5 -d 0
+schema_version: 1
+effort: fast
+head_bits: 6
+embed_bits: 16
+cal:
+  rows: 128
+  cols: 2048
+alloc:
+  auto_hout: false
+encode:
+  salience_suh: true
+  sinkhorn_fisher: true
+  slab_out_scales: true
+  kron_refit: true
+  kron_refit_rounds: 1
+  sign_search: false
+  cholesky_cache: true
+  hot_first: true
+  fp16_gauge_balance: true
+polish:
+  mode: ridge

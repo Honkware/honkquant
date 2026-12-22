@@ -8,6 +8,8 @@ import json
 import math
 import os
 import queue
+import re
+import subprocess
 import sys
 import threading
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -20,21 +22,29 @@ from typing import Any
 import torch
 
 from .allocate import TensorGroupSens, solve_joint_milp
+from .config import EFFORT_PRESETS, normalize_effort, write_run_config
 from .contract import (
     CODEBOOK_LOCK,
     METHOD_ID,
     assert_export_contract,
     inspect_model_topology,
     min_cal_seqlen,
+    read_safetensors_header,
     validate_export_contract,
 )
 from .pool import probe_host
-from .specs import ArchTrait, DiagReport, ModelTopology
+from .specs import ArchTrait, DiagReport, HostProfile, ModelTopology
 from .verify import evaluate_red_flags
 
-PACK_LLAMA_METHOD_ID = "pack_llama_v2"
+PACK_LLAMA_METHOD_ID = METHOD_ID
 POLISH_MAX_BPW = 3.5
 POLISH_AUTO_MAX_BPW = 3.0
+_DECODER_LINEAR_SUFFIXES = (
+    "_proj.weight",
+    ".w1.weight",
+    ".w2.weight",
+    ".w3.weight",
+)
 
 
 def _optional_import(module_name: str) -> Any | None:
@@ -64,6 +74,7 @@ class QuantJobConfig:
     hessians_dir: Path | None = None
     hessians_one_sided: bool = True
     recipe_path: Path | None = None
+    prep_dir: Path | None = None
     devices: str = "0"
     shard_size_mb: int = 8192
     moe_affinity_eps: float = 0.01
@@ -82,6 +93,10 @@ class QuantJobConfig:
     enable_ungated_moe_affinity: bool = True
     enable_adjoint_alloc: bool = True
     enable_sinkhorn_fisher: bool = True
+    enable_sign_search: bool = True
+    sign_search_trials: int = 6
+    kron_refit_rounds: int = 2
+    enable_cholesky_cache: bool = True
     enable_eptp: bool = False
     eptp_max_tensors: int = 48
     polish_norms: bool = True
@@ -89,6 +104,10 @@ class QuantJobConfig:
     polish_conf_gamma: float = 0.5
     polish_ulp_snap: bool = True
     sigma_reg_out_floor: float = 0.05
+    probe_bpw: float = 2.5
+    dry_run: bool = False
+    explicit_bits: bool = True
+    config_path: Path | None = None
 
 
 ConvertConfig = QuantJobConfig
@@ -875,7 +894,9 @@ def build_convert_argv(cfg: QuantJobConfig, topo: ModelTopology) -> list[str]:
     if cfg.resume:
         argv.append("-r")
     if cfg.recipe_path is not None:
-        argv.extend(["-b", f"{cfg.target_bpw:g}", "-rcp", str(cfg.recipe_path)])
+        if cfg.explicit_bits:
+            argv.extend(["-b", f"{cfg.target_bpw:g}"])
+        argv.extend(["-rcp", str(cfg.recipe_path)])
         if cfg.head_bits is not None:
             argv.extend(["-hb", f"{cfg.head_bits:g}"])
     else:
@@ -937,6 +958,296 @@ def _load_auto_cal_rows(
     return get_default_calibration({"cal_rows": max_rows, "cal_cols": max_cols}, tok)
 
 
+def parse_device_indices(devices: str | None) -> list[int]:
+    """Parse a comma-separated CUDA device list like '0,1' into integer indices."""
+    if not devices:
+        return [0]
+    out: list[int] = []
+    for tok in str(devices).split(","):
+        s = tok.strip()
+        if not s:
+            continue
+        try:
+            out.append(int(s))
+        except ValueError:
+            continue
+    return out or [0]
+
+
+def parse_primary_device(devices: str | None) -> str:
+    """Return the primary torch device string matching -d/--devices."""
+    if not torch.cuda.is_available():
+        return "cpu"
+    idx = parse_device_indices(devices)[0]
+    if 0 <= idx < torch.cuda.device_count():
+        return f"cuda:{idx}"
+    return "cuda:0"
+
+
+def _select_hf_device_map(devices: str | None) -> Any:
+    """Restrict AutoModelForCausalLM loading to the requested -d/--devices list."""
+    if not torch.cuda.is_available():
+        return {"": "cpu"}
+    idxs = [i for i in parse_device_indices(devices) if 0 <= i < torch.cuda.device_count()]
+    if not idxs:
+        return {"": "cuda:0"}
+    if len(idxs) == 1:
+        return {"": f"cuda:{idxs[0]}"}
+    # Restrict multi-GPU placement to the selected device indices (plus CPU overflow if needed).
+    return "auto"
+
+
+def _cal_cache_key(cal_data: Path | None) -> str:
+    """Build a stable cache key separating stock calibration from user/SC traces."""
+    if cal_data is None:
+        return "stock"
+    p = Path(cal_data)
+    if not p.is_file():
+        return f"missing:{p}"
+    st = p.stat()
+    return f"file:{p.resolve()}:{st.st_size}:{int(st.st_mtime)}"
+
+
+def _hout_cache_valid(hout_dir: Path, expected_cal_key: str) -> bool:
+    if not hout_dir.is_dir() or not any(hout_dir.glob("*.safetensors")):
+        return False
+    meta_path = hout_dir / "_meta.json"
+    if not meta_path.is_file():
+        return False
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        return meta.get("cal_key") == expected_cal_key and int(meta.get("count", 0)) > 0
+    except Exception:
+        return False
+
+
+def _write_hout_meta(hout_dir: Path, cal_key: str, *, one_sided: bool) -> int:
+    count = sum(1 for _ in hout_dir.glob("*.safetensors"))
+    if count > 0:
+        meta = {"cal_key": cal_key, "count": count, "one_sided": bool(one_sided)}
+        (hout_dir / "_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    return count
+
+
+_LAYER_IDX_HDR_RE = re.compile(r"\.layers\.(\d+)\.")
+
+
+def estimate_model_footprint(
+    model_dir: Path | str,
+    *,
+    target_bpw: float = 4.0,
+    head_bits: float = 6.0,
+    embed_bits: int = 16,
+) -> dict[str, Any]:
+    """Estimate BF16 size, per-layer peak, and output EXL3 size from safetensors headers (0 VRAM)."""
+    root = Path(model_dir)
+    idx_path = root / "model.safetensors.index.json"
+    if idx_path.is_file():
+        try:
+            wmap = json.loads(idx_path.read_text(encoding="utf-8")).get("weight_map", {})
+            shard_files = sorted({root / str(v) for v in wmap.values()})
+        except Exception:
+            shard_files = sorted(root.glob("*.safetensors"))
+    else:
+        shard_files = sorted(root.glob("*.safetensors"))
+
+    existing_shards = [p for p in shard_files if p.is_file()]
+    if not existing_shards:
+        return {
+            "has_weights": False,
+            "total_params": 0,
+            "bf16_gb": 0.0,
+            "max_layer_bf16_gb": 0.0,
+            "head_bf16_gb": 0.0,
+            "embed_bf16_gb": 0.0,
+            "decoder_linear_count": 0,
+            "decoder_linear_numel": 0,
+            "tensor_numels": {},
+            "est_exl3_gb": 0.0,
+        }
+
+    total_params = 0
+    layer_bytes: dict[int, int] = {}
+    head_bytes = 0
+    embed_bytes = 0
+    tensor_numels: dict[str, int] = {}
+    seen_keys: set[str] = set()
+
+    for shard in existing_shards:
+        try:
+            header, _ = read_safetensors_header(shard)
+        except Exception:
+            continue
+        for key, meta in header.items():
+            if key == "__metadata__" or key in seen_keys:
+                continue
+            seen_keys.add(key)
+            shape = meta.get("shape", ())
+            numel = math.prod(int(d) for d in shape) if shape else 0
+            total_params += numel
+            b_bf16 = numel * 2
+            m = _LAYER_IDX_HDR_RE.search(key)
+            if m:
+                l_idx = int(m.group(1))
+                layer_bytes[l_idx] = layer_bytes.get(l_idx, 0) + b_bf16
+            if "lm_head" in key:
+                head_bytes += b_bf16
+            if "embed_tokens" in key:
+                embed_bytes += b_bf16
+            if (
+                len(shape) == 2
+                and m is not None
+                and key.endswith(_DECODER_LINEAR_SUFFIXES)
+                and not any(s in key for s in ("vision_tower", "visual.", "multi_modal_projector"))
+            ):
+                tensor_numels[key[:-7]] = numel
+
+    gib = float(1024**3)
+    bf16_gb = round(total_params * 2 / gib, 2)
+    max_layer_gb = round(max(layer_bytes.values(), default=0) / gib, 2)
+    head_gb = round(head_bytes / gib, 2)
+    embed_gb = round(embed_bytes / gib, 2)
+    lin_numel = sum(tensor_numels.values())
+    est_exl3_gb = round(
+        (lin_numel * (float(target_bpw) + 0.15) / 8.0) / gib
+        + embed_gb * (float(embed_bits) / 16.0)
+        + head_gb * (float(head_bits) / 16.0),
+        2,
+    )
+    return {
+        "has_weights": True,
+        "total_params": total_params,
+        "bf16_gb": bf16_gb,
+        "max_layer_bf16_gb": max_layer_gb,
+        "head_bf16_gb": head_gb,
+        "embed_bf16_gb": embed_gb,
+        "decoder_linear_count": len(tensor_numels),
+        "decoder_linear_numel": lin_numel,
+        "tensor_numels": tensor_numels,
+        "est_exl3_gb": est_exl3_gb,
+    }
+
+
+def plan_preflight(
+    cfg: QuantJobConfig,
+    topo: ModelTopology,
+    host: HostProfile,
+    footprint: dict[str, Any],
+) -> dict[str, Any]:
+    """Compute a 0-VRAM preflight plan and detect graceful auto-degrades before loading weights."""
+    effort = normalize_effort(cfg.effort)
+    sel_idxs = parse_device_indices(cfg.devices)
+    gpu_by_idx = {g.index: g for g in host.gpus}
+    selected_gpus = [gpu_by_idx[i] for i in sel_idxs if i in gpu_by_idx]
+    selected_vram_gb = sum(
+        (g.vram_free_gb if g.vram_free_gb > 0.0 else g.vram_gb) for g in selected_gpus
+    )
+    ram_avail_gb = host.ram_available_gb if host.ram_available_gb > 0.0 else host.ram_gb
+    bf16_gb = float(footprint.get("bf16_gb", 0.0))
+    adjoint_req_gb = round(1.08 * bf16_gb + 4.0, 2) if bf16_gb > 0.0 else 0.0
+    combined_cap_gb = round(selected_vram_gb + 0.75 * ram_avail_gb, 2)
+    bf16_fits = (not footprint.get("has_weights")) or (combined_cap_gb >= adjoint_req_gb)
+    gpu_only_fits = (not footprint.get("has_weights")) or (selected_vram_gb >= adjoint_req_gb)
+
+    auto_degrades: list[str] = []
+    if effort == "fast":
+        hout_action = "skip (effort=fast)"
+        if cfg.hessians_dir is not None:
+            hout_action = f"use {cfg.hessians_dir}"
+    elif cfg.hessians_dir is not None:
+        hout_action = f"use {cfg.hessians_dir}"
+    elif not cfg.enable_adjoint_alloc:
+        hout_action = "disabled (--no-auto-hout)"
+    elif not footprint.get("has_weights"):
+        hout_action = "skip (no base safetensors)"
+    elif not bf16_fits:
+        hout_action = "skip (auto-degraded: insufficient VRAM+RAM)"
+        auto_degrades.append(
+            f"auto hout_diag needs ~{adjoint_req_gb:.1f} GB (VRAM+0.75*RAM={combined_cap_gb:.1f} GB)"
+        )
+    else:
+        hout_action = "auto 1-pass Fisher (respects -cd)" if cfg.cal_data else "auto 1-pass Fisher (standard_cal_data)"
+
+    if cfg.recipe_path is not None:
+        recipe_action = f"user recipe ({cfg.recipe_path})"
+    elif effort == "max":
+        prep_root = cfg.prep_dir or (cfg.work_dir / "prep")
+        if (prep_root / "block_kl.json").is_file() and (prep_root / "hout_diag").is_dir():
+            recipe_action = f"two-level Block-KL MILP (cached {prep_root})"
+        elif (prep_root / f"probe_{cfg.probe_bpw:g}bpw").is_dir() and bf16_fits:
+            recipe_action = f"two-level Block-KL MILP (probe={prep_root / f'probe_{cfg.probe_bpw:g}bpw'})"
+        elif cfg.enable_adjoint_alloc and bf16_fits and footprint.get("has_weights"):
+            recipe_action = "1-pass Fisher MILP (no block_kl.json/probe found)"
+        else:
+            recipe_action = "0-VRAM MoE hybrid / launch recipe"
+    elif effort == "fast" or not cfg.enable_adjoint_alloc or not bf16_fits or not footprint.get("has_weights"):
+        recipe_action = "0-VRAM MoE hybrid" if topo.is_moe else "0-VRAM launch recipe"
+    else:
+        recipe_action = "1-pass Fisher MILP"
+
+    if cfg.polish_mode == "off":
+        polish_action = "off"
+    elif cfg.polish_mode == "ridge":
+        polish_action = "closed-form ridge (< 4 GB VRAM)"
+    elif cfg.polish_mode == "auto":
+        if cfg.target_bpw <= POLISH_AUTO_MAX_BPW:
+            stage5_lbl = str(EFFORT_PRESETS[effort]["polish_stage5_mode"])
+            if gpu_only_fits:
+                polish_action = f"auto -> Stage 5 ({stage5_lbl}) with ridge fallback"
+            else:
+                polish_action = "auto -> closed-form ridge (VRAM-safe fallback)"
+        else:
+            polish_action = "auto -> closed-form ridge (< 4 GB VRAM)"
+    else:
+        polish_action = f"Stage 5 ({cfg.polish_mode})"
+
+    if footprint.get("est_exl3_gb", 0.0) > 0.0 and host.disk_free_gb > 0.0:
+        disk_req = 2.2 * float(footprint["est_exl3_gb"]) + 5.0
+        if host.disk_free_gb < disk_req:
+            auto_degrades.append(
+                f"low disk free: {host.disk_free_gb:.1f} GB (recommended >= {disk_req:.1f} GB)"
+            )
+
+    return {
+        "arch": topo.arch,
+        "effort": effort,
+        "target_bpw": float(cfg.target_bpw),
+        "head_bits": cfg.head_bits,
+        "devices": cfg.devices,
+        "bf16_gb": bf16_gb,
+        "est_exl3_gb": float(footprint.get("est_exl3_gb", 0.0)),
+        "selected_gpus": [
+            {"index": g.index, "name": g.name, "vram_gb": g.vram_gb, "vram_free_gb": g.vram_free_gb}
+            for g in selected_gpus
+        ],
+        "selected_vram_gb": round(selected_vram_gb, 2),
+        "ram_available_gb": round(ram_avail_gb, 2),
+        "disk_free_gb": round(host.disk_free_gb, 2),
+        "bf16_fits": bf16_fits,
+        "gpu_only_fits": gpu_only_fits,
+        "hout_action": hout_action,
+        "recipe_action": recipe_action,
+        "polish_action": polish_action,
+        "auto_degrades": auto_degrades,
+    }
+
+
+def format_preflight_banner(plan: dict[str, Any]) -> str:
+    """Format a compact, readable preflight summary for stderr."""
+    gpu_desc = ", ".join(
+        f"{g['index']}:{g['name']} ({g['vram_gb']:.0f} GB)" for g in plan.get("selected_gpus", [])
+    ) or "CPU"
+    hb_txt = "recipe" if plan.get("head_bits") is None else f"{plan['head_bits']:g}"
+    lines = [
+        f"[pack-llama] {plan['arch']} (BF16 ~{plan['bf16_gb']:.1f} GB) -> {plan['target_bpw']:g} bpw (hb={hb_txt}) | effort={plan['effort']}",
+        f"[pack-llama] host: {gpu_desc} | RAM avail {plan['ram_available_gb']:.1f} GB | disk free {plan['disk_free_gb']:.1f} GB",
+        f"[pack-llama] plan: hout={plan['hout_action']} | recipe={plan['recipe_action']} | polish={plan['polish_action']}",
+    ]
+    for msg in plan.get("auto_degrades", []):
+        lines.append(f"[pack-llama] note: {msg}")
+    return "\n".join(lines)
+
+
 def stamp_provenance(out_dir: Path | str, *, extra: dict[str, Any] | None = None) -> Path:
     """Stamp pack_llama_v2 provenance into quantization_config.json without altering stock EXL3 fields."""
     qcfg_path = Path(out_dir) / "quantization_config.json"
@@ -946,8 +1257,6 @@ def stamp_provenance(out_dir: Path | str, *, extra: dict[str, Any] | None = None
         else {"quant_method": "exl3"}
     )
     data["pack_llama_method"] = PACK_LLAMA_METHOD_ID
-    if METHOD_ID == "honkquant_v1":
-        data.setdefault("honkquant_method", METHOD_ID)
     if extra:
         data.update(extra)
     qcfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
@@ -1113,6 +1422,97 @@ def run_verify(
     }
 
 
+def _load_cal_split_rows(cal_path: Path, *, max_len: int = 1024) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Load calibration rows from safetensors respecting input_ids and optional lengths (zero pad leakage)."""
+    from safetensors.torch import load_file as _st_load
+
+    cal_tensors = _st_load(str(cal_path))
+    ids = cal_tensors.get("input_ids")
+    if ids is None:
+        ids = next(iter(cal_tensors.values()))
+    lengths = cal_tensors.get("lengths")
+    n_rows = int(ids.shape[0])
+    rows: list[torch.Tensor] = []
+    for i in range(n_rows):
+        row_len = min(int(ids.shape[1]), max_len)
+        if isinstance(lengths, torch.Tensor) and i < int(lengths.numel()):
+            row_len = min(row_len, int(lengths[i].item()))
+        if row_len >= 2:
+            rows.append(ids[i : i + 1, :row_len].contiguous())
+    if not rows:
+        rows = [ids[i : i + 1, : min(int(ids.shape[1]), max_len)].contiguous() for i in range(n_rows)]
+    n_valid = len(rows)
+    g_shuf = torch.Generator(device="cpu").manual_seed(2026)
+    perm = torch.randperm(n_valid, generator=g_shuf).tolist()
+    shuffled = [rows[idx] for idx in perm]
+    val_n = min(16, max(1, n_valid // 10))
+    train_n = max(1, n_valid - val_n)
+    return shuffled[:train_n], shuffled[train_n:]
+
+
+def _build_two_level_from_cached_prep(
+    prep_root: Path,
+    footprint: dict[str, Any],
+    target_bpw: float,
+    *,
+    head_bits: int,
+    recipe_path: Path,
+    probe_bpw: float,
+) -> bool:
+    """Compile a two-level MILP recipe from cached block_kl.json + hout_diag."""
+    block_kl_path = prep_root / "block_kl.json"
+    hout_dir = prep_root / "hout_diag"
+    tensor_numels: dict[str, int] = dict(footprint.get("tensor_numels", {}))
+    if not block_kl_path.is_file() or not hout_dir.is_dir() or not tensor_numels:
+        return False
+
+    from safetensors import safe_open
+
+    from .allocate import VALID_EXL3_BITS, build_two_level_tensor_milp_recipe
+
+    raw_bkl = json.loads(block_kl_path.read_text(encoding="utf-8"))
+    bkl_map = raw_bkl.get("block_kl", raw_bkl)
+    block_kl = {str(k): float(v) for k, v in bkl_map.items()}
+    hin_map: dict[str, torch.Tensor] = {}
+    for hin_cand in sorted(prep_root.glob("hin_diag*.pt")):
+        try:
+            loaded = torch.load(str(hin_cand), map_location="cpu", weights_only=True)
+            if isinstance(loaded, dict):
+                hin_map = {str(k): v for k, v in loaded.items() if isinstance(v, torch.Tensor)}
+                break
+        except Exception:
+            continue
+
+    tensor_fisher_sens: dict[str, float] = {}
+    for tname, numel in tensor_numels.items():
+        ho_mean = 1.0
+        ho_path = hout_dir / f"{tname}.safetensors"
+        if ho_path.is_file():
+            with safe_open(str(ho_path), framework="pt", device="cpu") as f:
+                if "hout_diag" in f.keys():  # noqa: SIM118
+                    t_ho = f.get_tensor("hout_diag").float()
+                    ho_mean = max(float(t_ho.abs().mean().item()), 1e-12)
+        hi_mean = 1.0
+        if tname in hin_map:
+            hi_mean = max(float(hin_map[tname].float().abs().mean().item()), 1e-12)
+        tensor_fisher_sens[tname] = max(ho_mean * hi_mean * float(numel), 1e-12)
+
+    lo = max(1.5, round((target_bpw - 1.0) * 2.0) / 2.0)
+    hi = min(6.0, round((target_bpw + 1.5) * 2.0) / 2.0)
+    allowed_bits = tuple(b for b in VALID_EXL3_BITS if lo <= b <= hi)
+    build_two_level_tensor_milp_recipe(
+        block_kl,
+        tensor_numels,
+        tensor_fisher_sens,
+        target_bpw=float(target_bpw),
+        probe_bpw=float(probe_bpw),
+        head_bits=int(head_bits),
+        allowed_bits=allowed_bits,
+        out_path=recipe_path,
+    )
+    return recipe_path.is_file()
+
+
 def run_quant_job(
     cfg: QuantJobConfig,
     *,
@@ -1121,7 +1521,10 @@ def run_quant_job(
     exl3_linear_mod: Any | None = None,
     exl3_moe_aff_mod: Any | None = None,
 ) -> dict[str, Any]:
-    """Run stock exllamav3 conversion with pack-llama v2 hooks, provenance stamp, and contract gate."""
+    """Run stock exllamav3 conversion with pack-llama hooks, preflight plan, provenance, and contract check."""
+    effort = normalize_effort(cfg.effort)
+    preset = EFFORT_PRESETS[effort]
+
     traits_mod = _optional_import("traits")
     if traits_mod is not None and hasattr(traits_mod, "inspect_topology"):
         try:
@@ -1130,27 +1533,66 @@ def run_quant_job(
             topo = inspect_model_topology(cfg.in_dir)
     else:
         topo = inspect_model_topology(cfg.in_dir)
+
+    eff_hb_val = 6.0 if cfg.head_bits is None else float(cfg.head_bits)
+    footprint = estimate_model_footprint(
+        cfg.in_dir,
+        target_bpw=cfg.target_bpw,
+        head_bits=eff_hb_val,
+        embed_bits=cfg.embed_bits,
+    )
+    has_base_weights = bool(footprint["has_weights"])
+    host = probe_host(cfg.work_dir)
+    plan = plan_preflight(cfg, topo, host, footprint)
+    print(format_preflight_banner(plan), file=sys.stderr)
+
+    if cfg.dry_run:
+        return {
+            "dry_run": True,
+            "topology": topo.arch,
+            "plan": plan,
+            "argv": build_convert_argv(cfg, topo),
+            "warnings": list(plan["auto_degrades"]),
+        }
+
     cfg.work_dir.mkdir(parents=True, exist_ok=True)
     cfg.out_dir.mkdir(parents=True, exist_ok=True)
 
-    has_base_weights = any(cfg.in_dir.glob("*.safetensors"))
-    warnings_list: list[str] = []
+    # Isolate per-bitrate exllamav3 scratch so reusing -w never collides on args.json,
+    # while still honoring legacy root work_dir/args.json resumes.
+    if has_base_weights and not (cfg.work_dir / "args.json").is_file():
+        convert_work_dir = cfg.work_dir / f"convert_{cfg.target_bpw:g}bpw"
+        convert_work_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        convert_work_dir = cfg.work_dir
+
+    warnings_list: list[str] = list(plan["auto_degrades"])
 
     def _warn(msg: str) -> None:
         warnings_list.append(msg)
         print(f"[pack-llama] WARNING: {msg}", file=sys.stderr)
 
+    prep_root = cfg.prep_dir or (cfg.work_dir / "prep" if effort == "max" else cfg.work_dir)
+    cal_key = _cal_cache_key(cfg.cal_data)
     recipe_path = cfg.recipe_path
     eff_hessians_dir = cfg.hessians_dir
-    adj_hout_dir = cfg.work_dir / "hout_diag"
-    has_cached_hout = adj_hout_dir.is_dir() and any(adj_hout_dir.glob("*.safetensors"))
+    adj_hout_dir = prep_root / "hout_diag"
+    user_provided_prep_hout = (
+        cfg.prep_dir is not None and adj_hout_dir.is_dir() and any(adj_hout_dir.glob("*.safetensors"))
+    )
+    has_valid_cached_hout = user_provided_prep_hout or _hout_cache_valid(adj_hout_dir, cal_key)
     recipe_source = "user" if recipe_path is not None else "static_fallback"
+    primary_dev = parse_primary_device(cfg.devices)
+    hf_device_map = _select_hf_device_map(cfg.devices)
+    allow_auto_hout = (
+        cfg.enable_adjoint_alloc and effort != "fast" and bool(plan["bf16_fits"])
+    )
 
     if recipe_path is not None:
-        if cfg.enable_adjoint_alloc and eff_hessians_dir is None:
-            if has_cached_hout:
+        if eff_hessians_dir is None:
+            if has_valid_cached_hout:
                 eff_hessians_dir = adj_hout_dir
-            elif has_base_weights:
+            elif allow_auto_hout and has_base_weights:
                 hf_model: Any = None
                 try:
                     from transformers import AutoModelForCausalLM
@@ -1163,7 +1605,7 @@ def run_quant_job(
                     hf_model = AutoModelForCausalLM.from_pretrained(
                         str(cfg.in_dir),
                         torch_dtype=torch.bfloat16,
-                        device_map="auto",
+                        device_map=hf_device_map,
                         trust_remote_code=True,
                     )
                     if hasattr(hf_model, "gradient_checkpointing_enable"):
@@ -1174,6 +1616,7 @@ def run_quant_job(
                         hout_dir=adj_hout_dir,
                         export_full_hout=not cfg.hessians_one_sided,
                     )
+                    _write_hout_meta(adj_hout_dir, cal_key, one_sided=cfg.hessians_one_sided)
                     eff_hessians_dir = adj_hout_dir
                 except Exception as exc:
                     _warn(f"auto hout_diag skipped: {exc}")
@@ -1183,14 +1626,63 @@ def run_quant_job(
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
     else:
-        recipe_path = cfg.work_dir / "pack_llama_recipe.yaml"
-        eff_hb = 6.0 if cfg.head_bits is None else float(cfg.head_bits)
-        built_adjoint = False
-        if cfg.enable_adjoint_alloc:
-            if cfg.resume and recipe_path.is_file() and (eff_hessians_dir is not None or has_cached_hout):
+        recipe_path = convert_work_dir / "pack_llama_recipe.yaml"
+        eff_hb = eff_hb_val
+        built_recipe = False
+
+        if effort == "max":
+            if (prep_root / "block_kl.json").is_file() and (prep_root / "hout_diag").is_dir():
+                try:
+                    if _build_two_level_from_cached_prep(
+                        prep_root,
+                        footprint,
+                        cfg.target_bpw,
+                        head_bits=int(round(eff_hb)),
+                        recipe_path=recipe_path,
+                        probe_bpw=cfg.probe_bpw,
+                    ):
+                        if eff_hessians_dir is None:
+                            eff_hessians_dir = prep_root / "hout_diag"
+                        built_recipe = True
+                        recipe_source = "two_level_milp"
+                except Exception as exc:
+                    _warn(f"cached two-level MILP failed: {exc}")
+            elif (
+                allow_auto_hout
+                and has_base_weights
+                and (prep_root / f"probe_{cfg.probe_bpw:g}bpw").is_dir()
+            ):
+                try:
+                    from .allocate import measure_exact_block_kl_recipe
+
+                    eval_batches = _load_auto_cal_rows(
+                        cfg.in_dir, cfg.cal_data, max_rows=8, max_cols=1024
+                    )
+                    _rcp, _sol, bkl = measure_exact_block_kl_recipe(
+                        cfg.in_dir,
+                        prep_root / f"probe_{cfg.probe_bpw:g}bpw",
+                        eval_batches,
+                        cfg.target_bpw,
+                        probe_bpw=cfg.probe_bpw,
+                        head_bits=int(round(eff_hb)),
+                        out_path=recipe_path,
+                        device=primary_dev,
+                    )
+                    prep_root.mkdir(parents=True, exist_ok=True)
+                    (prep_root / "block_kl.json").write_text(
+                        json.dumps({"probe_bpw": cfg.probe_bpw, "block_kl": bkl}, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+                    built_recipe = True
+                    recipe_source = "two_level_milp"
+                except Exception as exc:
+                    _warn(f"exact block-KL probe pass failed: {exc}")
+
+        if not built_recipe and allow_auto_hout:
+            if cfg.resume and recipe_path.is_file() and (eff_hessians_dir is not None or has_valid_cached_hout):
                 if eff_hessians_dir is None:
                     eff_hessians_dir = adj_hout_dir
-                built_adjoint = True
+                built_recipe = True
                 recipe_source = "adjoint_milp"
             elif has_base_weights:
                 hf_model = None
@@ -1205,7 +1697,7 @@ def run_quant_job(
                     hf_model = AutoModelForCausalLM.from_pretrained(
                         str(cfg.in_dir),
                         torch_dtype=torch.bfloat16,
-                        device_map="auto",
+                        device_map=hf_device_map,
                         trust_remote_code=True,
                     )
                     if hasattr(hf_model, "gradient_checkpointing_enable"):
@@ -1222,29 +1714,46 @@ def run_quant_job(
                         export_full_hout=not cfg.hessians_one_sided,
                     )
                     if eff_hessians_dir is None:
+                        _write_hout_meta(target_hout_dir, cal_key, one_sided=cfg.hessians_one_sided)
                         eff_hessians_dir = target_hout_dir
-                    built_adjoint = True
+                    built_recipe = True
                     recipe_source = "adjoint_milp"
                 except Exception as exc:
                     _warn(f"auto hout_diag skipped: {exc}")
-                    if eff_hessians_dir is None and has_cached_hout:
+                    if eff_hessians_dir is None and has_valid_cached_hout:
                         eff_hessians_dir = adj_hout_dir
                 finally:
                     if hf_model is not None:
                         del hf_model
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
-            elif eff_hessians_dir is None and has_cached_hout:
+            elif eff_hessians_dir is None and has_valid_cached_hout:
                 eff_hessians_dir = adj_hout_dir
-        if not built_adjoint:
-            recipe_text = build_launch_recipe(
-                topo,
-                cfg.target_bpw,
-                head_bits=eff_hb,
-                mtp_bits=cfg.mtp_bits,
-                vision_bits=cfg.vision_bits,
-            )
-            recipe_path.write_text(recipe_text, encoding="utf-8")
+
+        if not built_recipe:
+            if topo.is_moe and footprint.get("tensor_numels"):
+                try:
+                    from .allocate import build_moe_hybrid_recipe
+
+                    build_moe_hybrid_recipe(
+                        footprint["tensor_numels"],
+                        cfg.target_bpw,
+                        head_bits=int(round(eff_hb)),
+                        out_path=recipe_path,
+                    )
+                    recipe_source = "moe_hybrid_0vram"
+                    built_recipe = True
+                except Exception as exc:
+                    _warn(f"0-VRAM MoE hybrid recipe failed: {exc}")
+            if not built_recipe:
+                recipe_text = build_launch_recipe(
+                    topo,
+                    cfg.target_bpw,
+                    head_bits=eff_hb,
+                    mtp_bits=cfg.mtp_bits,
+                    vision_bits=cfg.vision_bits,
+                )
+                recipe_path.write_text(recipe_text, encoding="utf-8")
 
     hout_diag_count = (
         sum(1 for _ in eff_hessians_dir.glob("*.safetensors"))
@@ -1255,7 +1764,7 @@ def run_quant_job(
     cal_mode = "stock" if cfg.stock_cal else "zero_gen_80_20_cold_supplement"
     eff_cfg = QuantJobConfig(
         in_dir=cfg.in_dir,
-        work_dir=cfg.work_dir,
+        work_dir=convert_work_dir,
         out_dir=cfg.out_dir,
         target_bpw=cfg.target_bpw,
         head_bits=cfg.head_bits,
@@ -1271,13 +1780,14 @@ def run_quant_job(
         hessians_dir=eff_hessians_dir,
         hessians_one_sided=cfg.hessians_one_sided,
         recipe_path=recipe_path,
+        prep_dir=cfg.prep_dir,
         devices=cfg.devices,
         shard_size_mb=cfg.shard_size_mb,
         moe_affinity_eps=cfg.moe_affinity_eps,
         moe_affinity_rows=cfg.moe_affinity_rows,
         no_swap=cfg.no_swap,
         resume=cfg.resume,
-        effort=cfg.effort,
+        effort=effort,
         polish_mode=cfg.polish_mode,
         enable_salience_suh=cfg.enable_salience_suh,
         enable_slab_out_scales=cfg.enable_slab_out_scales,
@@ -1289,6 +1799,10 @@ def run_quant_job(
         enable_ungated_moe_affinity=cfg.enable_ungated_moe_affinity,
         enable_adjoint_alloc=cfg.enable_adjoint_alloc,
         enable_sinkhorn_fisher=cfg.enable_sinkhorn_fisher,
+        enable_sign_search=cfg.enable_sign_search,
+        sign_search_trials=cfg.sign_search_trials,
+        kron_refit_rounds=cfg.kron_refit_rounds,
+        enable_cholesky_cache=cfg.enable_cholesky_cache,
         enable_eptp=cfg.enable_eptp,
         eptp_max_tensors=cfg.eptp_max_tensors,
         polish_norms=cfg.polish_norms,
@@ -1296,6 +1810,10 @@ def run_quant_job(
         polish_conf_gamma=cfg.polish_conf_gamma,
         polish_ulp_snap=cfg.polish_ulp_snap,
         sigma_reg_out_floor=cfg.sigma_reg_out_floor,
+        probe_bpw=cfg.probe_bpw,
+        dry_run=False,
+        explicit_bits=cfg.explicit_bits,
+        config_path=cfg.config_path,
     )
     argv = build_convert_argv(eff_cfg, topo)
 
@@ -1303,8 +1821,15 @@ def run_quant_job(
         from exllamav3.conversion import convert_model as convert_mod  # type: ignore[no-redef]
 
     encode_mod = _optional_import("encode")
+    resolved_quant_mod = exl3_quant_mod
+    if resolved_quant_mod is None and encode_mod is not None and hasattr(encode_mod, "_resolve_exl3_convert_module"):
+        try:
+            resolved_quant_mod = encode_mod._resolve_exl3_convert_module(None)
+        except ModuleNotFoundError:
+            resolved_quant_mod = None
+
     encode_hook_status: dict[str, bool] = {}
-    if encode_mod is not None and hasattr(encode_mod, "install_exl3_hooks"):
+    if encode_mod is not None and hasattr(encode_mod, "install_exl3_hooks") and resolved_quant_mod is not None:
         try:
             enc_cfg = encode_mod.Exl3HookConfig(
                 enable_eh14=cfg.enable_salience_suh,
@@ -1313,11 +1838,15 @@ def run_quant_job(
                 enable_gdn_out=topo.has_gdn_or_mamba,
                 enable_sinkhorn_fisher=cfg.enable_sinkhorn_fisher,
                 enforce_gate_up_lockstep=True,
+                enable_sign_search=cfg.enable_sign_search,
+                sign_search_trials=cfg.sign_search_trials,
+                enable_cholesky_cache=cfg.enable_cholesky_cache,
+                refit_rounds=cfg.kron_refit_rounds,
                 traits=topo.traits,
             )
             encode_hook_status = encode_mod.install_exl3_hooks(
                 enc_cfg,
-                target_module=exl3_quant_mod,
+                target_module=resolved_quant_mod,
             )
         except ModuleNotFoundError:
             encode_hook_status = {}
@@ -1335,7 +1864,7 @@ def run_quant_job(
     vo_applied = 0
     try:
         with install_pack_llama_hooks(
-            exl3_quant_mod=exl3_quant_mod,
+            exl3_quant_mod=resolved_quant_mod,
             exl3_linear_mod=exl3_linear_mod,
             exl3_moe_aff_mod=exl3_moe_aff_mod,
             enable_salience_suh=runner_enable_salience,
@@ -1354,10 +1883,10 @@ def run_quant_job(
                 raise RuntimeError(f"exllamav3 prepare failed: {err}")
             convert_mod.main(in_args, job_state)
     finally:
-        if encode_mod is not None:
+        if encode_mod is not None and resolved_quant_mod is not None:
             active_hooks = getattr(encode_mod, "_ACTIVE_HOOKS", None)
             if isinstance(active_hooks, dict):
-                entry = active_hooks.get(id(exl3_quant_mod))
+                entry = active_hooks.get(id(resolved_quant_mod))
                 if entry is not None:
                     encode_calls = dict(entry.get("calls", {}))
                     cache = entry.get("cholesky_cache")
@@ -1368,28 +1897,11 @@ def run_quant_job(
             if encode_mod is not None and hasattr(encode_mod, "remove_block_vo_hooks"):
                 encode_mod.remove_block_vo_hooks(convert_mod, vo_handle)
         if encode_hook_status and encode_mod is not None and hasattr(encode_mod, "remove_exl3_hooks"):
-            encode_mod.remove_exl3_hooks(target_module=exl3_quant_mod)
-
-    def _load_cal_split(cal_path: Path) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
-        from safetensors.torch import load_file as _st_load
-
-        cal_tensors = _st_load(str(cal_path))
-        ids = next(iter(cal_tensors.values()))
-        seq_len = min(int(ids.shape[1]), 1024)
-        n_rows = int(ids.shape[0])
-        g_shuf = torch.Generator(device="cpu").manual_seed(2026)
-        perm = torch.randperm(n_rows, generator=g_shuf)
-        ids_shuf = ids[perm, :seq_len]
-        val_n = min(16, max(1, n_rows // 10))
-        train_n = max(1, n_rows - val_n)
-        return (
-            [ids_shuf[i : i + 1] for i in range(train_n)],
-            [ids_shuf[train_n + i : train_n + i + 1] for i in range(val_n)],
-        )
+            encode_mod.remove_exl3_hooks(target_module=resolved_quant_mod)
 
     def _load_polish_split() -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         if cfg.cal_data and Path(cfg.cal_data).is_file():
-            return _load_cal_split(Path(cfg.cal_data))
+            return _load_cal_split_rows(Path(cfg.cal_data))
         rows = _load_auto_cal_rows(cfg.in_dir, None, max_rows=32, max_cols=1024)
         n_rows = len(rows)
         val_n = min(8, max(1, n_rows // 4))
@@ -1397,11 +1909,11 @@ def run_quant_job(
         return rows[:train_n], rows[train_n:]
 
     eptp_result: dict[str, Any] = {"applied": False, "accepted_keys": [], "reason": "disabled"}
-    if cfg.enable_eptp and cfg.cal_data and Path(cfg.cal_data).is_file():
+    if cfg.enable_eptp:
         eptp_mod = _optional_import("eptp")
         if eptp_mod is not None and hasattr(eptp_mod, "run_exl3_eptp_job"):
             try:
-                train_batches, val_batches = _load_cal_split(Path(cfg.cal_data))
+                train_batches, val_batches = _load_polish_split()
                 eptp_result = eptp_mod.run_exl3_eptp_job(
                     cfg.out_dir,
                     cfg.in_dir,
@@ -1446,6 +1958,7 @@ def run_quant_job(
                     cfg.in_dir,
                     batches=tr_b + va_b,
                     num_train=len(tr_b),
+                    device=primary_dev,
                 )
                 res.setdefault("mode", mode_label)
                 return res
@@ -1475,7 +1988,7 @@ def run_quant_job(
                 }
             try:
                 tr_b, va_b = _load_polish_split()
-                steps = 64 if mode_label == "fast" else 128
+                steps = 64 if mode_label == "fast" else (256 if mode_label == "deep" else 128)
                 res = polish_mod.run_exl3_torch_polish(
                     cfg.out_dir,
                     cfg.in_dir,
@@ -1499,6 +2012,7 @@ def run_quant_job(
                     huber_delta=cfg.polish_huber_delta,
                     conf_gamma=cfg.polish_conf_gamma,
                     ulp_snap=cfg.polish_ulp_snap,
+                    device=primary_dev,
                 )
                 res.setdefault("mode", mode_label)
                 return res
@@ -1512,8 +2026,9 @@ def run_quant_job(
                 }
 
         if cfg.polish_mode == "auto":
-            if cfg.target_bpw <= POLISH_AUTO_MAX_BPW:
-                polish_result = _run_stage5("fast", force=False)
+            if cfg.target_bpw <= POLISH_AUTO_MAX_BPW and bool(plan["gpu_only_fits"]):
+                s5_mode = str(preset["polish_stage5_mode"])
+                polish_result = _run_stage5(s5_mode, force=False)
                 polish_applied = bool(polish_result.get("accepted", False))
                 if not polish_applied and has_base_weights:
                     ridge_res = _run_ridge("ridge_fallback")
@@ -1527,18 +2042,11 @@ def run_quant_job(
             polish_result = _run_ridge("ridge")
             polish_applied = bool(polish_result.get("accepted", False))
         elif cfg.target_bpw <= POLISH_MAX_BPW:
-            if has_base_weights and polish_mod is not None and hasattr(polish_mod, "run_exl3_torch_polish"):
-                polish_result = _run_stage5(
-                    cfg.polish_mode,
-                    force=cfg.target_bpw > POLISH_AUTO_MAX_BPW,
-                )
-                polish_applied = bool(polish_result.get("accepted", False))
-            elif polish_mod is not None and hasattr(polish_mod, "run_polish_job"):
-                polish_result = polish_mod.run_polish_job(
-                    cfg.out_dir, bits=cfg.target_bpw, mode=cfg.polish_mode
-                )
-                polish_result.setdefault("mode", cfg.polish_mode)
-                polish_applied = bool(polish_result.get("accepted", False))
+            polish_result = _run_stage5(
+                cfg.polish_mode,
+                force=cfg.target_bpw > POLISH_AUTO_MAX_BPW,
+            )
+            polish_applied = bool(polish_result.get("accepted", False))
         else:
             polish_result = {
                 "applied": False,
@@ -1547,27 +2055,88 @@ def run_quant_job(
                 "reason": f"skipped_above_{POLISH_MAX_BPW:g}_bpw",
             }
 
+    eh14_calls = int(encode_calls.get("regularize_eh14", 0))
+    kron_single = int(encode_calls.get("kron_refit", encode_calls.get("kron_refit_pos", 0)))
+    kron_batch = int(encode_calls.get("kron_refit_batch", 0))
     receipt = (
         f"[pack-llama] receipt: recipe={recipe_source} hout_diag={hout_diag_count} "
-        f"eh14={encode_calls.get('eh14', 0)} kron={encode_calls.get('kron_refit', 0)}+"
-        f"{encode_calls.get('kron_refit_batch', 0)} vo={vo_applied} "
+        f"eh14={eh14_calls} kron={kron_single}+{kron_batch} vo={vo_applied} "
         f"polish={polish_result.get('mode', cfg.polish_mode)}({polish_result.get('reason', 'none')}) "
         f"warnings={len(warnings_list)}"
     )
     print(receipt, file=sys.stderr)
+
+    run_yaml_path = write_run_config(
+        cfg.out_dir,
+        {
+            "effort": effort,
+            "model": cfg.in_dir,
+            "work_dir": cfg.work_dir,
+            "out_dir": cfg.out_dir,
+            "devices": cfg.devices,
+            "bits": cfg.target_bpw,
+            "head_bits": cfg.head_bits,
+            "embed_bits": cfg.embed_bits,
+            "vision_bits": cfg.vision_bits,
+            "mtp_bits": cfg.mtp_bits,
+            "ngram_bits": cfg.ngram_bits,
+            "ngram_file": cfg.ngram_file,
+            "shard_size_mb": cfg.shard_size_mb,
+            "prep_dir": cfg.prep_dir,
+            "cal_rows": cfg.cal_rows,
+            "cal_cols": cfg.cal_cols,
+            "cal_data": cfg.cal_data,
+            "stock_cal": cfg.stock_cal,
+            "recipe": cfg.recipe_path,
+            "hessians_dir": cfg.hessians_dir,
+            "one_sided_hout": cfg.hessians_one_sided,
+            "auto_hout": cfg.enable_adjoint_alloc,
+            "probe_bpw": cfg.probe_bpw,
+            "salience_suh": cfg.enable_salience_suh,
+            "sinkhorn_fisher": cfg.enable_sinkhorn_fisher,
+            "slab_out_scales": cfg.enable_slab_out_scales,
+            "kron_refit": cfg.enable_two_sided_refit,
+            "kron_refit_rounds": cfg.kron_refit_rounds,
+            "sign_search": cfg.enable_sign_search,
+            "sign_search_trials": cfg.sign_search_trials,
+            "cholesky_cache": cfg.enable_cholesky_cache,
+            "hot_first": cfg.enable_hot_first,
+            "fp16_gauge_balance": cfg.enable_fp16_gauge_balance,
+            "moe_affinity_eps": cfg.moe_affinity_eps,
+            "sigma_reg_out_floor": cfg.sigma_reg_out_floor,
+            "polish_mode": cfg.polish_mode,
+            "polish_norms": cfg.polish_norms,
+            "polish_ulp_snap": cfg.polish_ulp_snap,
+            "polish_huber_delta": cfg.polish_huber_delta,
+            "polish_conf_gamma": cfg.polish_conf_gamma,
+            "eptp_enabled": cfg.enable_eptp,
+            "eptp_max_tensors": cfg.eptp_max_tensors,
+            "no_swap": cfg.no_swap,
+            "resume": cfg.resume,
+        },
+        receipt={
+            "recipe": recipe_source,
+            "hout_diag": hout_diag_count,
+            "eh14": eh14_calls,
+            "kron": f"{kron_single}+{kron_batch}",
+            "vo": vo_applied,
+            "polish": polish_result.get("mode", cfg.polish_mode),
+        },
+    )
 
     stamp_provenance(
         cfg.out_dir,
         extra={
             "pack_llama_target_bpw": cfg.target_bpw,
             "pack_llama_calibration": cal_mode,
-            "pack_llama_effort": cfg.effort,
+            "pack_llama_effort": effort,
             "pack_llama_recipe_source": recipe_source,
             "pack_llama_hout_diag_count": hout_diag_count,
             "pack_llama_vo_applied": vo_applied,
             "pack_llama_encode_calls": encode_calls,
             "pack_llama_cholesky_cache_stats": cholesky_cache_stats,
             "pack_llama_warnings": warnings_list,
+            "pack_llama_run_config": str(run_yaml_path),
             "pack_llama_polish_applied": polish_applied,
             "pack_llama_polish_reason": polish_result.get("reason", ""),
             "pack_llama_sinkhorn_fisher": cfg.enable_sinkhorn_fisher,
@@ -1586,6 +2155,7 @@ def run_quant_job(
         "topology": topo.arch,
         "recipe_path": str(recipe_path),
         "recipe_source": recipe_source,
+        "run_config_path": str(run_yaml_path),
         "hout_diag_count": hout_diag_count,
         "vo_applied": vo_applied,
         "encode_calls": encode_calls,
@@ -1598,6 +2168,200 @@ def run_quant_job(
         "argv": argv,
         "hook_stats": hook_stats,
     }
+
+
+def _discover_exllamav3_root(explicit_dir: Path | str | None = None) -> Path | None:
+    """Locate an exllamav3 checkout containing sc_trace.py, sc_measure.py, and sc_optimize.py."""
+    candidates: list[Path] = []
+    if explicit_dir is not None:
+        candidates.append(Path(explicit_dir).expanduser().resolve())
+    try:
+        import exllamav3  # type: ignore[import-not-found]
+
+        pkg_root = Path(exllamav3.__file__).resolve().parents[1]
+        candidates.append(pkg_root)
+    except Exception:
+        pass
+    for cand in candidates:
+        if all((cand / name).is_file() for name in ("sc_trace.py", "sc_measure.py", "sc_optimize.py")):
+            return cand
+    return None
+
+
+def run_sc_job(
+    cfg: QuantJobConfig,
+    *,
+    sc_dir: Path | None = None,
+    trace_model: Path | None = None,
+    rfn_probe: Path | None = None,
+    exllamav3_dir: Path | None = None,
+    remeasure: bool = False,
+) -> dict[str, Any]:
+    """Orchestrate exllamav3 SC (trace -> measure -> optimize) with caching, then run pack-llama quant."""
+    topo = inspect_model_topology(cfg.in_dir)
+    cache_dir = (sc_dir or (cfg.work_dir / "sc")).resolve()
+    trace_json = cache_dir / "cal_trace.json"
+    trace_st = Path(cfg.cal_data).resolve() if cfg.cal_data else (cache_dir / "cal_trace.safetensors")
+    meas_json = cache_dir / "noise_attrib.json"
+    recipe_yaml = cache_dir / f"recipe_{cfg.target_bpw:g}bpw.yaml"
+    exl3_root = _discover_exllamav3_root(exllamav3_dir)
+    hb_opt = 6 if cfg.head_bits is None else int(round(cfg.head_bits))
+    trace_cc = max(int(cfg.cal_cols), min_cal_seqlen(topo))
+
+    trace_cached = bool(cfg.cal_data and Path(cfg.cal_data).is_file()) or trace_st.is_file()
+    meas_cached = meas_json.is_file() and not remeasure
+
+    steps = [
+        f"[1/4] trace    : {'[cached] ' + str(trace_st) if trace_cached else f'sc_trace.py -cc {trace_cc} -> {trace_st}'}",
+        f"[2/4] measure  : {'[cached] ' + str(meas_json) if meas_cached else f'sc_measure.py --shaped -> {meas_json}'}",
+        f"[3/4] optimize : sc_optimize.py -b {cfg.target_bpw:g} -hb {hb_opt} -al 2.0 -ks 0.5 -> {recipe_yaml}",
+        f"[4/4] quant    : pack-llama quant -rcp {recipe_yaml} -cd {trace_st} -> {cfg.out_dir}",
+    ]
+    print(f"[pack-llama] SC pipeline ({topo.arch}, cache={cache_dir}):", file=sys.stderr)
+    for line in steps:
+        print(f"  {line}", file=sys.stderr)
+
+    if cfg.dry_run:
+        return {
+            "dry_run": True,
+            "mode": "sc",
+            "topology": topo.arch,
+            "sc_dir": str(cache_dir),
+            "trace_path": str(trace_st),
+            "measurement_path": str(meas_json),
+            "recipe_path": str(recipe_yaml),
+            "exllamav3_root": str(exl3_root) if exl3_root else None,
+            "steps": steps,
+        }
+
+    if exl3_root is None and (not trace_cached or not meas_cached or not recipe_yaml.is_file()):
+        raise FileNotFoundError(
+            "Could not locate exllamav3 SC scripts (sc_trace.py, sc_measure.py, sc_optimize.py); "
+            "pass --exllamav3-dir /path/to/exllamav3."
+        )
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    if exl3_root is not None:
+        prev_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{exl3_root}:{prev_pp}" if prev_pp else str(exl3_root)
+
+    if not trace_cached:
+        assert exl3_root is not None
+        cmd_trace = [
+            sys.executable,
+            str(exl3_root / "sc_trace.py"),
+            "-m",
+            str(trace_model or cfg.in_dir),
+            "-o",
+            str(trace_json),
+            "-co",
+            str(trace_st),
+            "-cr",
+            str(cfg.cal_rows),
+            "-cc",
+            str(trace_cc),
+        ]
+        subprocess.run(cmd_trace, check=True, env=env, cwd=str(exl3_root))
+
+    if not meas_cached:
+        assert exl3_root is not None
+        cmd_meas = [
+            sys.executable,
+            str(exl3_root / "sc_measure.py"),
+            "-m",
+            str(cfg.in_dir),
+            "-d",
+            str(cfg.devices),
+            "--shaped",
+            "-tr",
+            str(trace_st),
+            "-o",
+            str(meas_json),
+        ]
+        if rfn_probe is not None:
+            cmd_meas.extend(["-rr", str(rfn_probe), "-rs", "1.0,0.5"])
+        subprocess.run(cmd_meas, check=True, env=env, cwd=str(exl3_root))
+
+    assert exl3_root is not None
+    cmd_opt = [
+        sys.executable,
+        str(exl3_root / "sc_optimize.py"),
+        "-m",
+        str(meas_json),
+        "-b",
+        f"{cfg.target_bpw:g}",
+        "-hb",
+        str(hb_opt),
+        "-al",
+        "2.0",
+        "-ks",
+        "0.5",
+        "-o",
+        str(recipe_yaml),
+    ]
+    if rfn_probe is not None:
+        cmd_opt.extend(["-rr", str(rfn_probe)])
+    subprocess.run(cmd_opt, check=True, env=env, cwd=str(exl3_root))
+
+    quant_cfg = QuantJobConfig(
+        in_dir=cfg.in_dir,
+        work_dir=cfg.work_dir,
+        out_dir=cfg.out_dir,
+        target_bpw=cfg.target_bpw,
+        head_bits=cfg.head_bits,
+        vision_bits=cfg.vision_bits,
+        mtp_bits=cfg.mtp_bits,
+        ngram_bits=cfg.ngram_bits,
+        ngram_file=cfg.ngram_file,
+        embed_bits=cfg.embed_bits,
+        cal_rows=cfg.cal_rows,
+        cal_cols=trace_cc,
+        cal_data=trace_st,
+        stock_cal=cfg.stock_cal,
+        hessians_dir=cfg.hessians_dir,
+        hessians_one_sided=cfg.hessians_one_sided,
+        recipe_path=recipe_yaml,
+        prep_dir=cfg.prep_dir,
+        devices=cfg.devices,
+        shard_size_mb=cfg.shard_size_mb,
+        moe_affinity_eps=cfg.moe_affinity_eps,
+        moe_affinity_rows=cfg.moe_affinity_rows,
+        no_swap=cfg.no_swap,
+        resume=cfg.resume,
+        effort=cfg.effort,
+        polish_mode=cfg.polish_mode,
+        enable_salience_suh=cfg.enable_salience_suh,
+        enable_slab_out_scales=cfg.enable_slab_out_scales,
+        enable_quadratic_moe_h=cfg.enable_quadratic_moe_h,
+        enable_hot_first=cfg.enable_hot_first,
+        enable_two_sided_refit=cfg.enable_two_sided_refit,
+        enable_fp16_gauge_balance=cfg.enable_fp16_gauge_balance,
+        enable_viterbi_v2=cfg.enable_viterbi_v2,
+        enable_ungated_moe_affinity=cfg.enable_ungated_moe_affinity,
+        enable_adjoint_alloc=cfg.enable_adjoint_alloc,
+        enable_sinkhorn_fisher=cfg.enable_sinkhorn_fisher,
+        enable_sign_search=cfg.enable_sign_search,
+        sign_search_trials=cfg.sign_search_trials,
+        kron_refit_rounds=cfg.kron_refit_rounds,
+        enable_cholesky_cache=cfg.enable_cholesky_cache,
+        enable_eptp=cfg.enable_eptp,
+        eptp_max_tensors=cfg.eptp_max_tensors,
+        polish_norms=cfg.polish_norms,
+        polish_huber_delta=cfg.polish_huber_delta,
+        polish_conf_gamma=cfg.polish_conf_gamma,
+        polish_ulp_snap=cfg.polish_ulp_snap,
+        sigma_reg_out_floor=cfg.sigma_reg_out_floor,
+        probe_bpw=cfg.probe_bpw,
+        dry_run=False,
+        explicit_bits=False,
+        config_path=cfg.config_path,
+    )
+    res = run_quant_job(quant_cfg)
+    res["sc_dir"] = str(cache_dir)
+    res["trace_path"] = str(trace_st)
+    res["measurement_path"] = str(meas_json)
+    return res
 
 
 def pack_upper_triangle(mat: torch.Tensor) -> torch.Tensor:

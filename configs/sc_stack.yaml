@@ -1,0 +1,29 @@
+# Stack pack-llama on top of an existing stock exllamav3 SC recipe and trace
+# Preserves head_bits and per-tensor bitrates from your SC YAML recipe.
+# Usage:
+#   pack-llama quant --config configs/sc_stack.yaml -i /path/to/model -w ./work -o ./out/model-sc -rcp sc.yaml -cd cal_trace.safetensors -d 0
+schema_version: 1
+effort: standard
+head_bits: null
+embed_bits: 16
+cal:
+  rows: 250
+  cols: 2048
+alloc:
+  one_sided_hout: true
+  auto_hout: true
+encode:
+  salience_suh: true
+  sinkhorn_fisher: true
+  slab_out_scales: true
+  kron_refit: true
+  kron_refit_rounds: 2
+  sign_search: true
+  sign_search_trials: 6
+  cholesky_cache: true
+  hot_first: true
+  fp16_gauge_balance: true
+polish:
+  mode: auto
+  norms: true
+  ulp_snap: true

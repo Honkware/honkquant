@@ -5,9 +5,10 @@ build-backend = "hatchling.build"
 [project]
 name = "pack-llama"
 version = "2.1.0"
-description = "Stock-compatible EXL3 quantization with Fisher MILP bit allocation, Kronecker refit, B-CDMP polish, and verification"
+description = "Stock-compatible EXL3 quantization with Fisher MILP bit allocation, Kronecker refit, scale polish, and verification"
+readme = "README.md"
 license = { text = "MIT" }
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
     "huggingface-hub>=0.32",
     "numpy>=2.0",
@@ -18,6 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+adjoint = ["transformers>=4.45"]
 xet = ["hf-xet>=1.1"]
 dev = ["pytest>=8.3", "ruff>=0.8"]
 

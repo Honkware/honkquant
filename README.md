@@ -4,10 +4,10 @@
 
 ## What it changes
 
-- **Bit allocation**: measures block-level KL and `H_in * W^2 * H_out` Fisher sensitivity across decoder linears, then solves a discrete HiGHS MILP under the target bitrate with SwiGLU `K_gate == K_up` lockstep.
-- **Encoder hooks**: applies pre-Hadamard Sinkhorn-Fisher `(e/h)^1/4` channel scaling, trait-gated diagonal `V <-> O` whitening, `H_out`-weighted Kronecker scale refit, and FP16 gauge balancing during `convert.py`.
-- **Post-quant polish**: tunes `suh`/`svh` and RMSNorm scales against the BF16 teacher using softcap-aware skewed forward KL (log-Huber + confidence weighting) and gradient-guided FP16 ULP snapping, gated strictly on held-out validation KL.
-- **Stock contract check**: verifies `mul1` codebook layout, fused-kernel lockstep, and shard integrity before publishing.
+- **Bit allocation**: measures block-level KL and `H_in * W^2 * H_out` Fisher sensitivity across decoder linears, then solves a discrete HiGHS MILP under the target bitrate with SwiGLU `K_gate == K_up` lockstep and uniform MoE expert coupling.
+- **Encoder hooks**: applies pre-Hadamard Sinkhorn-Fisher `(e/h)^1/4` channel scaling, low-kurtosis sign search, trait-gated diagonal `V <-> O` whitening, `H_out`-weighted Kronecker scale refit, and FP16 gauge balancing during `convert.py`.
+- **Post-quant polish**: runs softcap-aware skewed-FKL scale polish at `<= 3.0 bpw` and `< 4 GB` closed-form block ridge `svh` polish at `> 3.0 bpw`, strictly gated on held-out validation loss.
+- **Preflight & contract check**: checks GPU VRAM + RAM from safetensors headers before loading weights, writes a reproducible `pack_llama_run.yaml`, prints a 1-line hook receipt, and verifies `mul1` shard integrity.
 
 ## Muse-Glimmer-1.5-30B
 
@@ -18,26 +18,32 @@
 | 3.5 | 11.5 GiB | 0.0187 vs 0.0230 (-18.8%) | 0.0409 vs 0.0483 (-15.2%) |
 | 4.0 | 13.0 GiB | 0.0103 vs 0.0122 (-15.3%) | 0.0233 vs 0.0265 (-11.9%) |
 
-Stock baselines use unmodified `exllamav3 1.7.5` (`-hb 6 -cr 250 --out_scales auto -cb mul1`). `wiki2`: `32x2048` vs BF16 (PPL `6.56`); `self-gen`: `qbench_prompts.py` BF16 trace (`14` rows, `25,204` output tokens, general + literature + tools, PPL `1.59`). Calibrated with `standard_cal_data` + `FineWeb-Edu` held-out gates.
+Stock baselines use unmodified `exllamav3 1.7.5` (`-hb 6 -cr 250 --out_scales auto -cb mul1`). `wiki2`: `32x2048` vs BF16 (PPL `6.56`); `self-gen`: `qbench_prompts.py` BF16 trace (`14` rows, `25,204` output tokens, general + literature + tools, PPL `1.59`).
 
-## Usage
+## Quickstart
 
 ```bash
-pip install -e .
+pip install -e ".[adjoint]"
 ```
 
 ```bash
-# Drop-in standalone (auto hout_diag + MILP recipe + auto polish + feature receipt)
+# Default standalone quant (auto hout_diag + Fisher MILP + auto polish)
 pack-llama quant -i /path/to/model -w ./work -o ./out/model-3.5bpw -b 3.5 -d 0
 
-# Stack cleanly on an existing SC recipe and trace (preserves recipe head_bits)
-pack-llama quant -i /path/to/model -w ./work -o ./out/model-sc -rcp sc.yaml -cd sc_trace.safetensors -d 0
+# Preview the preflight plan without touching the GPU
+pack-llama quant -i /path/to/model -w ./work -o ./out/model-3.5bpw -b 3.5 -d 0 --dry-run
 
-# Optional overrides: --no-auto-hout, --polish off|ridge|fast|full|deep, -hb 6
-pack-llama doctor
-pack-llama polish --out-dir ./out/model-3.0bpw --bits 3.0 --mode fast
-pack-llama eval ./out/model-3.5bpw --base-config /path/to/model/config.json
+# Stack on an existing stock exllamav3 SC recipe and trace (preserves recipe head_bits)
+pack-llama quant -i /path/to/model -w ./work -o ./out/model-sc -rcp sc.yaml -cd cal_trace.safetensors -d 0
+
+# Full SC from scratch (caches trace + sensitivity in ./work/sc/ across bitrates)
+pack-llama sc -i /path/to/model -w ./work -o ./out/model-sc-3.5bpw -b 3.5 -d 0
+
+# Reproducible Glimmer max profile
+pack-llama quant --config configs/glimmer_max.yaml -i /path/to/model -w ./work -o ./out/glimmer-3.5bpw -b 3.5 -d 0
 ```
+
+See [GUIDE.md](GUIDE.md) for `--effort` profiles, hardware sizing, polishing existing stock quants, and reading the feature receipt. Presets live in [configs/](configs/).
 
 ## Tests
 

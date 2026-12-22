@@ -680,7 +680,7 @@ def test_dropin_cli_aliases_and_recipe_target_bpw(tmp_path: Path, monkeypatch) -
     assert args.hessians == "h_dir"
     assert args.devices == "0,1"
     assert args.resume is True
-    assert args.polish == "auto"
+    assert args.polish is None
     assert args.no_auto_hout is False
 
     # Missing both -b and -rcp returns exit code 2.

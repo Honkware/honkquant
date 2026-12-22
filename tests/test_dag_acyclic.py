@@ -12,6 +12,7 @@ MODULE_TIERS: dict[str, int] = {
     "specs": 0,
     "cuda_patch": 0,
     "calibrate": 0,
+    "config": 0,
     # Tier 1
     "traits": 1,
     "pool": 1,
@@ -23,13 +24,12 @@ MODULE_TIERS: dict[str, int] = {
     # Tier 3
     "allocate": 3,
     "polish": 3,
-    "draft": 3,
+    "eptp": 3,
     # Tier 4
     "runner": 4,
     "verify": 4,
     # Tier 5
     "publish": 5,
-    "qbench": 5,
     # Tier 6
     "cli": 6,
     "__init__": 6,

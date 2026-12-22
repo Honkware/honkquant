@@ -1,0 +1,30 @@
+# Muse-Glimmer-1.5-30B max quality preset (two-level Block-KL + full hooks + auto polish)
+# Usage:
+#   pack-llama quant --config configs/glimmer_max.yaml -i /path/to/model -w ./work -o ./out/glimmer-3.5bpw -b 3.5 -d 0
+# Reuse the same -w across 2.5 / 3.0 / 3.5 / 4.0 bpw to share cached prep/hout_diag and block_kl.json.
+schema_version: 1
+effort: max
+head_bits: 6
+embed_bits: 16
+cal:
+  rows: 250
+  cols: 2048
+alloc:
+  one_sided_hout: true
+  auto_hout: true
+  probe_bpw: 2.5
+encode:
+  salience_suh: true
+  sinkhorn_fisher: true
+  slab_out_scales: true
+  kron_refit: true
+  kron_refit_rounds: 3
+  sign_search: true
+  sign_search_trials: 8
+  cholesky_cache: true
+  hot_first: true
+  fp16_gauge_balance: true
+polish:
+  mode: auto
+  norms: true
+  ulp_snap: true

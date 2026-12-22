@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 MethodTag = Literal["pack_llama_v2", "honkquant_v1"]
 AllocMode = Literal["auto", "sc", "flat"]
-PolishMode = Literal["off", "fast", "full", "deep"]
+PolishMode = Literal["auto", "off", "ridge", "fast", "full", "deep"]
 
 
 class ArchTrait(IntFlag):
@@ -52,6 +52,7 @@ class GpuInfo:
     pci_bdf: str = ""
     peer_mask: int = 0
     tile_tps: float = 1.0
+    vram_free_gb: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +62,7 @@ class HostProfile:
     shm_free_gb: float
     disk_free_gb: float
     has_xet: bool = False
+    ram_available_gb: float = 0.0
 
     @property
     def gpu_count(self) -> int:

@@ -1455,6 +1455,7 @@ def install_exl3_hooks(
                     active_cfg.enable_kron_refit
                     and all(k in kwargs for k in ("W_tgt", "Q", "H_in", "su", "sv"))
                 ):
+                    entry["calls"]["kron_refit"] = entry["calls"].get("kron_refit", 0) + 1
                     return refit_scales_kronecker_fp16(
                         kwargs["W_tgt"],
                         kwargs["Q"],
@@ -1499,6 +1500,7 @@ def install_exl3_hooks(
                     )
                     if kron_res is not None:
                         entry["calls"]["kron_refit_pos"] = entry["calls"].get("kron_refit_pos", 0) + 1
+                        entry["calls"]["kron_refit"] = entry["calls"].get("kron_refit", 0) + 1
                         return kron_res
                 return orig_refit(*args, **kwargs)
 

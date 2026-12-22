@@ -1422,8 +1422,9 @@ def run_exl3_torch_polish(
     ulp_snap_use_ema: bool = True,
     output_multiplier: float | None = None,
     final_logit_softcapping: float | None = None,
+    device: str | torch.device | None = None,
 ) -> dict[str, Any]:
-    """Differentiable PyTorch-autograd Stage 5 B-CDMP Skewed-FKL polish for stock EXL3 checkpoints.
+    """Differentiable PyTorch-autograd skewed-FKL scale polish for stock EXL3 checkpoints.
 
     Reconstructs exact frozen Hadamard trellis weights via stock exllamav3_ext.reconstruct_had_slice,
     jointly optimizes relative FP16 suh + svh (+ optional RMSNorm weights & biases) with STE FP16 rounding
@@ -1447,14 +1448,23 @@ def run_exl3_torch_polish(
 
     from .contract import patch_tensors_in_place_batched
 
-    dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    dev = (
+        torch.device(device)
+        if device is not None
+        else torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    )
+    load_dt = (
+        torch.bfloat16
+        if (dev.type == "cuda" and torch.cuda.is_bf16_supported())
+        else torch.float16
+    )
     root = Path(out_dir)
     shard_map = load_shard_map(root)
 
-    # Pass 1: Load BF16 teacher, cache pre-lm_head hidden states for train + val, and grab lm_head weight.
+    # Pass 1: Load teacher in BF16 (when supported), cache pre-lm_head hidden states, and grab lm_head weight.
     teacher = AutoModelForCausalLM.from_pretrained(
         str(ref_dir),
-        torch_dtype=torch.float16,
+        torch_dtype=load_dt,
         device_map={"": dev},
         trust_remote_code=True,
     )
@@ -1462,7 +1472,7 @@ def run_exl3_torch_polish(
     cfg_out_mult, cfg_softcap = _extract_logit_scaling(getattr(teacher, "config", None))
     eff_out_mult = cfg_out_mult if output_multiplier is None else float(output_multiplier)
     eff_softcap = cfg_softcap if final_logit_softcapping is None else float(final_logit_softcapping)
-    lm_head_w = teacher.get_output_embeddings().weight.detach().to(device=dev, dtype=torch.float16)
+    lm_head_w = teacher.get_output_embeddings().weight.detach().to(device=dev, dtype=load_dt)
 
     def _get_pre_head(mdl: Any, batch: torch.Tensor) -> torch.Tensor:
         ids = (batch if batch.ndim == 2 else batch.unsqueeze(0)).to(dev)
@@ -1558,6 +1568,8 @@ def run_exl3_torch_polish(
 
     if hasattr(teacher, "gradient_checkpointing_enable"):
         teacher.gradient_checkpointing_enable()
+        if hasattr(teacher, "enable_input_require_grads"):
+            teacher.enable_input_require_grads()
 
     originals = {k: p.detach().clone() for k, p, *_ in trainable}
 
@@ -1802,6 +1814,8 @@ def run_exl3_torch_polish(
             for key, p, *_ in trainable:
                 p.copy_(originals[key])
 
+    teacher = None
+    lm_head_w = None
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -2015,7 +2029,7 @@ def run_exl3_block_ridge_polish(
     num_train: int | None = None,
     ridge_lambda: float = 1e-2,
     max_rel_step: float = 0.05,
-    target_suffixes: tuple[str, ...] = (".o_proj", ".down_proj"),
+    target_suffixes: tuple[str, ...] = (".o_proj", ".out_proj", ".down_proj", ".w2"),
     device: str | torch.device | None = None,
 ) -> dict[str, Any]:
     """Module-streamed closed-form block ridge polish (< 4 GB VRAM) patching svh in-place."""
@@ -2172,6 +2186,7 @@ def run_exl3_block_ridge_polish(
                 q_cfg.stc.begin_deferred_load()
                 q_mod.load(dev if not q_mod.caps.get("prefer_cpu") else "cpu")
                 q_cfg.stc.end_deferred_load()
+                q_params_before = [dict(p) for p in q_params]
                 new_q_states, q_cap = _run_rows(q_mod, q_states, q_params, q_inst, cap_set)
 
                 layer_changed = False
@@ -2185,10 +2200,18 @@ def run_exl3_block_ridge_polish(
                         or len(q_cap.get(key, [])) < len(seqs)
                     ):
                         continue
-                    yr_tr = torch.cat(ref_cap[key][:n_train], dim=0).reshape(-1, svh.numel())
-                    yq_tr = torch.cat(q_cap[key][:n_train], dim=0).reshape(-1, svh.numel())
-                    yr_va = torch.cat(ref_cap[key][n_train:], dim=0).reshape(-1, svh.numel())
-                    yq_va = torch.cat(q_cap[key][n_train:], dim=0).reshape(-1, svh.numel())
+                    yr_tr = torch.cat(
+                        [t.reshape(-1, svh.numel()) for t in ref_cap[key][:n_train]], dim=0
+                    )
+                    yq_tr = torch.cat(
+                        [t.reshape(-1, svh.numel()) for t in q_cap[key][:n_train]], dim=0
+                    )
+                    yr_va = torch.cat(
+                        [t.reshape(-1, svh.numel()) for t in ref_cap[key][n_train:]], dim=0
+                    )
+                    yq_va = torch.cat(
+                        [t.reshape(-1, svh.numel()) for t in q_cap[key][n_train:]], dim=0
+                    )
 
                     new_svh, meta = solve_diagonal_ridge_fp16(
                         yq_tr.to(dev),
@@ -2213,6 +2236,7 @@ def run_exl3_block_ridge_polish(
                     per_tensor.append({"key": key, "accepted": ok, **meta})
 
                 if layer_changed:
+                    q_params = q_params_before
                     new_q_states, _ = _run_rows(q_mod, q_states, q_params, q_inst, None)
                 q_states = new_q_states
                 ref_cap.clear()
