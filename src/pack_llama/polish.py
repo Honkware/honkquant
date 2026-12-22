@@ -6,11 +6,12 @@ import math
 import warnings
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import contextmanager, suppress
+from pathlib import Path
 from typing import Any
 
 import torch
 
-from .contract import VALID_EXL3_BITS
+from .contract import VALID_EXL3_BITS, patch_tensors_in_place_batched
 
 try:
     import exllamav3_ext  # type: ignore[import-not-found]
@@ -2003,6 +2004,259 @@ def run_closed_form_block_ridge_polish(
         "mean_mse_before": mean_before,
         "mean_mse_after": mean_after,
         "per_block": per_block,
+    }
+
+
+def run_exl3_block_ridge_polish(
+    out_dir: Path | str,
+    ref_dir: Path | str,
+    *,
+    batches: Sequence[torch.Tensor],
+    num_train: int | None = None,
+    ridge_lambda: float = 1e-2,
+    max_rel_step: float = 0.05,
+    target_suffixes: tuple[str, ...] = (".o_proj", ".down_proj"),
+    device: str | torch.device | None = None,
+) -> dict[str, Any]:
+    """Module-streamed closed-form block ridge polish (< 4 GB VRAM) patching svh in-place."""
+    import gc
+
+    from exllamav3 import Config, Model  # type: ignore[import-not-found]
+    from exllamav3.modules import Linear  # type: ignore[import-not-found]
+
+    out_path = Path(out_dir)
+    ref_path = Path(ref_dir)
+    seqs = [b.detach().to(dtype=torch.long, device="cpu") for b in batches]
+    if len(seqs) < 2:
+        return {
+            "applied": False,
+            "accepted": False,
+            "accepted_blocks": 0,
+            "rejected_blocks": 0,
+            "total_blocks": 0,
+            "patched_shards": [],
+            "reason": "need at least 2 calibration batches for train/val ridge split",
+        }
+    n_train = (
+        max(1, min(int(num_train), len(seqs) - 1))
+        if num_train is not None
+        else max(1, min(len(seqs) - 1, int(round(len(seqs) * 0.75))))
+    )
+    dev = (
+        torch.device(device)
+        if device is not None
+        else torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    )
+
+    def _clear() -> None:
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def _find_targets(module: Any) -> dict[str, Any]:
+        targets: dict[str, Any] = {}
+        stack = [module]
+        while stack:
+            m = stack.pop()
+            if isinstance(m, Linear):
+                key = str(getattr(m, "key", ""))
+                if any(key.endswith(sfx) for sfx in target_suffixes):
+                    targets[key] = m
+            stack.extend(getattr(m, "modules", []))
+        return targets
+
+    def _run_rows(
+        module: Any,
+        states: list[Any],
+        params_rows: list[dict[str, Any]],
+        instance: Any,
+        capture_keys: set[str] | None,
+    ) -> tuple[list[Any], dict[str, list[torch.Tensor]]]:
+        captured: dict[str, list[torch.Tensor]] = (
+            {k: [] for k in capture_keys} if capture_keys else {}
+        )
+        orig_fwds: list[tuple[Any, Any]] = []
+        if capture_keys:
+            tmap = _find_targets(module)
+            for key in capture_keys:
+                lin = tmap.get(key)
+                if lin is None:
+                    continue
+                orig_fwd = lin.forward
+                orig_fwds.append((lin, orig_fwd))
+
+                def _make_wrap(fn: Any, k_name: str) -> Any:
+                    def _wrap(
+                        x: torch.Tensor,
+                        params: dict[str, Any],
+                        out_dtype: torch.dtype | None = None,
+                    ) -> torch.Tensor:
+                        y = fn(x, params, out_dtype) if out_dtype is not None else fn(x, params)
+                        captured[k_name].append(y.detach().to(torch.float16).cpu())
+                        return y
+
+                    return _wrap
+
+                lin.forward = _make_wrap(orig_fwd, key)
+
+        next_states: list[Any] = []
+        try:
+            for r in range(len(states)):
+                params = params_rows[r]
+                params.setdefault("input_ids", seqs[r])
+                params["layer_instance"] = instance
+                x = module.prepare_for_device(states[r], params)
+                y = module.forward(x, params)
+                if torch.is_tensor(y):
+                    y = y.detach().to("cpu").clone()
+                next_states.append(y)
+                del x
+        finally:
+            for lin, orig_fwd in orig_fwds:
+                lin.forward = orig_fwd
+        return next_states, captured
+
+    shard_map = load_shard_map(out_path)
+    ref_cfg: Any = None
+    q_cfg: Any = None
+    ref_model: Any = None
+    q_model: Any = None
+    ref_states: list[Any] = []
+    q_states: list[Any] = []
+    accepted_updates: dict[str, torch.Tensor] = {}
+    accepted_blocks = 0
+    rejected_blocks = 0
+    before_list: list[float] = []
+    after_list: list[float] = []
+    per_tensor: list[dict[str, Any]] = []
+
+    try:
+        ref_cfg = Config.from_directory(str(ref_path))
+        ref_model = Model.from_config(ref_cfg)
+        q_cfg = Config.from_directory(str(out_path))
+        q_model = Model.from_config(q_cfg)
+
+        ref_steps = ref_model.fwd_modules
+        q_steps = q_model.fwd_modules
+        n_steps = min(len(ref_steps), len(q_steps))
+
+        ref_params: list[dict[str, Any]] = [{} for _ in seqs]
+        q_params: list[dict[str, Any]] = [{} for _ in seqs]
+        ref_states = [
+            ref_model.prepare_inputs(r, p) for r, p in zip(seqs, ref_params, strict=True)
+        ]
+        q_states = [q_model.prepare_inputs(r, p) for r, p in zip(seqs, q_params, strict=True)]
+
+        with torch.inference_mode():
+            for idx in range(n_steps):
+                if idx == n_steps - 1:
+                    break
+                ref_mod, ref_inst, _ = ref_steps[idx]
+                q_mod, q_inst, _ = q_steps[idx]
+
+                ref_targets = _find_targets(ref_mod)
+                q_targets = _find_targets(q_mod)
+                common_keys = sorted(
+                    k for k in ref_targets if k in q_targets and f"{k}.svh" in shard_map
+                )
+                cap_set = set(common_keys) if common_keys else None
+
+                ref_cfg.stc.begin_deferred_load()
+                ref_mod.load(dev if not ref_mod.caps.get("prefer_cpu") else "cpu")
+                ref_cfg.stc.end_deferred_load()
+                ref_states, ref_cap = _run_rows(ref_mod, ref_states, ref_params, ref_inst, cap_set)
+                ref_mod.unload()
+                ref_cfg.stc.close()
+                _clear()
+
+                q_cfg.stc.begin_deferred_load()
+                q_mod.load(dev if not q_mod.caps.get("prefer_cpu") else "cpu")
+                q_cfg.stc.end_deferred_load()
+                new_q_states, q_cap = _run_rows(q_mod, q_states, q_params, q_inst, cap_set)
+
+                layer_changed = False
+                for key in common_keys:
+                    q_lin = q_targets[key]
+                    inner = getattr(q_lin, "inner", q_lin)
+                    svh = getattr(inner, "svh", None)
+                    if (
+                        svh is None
+                        or len(ref_cap.get(key, [])) < len(seqs)
+                        or len(q_cap.get(key, [])) < len(seqs)
+                    ):
+                        continue
+                    yr_tr = torch.cat(ref_cap[key][:n_train], dim=0).reshape(-1, svh.numel())
+                    yq_tr = torch.cat(q_cap[key][:n_train], dim=0).reshape(-1, svh.numel())
+                    yr_va = torch.cat(ref_cap[key][n_train:], dim=0).reshape(-1, svh.numel())
+                    yq_va = torch.cat(q_cap[key][n_train:], dim=0).reshape(-1, svh.numel())
+
+                    new_svh, meta = solve_diagonal_ridge_fp16(
+                        yq_tr.to(dev),
+                        yr_tr.to(dev),
+                        base_scale=svh,
+                        ridge_lambda=ridge_lambda,
+                        max_rel_step=max_rel_step,
+                        eval_y_quant=yq_va.to(dev),
+                        eval_y_ref=yr_va.to(dev),
+                    )
+                    ok = bool(meta["accepted"] > 0.5)
+                    if ok:
+                        accepted_blocks += 1
+                        layer_changed = True
+                        svh_16 = new_svh.detach().to(torch.float16).cpu()
+                        accepted_updates[f"{key}.svh"] = svh_16
+                        svh.copy_(svh_16.to(device=svh.device, dtype=svh.dtype))
+                    else:
+                        rejected_blocks += 1
+                    before_list.append(meta["before_mse"])
+                    after_list.append(meta["after_mse"])
+                    per_tensor.append({"key": key, "accepted": ok, **meta})
+
+                if layer_changed:
+                    new_q_states, _ = _run_rows(q_mod, q_states, q_params, q_inst, None)
+                q_states = new_q_states
+                ref_cap.clear()
+                q_cap.clear()
+                q_mod.unload()
+                q_cfg.stc.close()
+                _clear()
+    finally:
+        for mdl in (ref_model, q_model):
+            if mdl is not None:
+                with suppress(Exception):
+                    mdl.unload()
+        for cfg_obj in (ref_cfg, q_cfg):
+            if cfg_obj is not None and hasattr(cfg_obj, "stc"):
+                with suppress(Exception):
+                    cfg_obj.stc.close()
+        ref_states.clear()
+        q_states.clear()
+        _clear()
+
+    by_shard: dict[str, dict[str, torch.Tensor]] = {}
+    for tkey, tensor in accepted_updates.items():
+        rel = shard_map[tkey]
+        by_shard.setdefault(rel, {})[tkey] = tensor
+
+    header_cache: dict[Path, tuple[dict[str, Any], int]] = {}
+    for rel, updates in by_shard.items():
+        patch_tensors_in_place_batched(out_path / rel, updates, header_cache=header_cache)
+
+    total = accepted_blocks + rejected_blocks
+    return {
+        "applied": bool(accepted_blocks > 0),
+        "accepted": bool(accepted_blocks > 0),
+        "accepted_blocks": accepted_blocks,
+        "rejected_blocks": rejected_blocks,
+        "total_blocks": total,
+        "num_seqs": len(seqs),
+        "num_train": n_train,
+        "num_val": len(seqs) - n_train,
+        "mean_mse_before": sum(before_list) / float(total) if total else 0.0,
+        "mean_mse_after": sum(after_list) / float(total) if total else 0.0,
+        "patched_shards": sorted(by_shard.keys()),
+        "reason": "ridge_improved" if accepted_blocks > 0 else "no_improving_blocks",
+        "per_tensor": per_tensor,
     }
 
 

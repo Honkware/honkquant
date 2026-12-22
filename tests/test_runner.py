@@ -640,3 +640,263 @@ def test_phase3_throughput_helpers_and_eb_shared_wiring() -> None:
         assert captured_calls == [2]
 
 
+def test_dropin_cli_aliases_and_recipe_target_bpw(tmp_path: Path, monkeypatch) -> None:
+    from pack_llama import cli as cli_mod
+    from pack_llama.cli import build_parser
+    from pack_llama.cli import main as cli_main
+
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "quant",
+            "-i",
+            "in_m",
+            "-w",
+            "work_m",
+            "-o",
+            "out_m",
+            "-b",
+            "3.5",
+            "-hb",
+            "5",
+            "-rcp",
+            "sc.yaml",
+            "-cd",
+            "trace.safetensors",
+            "-hess",
+            "h_dir",
+            "-d",
+            "0,1",
+            "-r",
+        ]
+    )
+    assert args.model == "in_m"
+    assert args.work_dir == "work_m"
+    assert args.out_dir == "out_m"
+    assert args.bits == 3.5
+    assert args.head_bits == 5.0
+    assert args.recipe == "sc.yaml"
+    assert args.cal_data == "trace.safetensors"
+    assert args.hessians == "h_dir"
+    assert args.devices == "0,1"
+    assert args.resume is True
+    assert args.polish == "auto"
+    assert args.no_auto_hout is False
+
+    # Missing both -b and -rcp returns exit code 2.
+    assert cli_main(["quant", "-i", "in_m", "-w", "work_m", "-o", "out_m"]) == 2
+
+    # --recipe without --bits reads target_bpw from YAML and preserves head_bits=None.
+    rcp = tmp_path / "sc.yaml"
+    rcp.write_text("target_bpw: 3.75\nhead_bits: 5\n", encoding="utf-8")
+    captured_cfg: dict[str, object] = {}
+
+    def _fake_run(cfg: QuantJobConfig) -> dict[str, object]:
+        captured_cfg["cfg"] = cfg
+        return {"ok": True}
+
+    monkeypatch.setattr(cli_mod, "run_quant_job", _fake_run)
+    rc = cli_main(
+        [
+            "quant",
+            "-i",
+            str(tmp_path),
+            "-w",
+            str(tmp_path / "w"),
+            "-o",
+            str(tmp_path / "o"),
+            "-rcp",
+            str(rcp),
+            "--no-auto-hout",
+        ]
+    )
+    assert rc == 0
+    cfg = captured_cfg["cfg"]
+    assert isinstance(cfg, QuantJobConfig)
+    assert cfg.target_bpw == 3.75
+    assert cfg.head_bits is None
+    assert cfg.enable_adjoint_alloc is False
+    assert cfg.polish_mode == "auto"
+
+
+def test_build_convert_argv_head_bits_rules(tmp_path: Path) -> None:
+    from pack_llama.specs import ModelTopology
+
+    topo = ModelTopology(
+        arch="LlamaForCausalLM",
+        num_layers=2,
+        hidden_size=256,
+        intermediate_size=512,
+        vocab_size=1024,
+        head_dim=64,
+        num_q_heads=4,
+        num_kv_heads=4,
+    )
+    rcp = tmp_path / "sc.yaml"
+    rcp.write_text("target_bpw: 4.0\nhead_bits: 5\n", encoding="utf-8")
+
+    # With recipe and head_bits=None: omit -hb so recipe head_bits is preserved.
+    argv_rcp = build_convert_argv(
+        QuantJobConfig(
+            in_dir=tmp_path,
+            work_dir=tmp_path / "w",
+            out_dir=tmp_path / "o",
+            target_bpw=4.0,
+            recipe_path=rcp,
+            head_bits=None,
+        ),
+        topo,
+    )
+    assert "-rcp" in argv_rcp
+    assert "-hb" not in argv_rcp
+
+    # Without recipe and head_bits=None: default to -hb 6.
+    argv_no_rcp = build_convert_argv(
+        QuantJobConfig(
+            in_dir=tmp_path,
+            work_dir=tmp_path / "w",
+            out_dir=tmp_path / "o",
+            target_bpw=3.5,
+            head_bits=None,
+        ),
+        topo,
+    )
+    assert "-hb" in argv_no_rcp and argv_no_rcp[argv_no_rcp.index("-hb") + 1] == "6"
+
+    # Explicit head_bits always passes -hb.
+    argv_exp = build_convert_argv(
+        QuantJobConfig(
+            in_dir=tmp_path,
+            work_dir=tmp_path / "w",
+            out_dir=tmp_path / "o",
+            target_bpw=4.0,
+            recipe_path=rcp,
+            head_bits=5.0,
+        ),
+        topo,
+    )
+    assert "-hb" in argv_exp and argv_exp[argv_exp.index("-hb") + 1] == "5"
+
+
+def test_pl_refit_scales_preserves_encode_tls_x_max_abs() -> None:
+    from pack_llama import encode as enc_mod
+    from pack_llama.runner import install_pack_llama_hooks
+
+    seen: dict[str, object] = {}
+
+    def _orig_refit(w, q, h, s_u, s_v, *a, **kw):
+        seen["x_max_abs"] = getattr(enc_mod._TLS, "x_max_abs", None)
+        return (q, s_u, s_v, 1.0, 0.9)
+
+    q_mod = SimpleNamespace(refit_scales=_orig_refit)
+    sentinel = torch.ones((16,), dtype=torch.float32) * 3.0
+    enc_mod._TLS.x_max_abs = sentinel
+    try:
+        with install_pack_llama_hooks(
+            exl3_quant_mod=q_mod,
+            exl3_linear_mod=SimpleNamespace(),
+            enable_salience_suh=False,
+            enable_two_sided_refit=False,
+            enable_fp16_gauge_balance=True,
+        ):
+            q_mod.refit_scales(
+                torch.randn((16, 16)),
+                torch.randn((16, 16)),
+                torch.eye(16),
+                torch.ones((16, 1)),
+                torch.ones((1, 16)),
+            )
+        assert seen["x_max_abs"] is sentinel
+    finally:
+        enc_mod._TLS.x_max_abs = None
+
+
+def test_run_quant_job_receipt_and_user_recipe_provenance(tmp_path: Path, capsys) -> None:
+    import argparse
+
+    in_dir = tmp_path / "base"
+    work_dir = tmp_path / "work"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    (in_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["LlamaForCausalLM"],
+                "hidden_size": 128,
+                "num_hidden_layers": 1,
+                "vocab_size": 256,
+            }
+        ),
+        encoding="utf-8",
+    )
+    rcp = tmp_path / "sc.yaml"
+    rcp.write_text("target_bpw: 4.0\nhead_bits: 5\n", encoding="utf-8")
+
+    mock_parser = argparse.ArgumentParser()
+    for flag, dest in (
+        ("-i", "in_dir"),
+        ("-w", "work_dir"),
+        ("-o", "out_dir"),
+        ("-cb", "codebook"),
+        ("-ss", "shard_size"),
+        ("-cr", "cal_rows"),
+        ("-cc", "cal_cols"),
+        ("-d", "devices"),
+        ("-eb", "embed_bits"),
+        ("-b", "bits"),
+        ("-hb", "head_bits"),
+        ("-rcp", "recipe"),
+        ("-hess", "hessians"),
+    ):
+        mock_parser.add_argument(flag, f"--{dest}", dest=dest, default=None)
+    mock_parser.add_argument("--out_scales", default=None)
+    mock_parser.add_argument("-h1", action="store_true")
+
+    def _mock_main(in_args, _state):
+        o_p = Path(in_args.out_dir)
+        o_p.mkdir(parents=True, exist_ok=True)
+        (o_p / "config.json").write_text((in_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
+        (o_p / "quantization_config.json").write_text(
+            json.dumps({"quant_method": "exl3", "format": "mul1", "bits": 4.0, "head_bits": 5}),
+            encoding="utf-8",
+        )
+        save_file(
+            {
+                "model.layers.0.self_attn.q_proj.trellis": torch.zeros((8, 8, 40), dtype=torch.int16),
+                "model.layers.0.self_attn.q_proj.suh": torch.ones((128,), dtype=torch.float16),
+                "model.layers.0.self_attn.q_proj.svh": torch.ones((128,), dtype=torch.float16),
+                "model.layers.0.self_attn.q_proj.mul1": torch.tensor([1], dtype=torch.int32),
+            },
+            str(o_p / "model.safetensors"),
+        )
+
+    summary = run_quant_job(
+        QuantJobConfig(
+            in_dir=in_dir,
+            work_dir=work_dir,
+            out_dir=out_dir,
+            target_bpw=4.0,
+            recipe_path=rcp,
+        ),
+        convert_mod=SimpleNamespace(parser=mock_parser, prepare=lambda a: (a, {}, True, ""), main=_mock_main),
+        exl3_quant_mod=SimpleNamespace(),
+        exl3_linear_mod=SimpleNamespace(),
+    )
+    assert summary["recipe_source"] == "user"
+    assert summary["hout_diag_count"] == 0
+    assert summary["vo_applied"] == 0
+    assert isinstance(summary["encode_calls"], dict)
+    assert isinstance(summary["cholesky_cache_stats"], dict)
+    assert summary["warnings"] == []
+    assert "-hb" not in summary["argv"]
+
+    qcfg = json.loads((out_dir / "quantization_config.json").read_text(encoding="utf-8"))
+    assert qcfg["pack_llama_recipe_source"] == "user"
+    assert qcfg["pack_llama_hout_diag_count"] == 0
+    assert qcfg["pack_llama_vo_applied"] == 0
+    assert "pack_llama_encode_calls" in qcfg
+    assert "pack_llama_warnings" in qcfg
+
+    captured_io = capsys.readouterr()
+    assert captured_io.out == ""
+    assert "[pack-llama] receipt: recipe=user hout_diag=0" in captured_io.err

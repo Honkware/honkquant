@@ -27,10 +27,16 @@ pip install -e .
 ```
 
 ```bash
+# Drop-in standalone (auto hout_diag + MILP recipe + auto polish + feature receipt)
+pack-llama quant -i /path/to/model -w ./work -o ./out/model-3.5bpw -b 3.5 -d 0
+
+# Stack cleanly on an existing SC recipe and trace (preserves recipe head_bits)
+pack-llama quant -i /path/to/model -w ./work -o ./out/model-sc -rcp sc.yaml -cd sc_trace.safetensors -d 0
+
+# Optional overrides: --no-auto-hout, --polish off|ridge|fast|full|deep, -hb 6
 pack-llama doctor
-pack-llama quant --model /path/to/model --work-dir ./work --out-dir ./out/model-4.0bpw --bits 4.0 --devices 0
 pack-llama polish --out-dir ./out/model-3.0bpw --bits 3.0 --mode fast
-pack-llama eval ./out/model-4.0bpw --base-config /path/to/model/config.json
+pack-llama eval ./out/model-3.5bpw --base-config /path/to/model/config.json
 ```
 
 ## Tests

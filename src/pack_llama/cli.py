@@ -33,17 +33,39 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_recipe_target_bpw(recipe_path: str | Path, fallback: float = 4.0) -> float:
+    import yaml
+
+    try:
+        data = yaml.safe_load(Path(recipe_path).read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("target_bpw") is not None:
+            return float(data["target_bpw"])
+    except Exception:
+        pass
+    return float(fallback)
+
+
 def _cmd_quant(args: argparse.Namespace) -> int:
     configure_xet_env()
+    if args.bits is None and args.recipe is None:
+        print("FAIL: provide --bits/-b or --recipe/-rcp", file=sys.stderr)
+        return 2
+    target_bpw = (
+        float(args.bits)
+        if args.bits is not None
+        else _resolve_recipe_target_bpw(args.recipe, fallback=4.0)
+    )
     cfg = QuantJobConfig(
         in_dir=Path(args.model),
         work_dir=Path(args.work_dir),
         out_dir=Path(args.out_dir),
-        target_bpw=args.bits,
+        target_bpw=target_bpw,
         head_bits=args.head_bits,
         vision_bits=args.vision_bits,
         mtp_bits=args.mtp_bits,
         ngram_bits=args.ngram_bits,
+        ngram_file=Path(args.ngram_file) if args.ngram_file else None,
+        embed_bits=int(args.embed_bits),
         cal_rows=args.cal_rows,
         cal_cols=args.cal_cols,
         cal_data=Path(args.cal_data) if args.cal_data else None,
@@ -52,9 +74,10 @@ def _cmd_quant(args: argparse.Namespace) -> int:
         hessians_one_sided=not bool(args.two_sided_hout),
         recipe_path=Path(args.recipe) if args.recipe else None,
         devices=args.devices,
+        shard_size_mb=int(args.shard_size),
         effort=args.effort,
         polish_mode=args.polish,
-        enable_adjoint_alloc=bool(args.adjoint_alloc),
+        enable_adjoint_alloc=not bool(args.no_auto_hout),
         enable_eptp=bool(args.eptp),
         eptp_max_tensors=int(args.eptp_max_tensors),
         polish_ulp_snap=not bool(args.no_ulp_snap),
@@ -163,23 +186,26 @@ def build_parser() -> argparse.ArgumentParser:
         "quant",
         help="Run stock exllamav3 conversion with pack-llama v2 hooks and contract verification",
     )
-    qnt.add_argument("--model", required=True, help="Base model directory")
-    qnt.add_argument("--work-dir", required=True)
-    qnt.add_argument("--out-dir", required=True)
-    qnt.add_argument("--bits", type=float, required=True)
-    qnt.add_argument("--head-bits", type=float, default=8.0)
-    qnt.add_argument("--vision-bits", type=int, default=6)
-    qnt.add_argument("--mtp-bits", type=float, default=3.0)
-    qnt.add_argument("--ngram-bits", type=int, default=None)
-    qnt.add_argument("--cal-rows", type=int, default=250)
-    qnt.add_argument("--cal-cols", type=int, default=2048)
-    qnt.add_argument("--cal-data", default=None)
+    qnt.add_argument("-i", "--model", "--in-dir", dest="model", required=True, help="Base model directory")
+    qnt.add_argument("-w", "--work-dir", dest="work_dir", required=True)
+    qnt.add_argument("-o", "--out-dir", dest="out_dir", required=True)
+    qnt.add_argument("-b", "--bits", dest="bits", type=float, default=None, help="Target bpw (optional when --recipe/-rcp specifies target_bpw)")
+    qnt.add_argument("-hb", "--head-bits", dest="head_bits", type=float, default=None, help="Head bitrate (default: keep recipe head_bits, or 6 without recipe)")
+    qnt.add_argument("-vb", "--vision-bits", dest="vision_bits", type=int, default=6)
+    qnt.add_argument("-mb", "--mtp-bits", dest="mtp_bits", type=float, default=3.0)
+    qnt.add_argument("-ngb", "--ngram-bits", dest="ngram_bits", type=int, default=None)
+    qnt.add_argument("-ngf", "--ngram-file", dest="ngram_file", default=None)
+    qnt.add_argument("-eb", "--embed-bits", dest="embed_bits", type=int, default=16)
+    qnt.add_argument("-ss", "--shard-size", dest="shard_size", type=int, default=8192)
+    qnt.add_argument("-cr", "--cal-rows", dest="cal_rows", type=int, default=250)
+    qnt.add_argument("-cc", "--cal-cols", dest="cal_cols", type=int, default=2048)
+    qnt.add_argument("-cd", "--cal-data", dest="cal_data", default=None)
     qnt.add_argument(
         "--stock-cal",
         action="store_true",
         help="Force pure stock calibration (default: pack-llama Zero-Gen 80/20 + cold-expert supplemental pass)",
     )
-    qnt.add_argument("--hessians", default=None)
+    qnt.add_argument("-hess", "--hessians", dest="hessians", default=None)
     qnt.add_argument(
         "--two-sided-hout",
         action="store_true",
@@ -188,18 +214,23 @@ def build_parser() -> argparse.ArgumentParser:
     qnt.add_argument(
         "--adjoint-alloc",
         action="store_true",
-        help="Run stratified exact-Fisher sensitivity + HiGHS MILP allocation and auto-export hout_diag",
+        help="Explicitly enable stratified exact-Fisher sensitivity + HiGHS MILP allocation and hout_diag export (default: on)",
+    )
+    qnt.add_argument(
+        "--no-auto-hout",
+        action="store_true",
+        help="Disable automatic hout_diag measurement and MILP recipe generation",
     )
     qnt.add_argument("--eptp", action="store_true", help="Enable selective E2E-Proximal Trellis Re-Packing")
     qnt.add_argument("--eptp-max-tensors", type=int, default=48, help="Max tensors for selective EPTP re-packing")
     qnt.add_argument("--no-ulp-snap", action="store_true", help="Disable gradient-guided FP16 ULP snapping after polish")
-    qnt.add_argument("--recipe", default=None)
-    qnt.add_argument("--devices", default="0")
+    qnt.add_argument("-rcp", "--recipe", dest="recipe", default=None)
+    qnt.add_argument("-d", "--devices", dest="devices", default="0")
     qnt.add_argument("--effort", choices=("standard", "high"), default="standard")
-    qnt.add_argument("--polish", choices=("off", "fast", "full", "deep"), default="off")
-    qnt.add_argument("--moe-affinity-eps", type=float, default=0.01)
+    qnt.add_argument("--polish", choices=("auto", "off", "ridge", "fast", "full", "deep"), default="auto")
+    qnt.add_argument("-mae", "--moe-affinity-eps", dest="moe_affinity_eps", type=float, default=0.01)
     qnt.add_argument("--no-swap", action="store_true")
-    qnt.add_argument("--resume", action="store_true")
+    qnt.add_argument("-r", "--resume", dest="resume", action="store_true")
     qnt.set_defaults(fn=_cmd_quant)
 
     pol = sub.add_parser("polish", help="Stage 5: opt-in post-refit scale polish (strictly bpw < 3.5)")
