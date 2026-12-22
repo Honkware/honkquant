@@ -196,7 +196,11 @@ class EXL3SvhAutograd(torch.autograd.Function):
         if use_ext:
             # Native stock LinearEXL3 forward with current FP16 svh.
             with torch.no_grad():
-                y = exl3_linear.forward(x)
+                xc = x.contiguous()
+                try:
+                    y = exl3_linear.forward(xc, {})
+                except TypeError:
+                    y = exl3_linear.forward(xc)
             u_saved = torch.empty(0, device=x.device, dtype=torch.float32)
         else:
             if w_or_trellis.ndim != 2 or w_or_trellis.shape != (k_dim, n_dim):
@@ -314,10 +318,11 @@ def exl3_svh_linear(
 class EXL3BilateralAutograd(torch.autograd.Function):
     """Native compressed-EXL3 forward/backward with trainable suh, svh, and optional bias.
 
-    When exl3_linear exposes FP16 .suh/.svh buffers, forward binds the current FP16 scales
-    temporarily and calls native exl3_linear.forward(x) with zero weight materialization.
-    Backward performs a single reconstruct_had_slice(ones_k, ones_n) per column slice and
-    reuses W_had for dx, dsuh, and dsvh. Falls back cleanly to pure-PyTorch FWHT on CPU.
+    Forward uses the fused FP16 reconstruct_had_slice + hgemm_recon path (no INT8 prefill
+    noise, no mutation of exl3_linear buffers, works for both FP16 suh/svh and packed su/sv).
+    Backward performs a single reconstruct_had_slice(ones_k, ones_n) per column slice with
+    a reused scratch buffer and BF16 Tensor Core matmuls (FP32 accumulation) when supported.
+    Falls back cleanly to pure-PyTorch FWHT on CPU.
     """
 
     @staticmethod
@@ -358,51 +363,34 @@ class EXL3BilateralAutograd(torch.autograd.Function):
         )
 
         if use_ext:
-            orig_suh = getattr(exl3_linear, "suh", None) if exl3_linear is not None else None
-            orig_svh = getattr(exl3_linear, "svh", None) if exl3_linear is not None else None
-            has_fp16_scales = (
-                exl3_linear is not None
-                and isinstance(orig_suh, torch.Tensor)
-                and isinstance(orig_svh, torch.Tensor)
-                and getattr(exl3_linear, "su", None) is None
-                and getattr(exl3_linear, "sv", None) is None
-            )
-            if has_fp16_scales:
-                with torch.no_grad():
-                    orig_suh_bak = orig_suh.detach().clone()
-                    orig_svh_bak = orig_svh.detach().clone()
-                    try:
-                        orig_suh.copy_(suh_f16)
-                        orig_svh.copy_(svh_f16)
-                        y = exl3_linear.forward(x)
-                    finally:
-                        orig_suh.copy_(orig_suh_bak)
-                        orig_svh.copy_(orig_svh_bak)
-            else:
-                # Packed su/sv fallback: single slice-reconstruct pass in FP32 accum -> x.dtype.
-                x_flat = x.detach().to(torch.float32).reshape(-1, k_dim)
-                x_s = x_flat * suh_f16.to(torch.float32)
-                ones_k = torch.ones((k_dim,), dtype=torch.float16, device=x.device)
-                y_flat = torch.empty((x_flat.shape[0], n_dim), dtype=torch.float32, device=x.device)
-                for n_offset in range(0, n_dim, slice_cols):
-                    n_slice = min(slice_cols, n_dim - n_offset)
-                    ones_n = torch.ones((n_slice,), dtype=torch.float16, device=x.device)
-                    w_had = torch.empty((k_dim, n_slice), dtype=torch.float16, device=x.device)
-                    exllamav3_ext.reconstruct_had_slice(
-                        w_had,
-                        w_or_trellis,
-                        ones_k,
-                        ones_n,
-                        eff_k_bits,
-                        mcg,
-                        mul1,
-                        int(n_offset),
-                    )
-                    svh_slice32 = svh_f16[n_offset : n_offset + n_slice].to(torch.float32)
-                    y_flat[:, n_offset : n_offset + n_slice] = (x_s @ w_had.to(torch.float32)) * svh_slice32
-                if bias is not None:
-                    y_flat = y_flat + bias.detach().to(torch.float16).to(torch.float32)
-                y = y_flat.reshape(*x.shape[:-1], n_dim).to(x.dtype)
+            # Exact fused FP16 path matching LinearEXL3.reconstruct_hgemm (no INT8 prefill noise,
+            # no mutation of exl3_linear buffers, works for both FP16 suh/svh and packed su/sv).
+            x_2d = x.detach().to(torch.float16).reshape(-1, k_dim).contiguous()
+            y_2d = torch.empty((x_2d.shape[0], n_dim), dtype=torch.float16, device=x.device)
+            w_buf = torch.empty((k_dim * min(slice_cols, n_dim),), dtype=torch.float16, device=x.device)
+            has_hgemm_recon = hasattr(exllamav3_ext, "hgemm_recon")
+            for n_offset in range(0, n_dim, slice_cols):
+                n_slice = min(slice_cols, n_dim - n_offset)
+                w_slice = w_buf[: k_dim * n_slice].view(k_dim, n_slice)
+                svh_slice = svh_f16[n_offset : n_offset + n_slice].contiguous()
+                exllamav3_ext.reconstruct_had_slice(
+                    w_slice,
+                    w_or_trellis,
+                    suh_f16,
+                    svh_slice,
+                    eff_k_bits,
+                    mcg,
+                    mul1,
+                    int(n_offset),
+                )
+                y_slice = y_2d[:, n_offset : n_offset + n_slice]
+                if has_hgemm_recon:
+                    exllamav3_ext.hgemm_recon(x_2d, w_slice, y_slice)
+                else:
+                    torch.matmul(x_2d, w_slice, out=y_slice)
+            if bias is not None:
+                y_2d = y_2d + bias.detach().to(torch.float16)
+            y = y_2d.reshape(*x.shape[:-1], n_dim).to(x.dtype)
             u_saved = torch.empty(0, device=x.device, dtype=torch.float32)
         else:
             if w_or_trellis.ndim != 2 or w_or_trellis.shape != (k_dim, n_dim):
@@ -451,10 +439,13 @@ class EXL3BilateralAutograd(torch.autograd.Function):
 
         if ctx.use_ext:
             ones_k = torch.ones((k_dim,), dtype=torch.float16, device=x.device)
+            w_buf = torch.empty((k_dim * min(slice_cols, n_dim),), dtype=torch.float16, device=x.device)
+            use_bf16 = torch.cuda.is_bf16_supported()
+            x_s_bf = x_s.to(torch.bfloat16) if use_bf16 else None
             for n_offset in range(0, n_dim, slice_cols):
                 n_slice = min(slice_cols, n_dim - n_offset)
                 ones_n = torch.ones((n_slice,), dtype=torch.float16, device=x.device)
-                w_had = torch.empty((k_dim, n_slice), dtype=torch.float16, device=x.device)
+                w_had = w_buf[: k_dim * n_slice].view(k_dim, n_slice)
                 exllamav3_ext.reconstruct_had_slice(
                     w_had,
                     w_or_trellis,
@@ -465,12 +456,18 @@ class EXL3BilateralAutograd(torch.autograd.Function):
                     bool(ctx.mul1),
                     int(n_offset),
                 )
-                w_had32 = w_had.to(torch.float32)
                 dy_slice = dy_flat[:, n_offset : n_offset + n_slice]
                 dy_s = dy_slice * svh32[n_offset : n_offset + n_slice]
-                u_slice = x_s @ w_had32
-                dsvh[n_offset : n_offset + n_slice] = (dy_slice * u_slice).sum(dim=0)
-                gx_s = gx_s + dy_s @ w_had32.T
+                if use_bf16 and x_s_bf is not None:
+                    w_had_bf = w_had.to(torch.bfloat16)
+                    u_slice = (x_s_bf @ w_had_bf).float()
+                    dsvh[n_offset : n_offset + n_slice] = (dy_slice * u_slice).sum(dim=0)
+                    gx_s.add_((dy_s.to(torch.bfloat16) @ w_had_bf.T).float())
+                else:
+                    w_had32 = w_had.to(torch.float32)
+                    u_slice = x_s @ w_had32
+                    dsvh[n_offset : n_offset + n_slice] = (dy_slice * u_slice).sum(dim=0)
+                    gx_s = gx_s + dy_s @ w_had32.T
         else:
             u_flat = u_saved.reshape(-1, n_dim)
             for n_offset in range(0, n_dim, slice_cols):
