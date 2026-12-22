@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pack-llama"
-version = "2.0.0"
-description = "Stock-compatible EXL3 quantization, optimal bit allocation, Kronecker-CoreQ encoding, and verification"
+version = "2.1.0"
+description = "Stock-compatible EXL3 quantization with Fisher MILP bit allocation, Kronecker refit, B-CDMP polish, and verification"
 license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
