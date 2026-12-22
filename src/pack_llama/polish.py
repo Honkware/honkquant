@@ -260,17 +260,7 @@ class EXL3SvhAutograd(torch.autograd.Function):
 
             dy_slice = dy_flat[:, n_offset : n_offset + n_slice]
             if ctx.use_ext:
-                exllamav3_ext.reconstruct_had_slice(
-                    unpacked,
-                    w_or_trellis,
-                    suh_f16,
-                    svh_slice,
-                    float(ctx.k_bits),
-                    bool(ctx.mcg),
-                    bool(ctx.mul1),
-                    int(n_offset),
-                )
-                dx_flat = dx_flat + dy_slice @ unpacked.to(torch.float32).T
+                # Reconstruct unit-svh slice ONCE and reuse it for both dx and dsvh.
                 ones_slice = torch.ones((n_slice,), dtype=torch.float16, device=x.device)
                 unpacked_unit = torch.empty((k_dim, n_slice), dtype=torch.float16, device=x.device)
                 exllamav3_ext.reconstruct_had_slice(
@@ -283,7 +273,10 @@ class EXL3SvhAutograd(torch.autograd.Function):
                     bool(ctx.mul1),
                     int(n_offset),
                 )
-                u_slice = x_flat @ unpacked_unit.to(torch.float32)
+                w_unit32 = unpacked_unit.to(torch.float32)
+                svh_slice32 = svh_slice.to(torch.float32)
+                dx_flat = dx_flat + (dy_slice * svh_slice32) @ w_unit32.T
+                u_slice = x_flat @ w_unit32
                 dsvh[n_offset : n_offset + n_slice] = (dy_slice * u_slice).sum(dim=0)
             else:
                 w_rot_slice = w_or_trellis[:, n_offset : n_offset + n_slice].to(torch.float32)
@@ -316,6 +309,207 @@ def exl3_svh_linear(
 ) -> torch.Tensor:
     """Apply EXL3SvhAutograd with frozen suh and trainable svh."""
     return EXL3SvhAutograd.apply(x, svh, suh, w_or_trellis, bias, slice_cols, k_bits, exl3_linear)
+
+
+class EXL3BilateralAutograd(torch.autograd.Function):
+    """Native compressed-EXL3 forward/backward with trainable suh, svh, and optional bias.
+
+    When exl3_linear exposes FP16 .suh/.svh buffers, forward binds the current FP16 scales
+    temporarily and calls native exl3_linear.forward(x) with zero weight materialization.
+    Backward performs a single reconstruct_had_slice(ones_k, ones_n) per column slice and
+    reuses W_had for dx, dsuh, and dsvh. Falls back cleanly to pure-PyTorch FWHT on CPU.
+    """
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        x: torch.Tensor,
+        suh: torch.Tensor,
+        svh: torch.Tensor,
+        w_or_trellis: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        slice_cols: int = 2048,
+        k_bits: float = 0.0,
+        exl3_linear: Any = None,
+    ) -> torch.Tensor:
+        k_dim = x.shape[-1]
+        n_dim = svh.shape[0]
+        if k_dim % 128 != 0 or n_dim % 128 != 0:
+            raise ValueError(f"EXL3BilateralAutograd requires K ({k_dim}) and N ({n_dim}) divisible by 128")
+        if slice_cols <= 0 or slice_cols % 128 != 0:
+            raise ValueError(f"slice_cols ({slice_cols}) must be a positive multiple of 128")
+        if suh.ndim != 1 or suh.shape[0] != k_dim:
+            raise ValueError(f"suh must be 1D of length {k_dim}, got {tuple(suh.shape)}")
+        if svh.ndim != 1 or svh.shape[0] != n_dim:
+            raise ValueError(f"svh must be 1D of length {n_dim}, got {tuple(svh.shape)}")
+
+        suh_f16 = suh.detach().contiguous().half()
+        svh_f16 = svh.detach().contiguous().half()
+        eff_k_bits = float(k_bits) if k_bits else (
+            float(w_or_trellis.shape[2]) / 16.0 if w_or_trellis.ndim == 3 else 0.0
+        )
+        mcg = bool(getattr(exl3_linear, "mcg", False)) if exl3_linear is not None else False
+        mul1 = bool(getattr(exl3_linear, "mul1", True)) if exl3_linear is not None else True
+        use_ext = (
+            _HAS_EXLLAMAV3_EXT
+            and w_or_trellis.ndim == 3
+            and w_or_trellis.dtype == torch.int16
+            and x.is_cuda
+        )
+
+        if use_ext:
+            orig_suh = getattr(exl3_linear, "suh", None) if exl3_linear is not None else None
+            orig_svh = getattr(exl3_linear, "svh", None) if exl3_linear is not None else None
+            has_fp16_scales = (
+                exl3_linear is not None
+                and isinstance(orig_suh, torch.Tensor)
+                and isinstance(orig_svh, torch.Tensor)
+                and getattr(exl3_linear, "su", None) is None
+                and getattr(exl3_linear, "sv", None) is None
+            )
+            if has_fp16_scales:
+                with torch.no_grad():
+                    orig_suh_bak = orig_suh.detach().clone()
+                    orig_svh_bak = orig_svh.detach().clone()
+                    try:
+                        orig_suh.copy_(suh_f16)
+                        orig_svh.copy_(svh_f16)
+                        y = exl3_linear.forward(x)
+                    finally:
+                        orig_suh.copy_(orig_suh_bak)
+                        orig_svh.copy_(orig_svh_bak)
+            else:
+                # Packed su/sv fallback: single slice-reconstruct pass in FP32 accum -> x.dtype.
+                x_flat = x.detach().to(torch.float32).reshape(-1, k_dim)
+                x_s = x_flat * suh_f16.to(torch.float32)
+                ones_k = torch.ones((k_dim,), dtype=torch.float16, device=x.device)
+                y_flat = torch.empty((x_flat.shape[0], n_dim), dtype=torch.float32, device=x.device)
+                for n_offset in range(0, n_dim, slice_cols):
+                    n_slice = min(slice_cols, n_dim - n_offset)
+                    ones_n = torch.ones((n_slice,), dtype=torch.float16, device=x.device)
+                    w_had = torch.empty((k_dim, n_slice), dtype=torch.float16, device=x.device)
+                    exllamav3_ext.reconstruct_had_slice(
+                        w_had,
+                        w_or_trellis,
+                        ones_k,
+                        ones_n,
+                        eff_k_bits,
+                        mcg,
+                        mul1,
+                        int(n_offset),
+                    )
+                    svh_slice32 = svh_f16[n_offset : n_offset + n_slice].to(torch.float32)
+                    y_flat[:, n_offset : n_offset + n_slice] = (x_s @ w_had.to(torch.float32)) * svh_slice32
+                if bias is not None:
+                    y_flat = y_flat + bias.detach().to(torch.float16).to(torch.float32)
+                y = y_flat.reshape(*x.shape[:-1], n_dim).to(x.dtype)
+            u_saved = torch.empty(0, device=x.device, dtype=torch.float32)
+        else:
+            if w_or_trellis.ndim != 2 or w_or_trellis.shape != (k_dim, n_dim):
+                raise ValueError(
+                    f"Pure-PyTorch fallback requires 2D w_rot of shape ({k_dim}, {n_dim}), "
+                    f"got {tuple(w_or_trellis.shape)}"
+                )
+            x32 = x.detach().to(torch.float32)
+            x_h = _fwht_128(x32 * suh_f16.to(torch.float32))
+            u_saved = _fwht_128(x_h @ w_or_trellis.detach().to(torch.float32))
+            y = u_saved * svh_f16.to(torch.float32)
+            if bias is not None:
+                y = y + bias.detach().to(torch.float16).to(torch.float32)
+            y = y.to(x.dtype)
+
+        ctx.save_for_backward(x, suh_f16, svh_f16, w_or_trellis, u_saved)
+        ctx.slice_cols = slice_cols
+        ctx.k_bits = eff_k_bits
+        ctx.mcg = mcg
+        ctx.mul1 = mul1
+        ctx.has_bias = bias is not None
+        ctx.bias_dtype = bias.dtype if bias is not None else None
+        ctx.suh_dtype = suh.dtype
+        ctx.svh_dtype = svh.dtype
+        ctx.use_ext = use_ext
+        ctx.k_dim = k_dim
+        ctx.n_dim = n_dim
+        return y
+
+    @staticmethod
+    def backward(ctx: Any, dy: torch.Tensor):  # type: ignore[override]
+        x, suh_f16, svh_f16, w_or_trellis, u_saved = ctx.saved_tensors
+        k_dim: int = ctx.k_dim
+        n_dim: int = ctx.n_dim
+        slice_cols: int = ctx.slice_cols
+
+        orig_x_shape = x.shape
+        x_flat = x.detach().to(torch.float32).reshape(-1, k_dim)
+        dy_flat = dy.detach().to(torch.float32).reshape(-1, n_dim)
+
+        suh32 = suh_f16.to(torch.float32)
+        svh32 = svh_f16.to(torch.float32)
+        x_s = x_flat * suh32
+        gx_s = torch.zeros_like(x_flat)
+        dsvh = torch.zeros((n_dim,), dtype=torch.float32, device=x.device)
+
+        if ctx.use_ext:
+            ones_k = torch.ones((k_dim,), dtype=torch.float16, device=x.device)
+            for n_offset in range(0, n_dim, slice_cols):
+                n_slice = min(slice_cols, n_dim - n_offset)
+                ones_n = torch.ones((n_slice,), dtype=torch.float16, device=x.device)
+                w_had = torch.empty((k_dim, n_slice), dtype=torch.float16, device=x.device)
+                exllamav3_ext.reconstruct_had_slice(
+                    w_had,
+                    w_or_trellis,
+                    ones_k,
+                    ones_n,
+                    float(ctx.k_bits),
+                    bool(ctx.mcg),
+                    bool(ctx.mul1),
+                    int(n_offset),
+                )
+                w_had32 = w_had.to(torch.float32)
+                dy_slice = dy_flat[:, n_offset : n_offset + n_slice]
+                dy_s = dy_slice * svh32[n_offset : n_offset + n_slice]
+                u_slice = x_s @ w_had32
+                dsvh[n_offset : n_offset + n_slice] = (dy_slice * u_slice).sum(dim=0)
+                gx_s = gx_s + dy_s @ w_had32.T
+        else:
+            u_flat = u_saved.reshape(-1, n_dim)
+            for n_offset in range(0, n_dim, slice_cols):
+                n_slice = min(slice_cols, n_dim - n_offset)
+                w_rot_slice = w_or_trellis[:, n_offset : n_offset + n_slice].to(torch.float32)
+                w_had32 = _fwht_128(_fwht_128(w_rot_slice).T).T
+                dy_slice = dy_flat[:, n_offset : n_offset + n_slice]
+                dy_s = dy_slice * svh32[n_offset : n_offset + n_slice]
+                dsvh[n_offset : n_offset + n_slice] = (dy_slice * u_flat[:, n_offset : n_offset + n_slice]).sum(dim=0)
+                gx_s = gx_s + dy_s @ w_had32.T
+
+        dsuh = (gx_s * x_flat).sum(dim=0)
+        dx = (gx_s * suh32).reshape(orig_x_shape).to(x.dtype)
+        dbias = dy_flat.sum(dim=0).to(ctx.bias_dtype) if ctx.has_bias else None
+        return (
+            dx,
+            dsuh.to(ctx.suh_dtype),
+            dsvh.to(ctx.svh_dtype),
+            None,
+            dbias,
+            None,
+            None,
+            None,
+        )
+
+
+def exl3_bilateral_linear(
+    x: torch.Tensor,
+    suh: torch.Tensor,
+    svh: torch.Tensor,
+    w_or_trellis: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    slice_cols: int = 2048,
+    k_bits: float = 0.0,
+    exl3_linear: Any = None,
+) -> torch.Tensor:
+    """Apply EXL3BilateralAutograd with trainable suh, svh, and optional bias."""
+    return EXL3BilateralAutograd.apply(x, suh, svh, w_or_trellis, bias, slice_cols, k_bits, exl3_linear)
 
 
 class _ChunkedSkewedFKLFn(torch.autograd.Function):
@@ -1194,7 +1388,8 @@ def run_exl3_torch_polish(
     anchor_wd: float = 5e-4,
     eval_every: int = 8,
     alpha: float = 0.1,
-    chunk_size: int = 4096,
+    chunk_size: int = 8192,
+    micro_batch_size: int = 1,
     max_p99_regress: float = 0.03,
     shuffle_seed: int = 42,
     force: bool = False,
@@ -1203,6 +1398,7 @@ def run_exl3_torch_polish(
     conf_gamma: float = 0.5,
     damp_eps: float = 1e-4,
     ulp_snap: bool = True,
+    ulp_snap_use_ema: bool = True,
     output_multiplier: float | None = None,
     final_logit_softcapping: float | None = None,
 ) -> dict[str, Any]:
@@ -1213,14 +1409,6 @@ def run_exl3_torch_polish(
     against exact softcap-aware log-Huber confidence-weighted ChunkedSkewedFKL to BF16 teacher hidden states,
     and patches safetensors in-place only if held-out per-token Mean/Med/p99 KLD improves.
     """
-    import gc
-    from pathlib import Path
-
-    from safetensors import safe_open
-    from transformers import AutoModelForCausalLM
-
-    from .contract import patch_tensor_in_place
-
     if mode == "off" or not should_run_polish(bits, force=force):
         return {
             "applied": False,
@@ -1229,6 +1417,14 @@ def run_exl3_torch_polish(
         }
     if not train_batches or not val_batches:
         return {"applied": False, "accepted": False, "reason": "skipped: empty batches"}
+
+    import gc
+    from pathlib import Path
+
+    from safetensors import safe_open
+    from transformers import AutoModelForCausalLM
+
+    from .contract import patch_tensor_in_place
 
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     root = Path(out_dir)
@@ -1403,6 +1599,7 @@ def run_exl3_torch_polish(
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=_lr_lambda)
 
     accum = max(1, int(grad_accum))
+    mbs = max(1, int(micro_batch_size))
     n_train = len(train_batches)
     g_shuf = torch.Generator(device="cpu")
     g_shuf.manual_seed(int(shuffle_seed))
@@ -1410,15 +1607,38 @@ def run_exl3_torch_polish(
     losses: list[float] = []
     val_history: list[dict[str, Any]] = [{"step": 0, **before_kld}]
     batch_cursor = 0
+    ema_start_step = max(0, total_steps - 8)
+    ema_decay = 0.8
+    ema_grads: dict[str, torch.Tensor] = {}
 
-    for step in range(max(1, int(steps))):
+    def _next_micro_batch() -> tuple[torch.Tensor, torch.Tensor]:
+        nonlocal batch_cursor
+        if mbs == 1:
+            idx = train_order[batch_cursor % n_train]
+            batch_cursor += 1
+            return train_batches[idx], teacher_train[idx].to(dev)
+        picked_x: list[torch.Tensor] = []
+        picked_t: list[torch.Tensor] = []
+        target_len: int | None = None
+        for _ in range(mbs):
+            idx = train_order[batch_cursor % n_train]
+            bx = train_batches[idx]
+            bx2 = bx if bx.ndim == 2 else bx.unsqueeze(0)
+            if target_len is None:
+                target_len = int(bx2.shape[-1])
+            elif int(bx2.shape[-1]) != target_len:
+                break
+            batch_cursor += 1
+            picked_x.append(bx2)
+            picked_t.append(teacher_train[idx])
+        return torch.cat(picked_x, dim=0), torch.cat(picked_t, dim=0).to(dev)
+
+    for step in range(total_steps):
         opt.zero_grad(set_to_none=True)
         step_loss = 0.0
         for _ in range(accum):
-            idx = train_order[batch_cursor % n_train]
-            batch_cursor += 1
-            h_s = _get_pre_head(teacher, train_batches[idx])
-            h_t = teacher_train[idx].to(dev)
+            bx, h_t = _next_micro_batch()
+            h_s = _get_pre_head(teacher, bx)
             kl_loss = chunked_skewed_fkl(
                 h_s,
                 h_t,
@@ -1435,16 +1655,38 @@ def run_exl3_torch_polish(
 
         if anchor_wd > 0.0:
             with torch.no_grad():
+                g_list: list[torch.Tensor] = []
+                p_list: list[torch.Tensor] = []
+                o_list: list[torch.Tensor] = []
                 for key, p, *_ in trainable:
                     if p.grad is not None:
-                        p.grad.add_(p.detach() - originals[key], alpha=float(anchor_wd))
+                        g_list.append(p.grad)
+                        p_list.append(p.detach())
+                        o_list.append(originals[key])
+                if g_list:
+                    try:
+                        diffs = torch._foreach_sub(p_list, o_list)
+                        torch._foreach_add_(g_list, diffs, alpha=float(anchor_wd))
+                    except RuntimeError:
+                        for g_t, p_t, o_t in zip(g_list, p_list, o_list, strict=True):
+                            g_t.add_(p_t - o_t, alpha=float(anchor_wd))
+
+        if ulp_snap and ulp_snap_use_ema and step >= ema_start_step:
+            with torch.no_grad():
+                for key, p, _, dt, is_rel, _, _ in trainable:
+                    if is_rel and dt == torch.float16 and p.grad is not None:
+                        g_cur = p.grad.detach().float()
+                        if key in ema_grads:
+                            ema_grads[key].mul_(ema_decay).add_(g_cur, alpha=1.0 - ema_decay)
+                        else:
+                            ema_grads[key] = g_cur.clone()
 
         torch.nn.utils.clip_grad_norm_([p for _, p, *_ in trainable], max_norm=1.0)
         opt.step()
         sched.step()
         losses.append(step_loss)
 
-        if ((step + 1) % max(1, int(eval_every)) == 0) or (step + 1 == int(steps)):
+        if ((step + 1) % max(1, int(eval_every)) == 0) or (step + 1 == total_steps):
             cand_kld = _eval_val_kld()
             ok_cand, _cand_reason = evaluate_polish_rollback(best_kld, cand_kld, max_p99_regress=max_p99_regress)
             val_history.append({"step": step + 1, "train_loss": step_loss, **cand_kld, "ok": ok_cand})
@@ -1463,34 +1705,45 @@ def run_exl3_torch_polish(
         accepted = False
         reason = f"rejected: no held-out mean improvement ({before_kld['mean']:.5g} -> {after_kld['mean']:.5g})"
 
-    # Optional gradient-guided FP16 ULP snapping (zero val leakage: gradients from train_batches[:4]).
+    # Optional gradient-guided FP16 ULP snapping (zero val leakage).
+    # Reuses EMA training gradients when ulp_snap_use_ema=True to skip extra fwd+bwd passes.
     ulp_snap_kept = False
     snapped_export: dict[str, torch.Tensor] = {}
     if accepted and ulp_snap:
-        opt.zero_grad(set_to_none=True)
-        n_snap = min(4, n_train)
-        for s_i in range(n_snap):
-            idx = train_order[s_i]
-            h_s = _get_pre_head(teacher, train_batches[idx])
-            h_t = teacher_train[idx].to(dev)
-            kl_s = chunked_skewed_fkl(
-                h_s,
-                h_t,
-                lm_head_w,
-                alpha=alpha,
-                chunk_size=chunk_size,
-                output_multiplier=eff_out_mult,
-                final_logit_softcapping=eff_softcap,
-                huber_delta=eff_huber_delta,
-                conf_gamma=eff_conf_gamma,
-            )
-            (kl_s / float(n_snap)).backward()
+        snap_grads: dict[str, torch.Tensor] = {}
+        if ulp_snap_use_ema and ema_grads:
+            snap_grads = ema_grads
+        else:
+            opt.zero_grad(set_to_none=True)
+            n_snap = min(4, n_train)
+            for s_i in range(n_snap):
+                idx = train_order[s_i]
+                h_s = _get_pre_head(teacher, train_batches[idx])
+                h_t = teacher_train[idx].to(dev)
+                kl_s = chunked_skewed_fkl(
+                    h_s,
+                    h_t,
+                    lm_head_w,
+                    alpha=alpha,
+                    chunk_size=chunk_size,
+                    output_multiplier=eff_out_mult,
+                    final_logit_softcapping=eff_softcap,
+                    huber_delta=eff_huber_delta,
+                    conf_gamma=eff_conf_gamma,
+                )
+                (kl_s / float(n_snap)).backward()
+            snap_grads = {
+                key: p.grad.detach().float()
+                for key, p, _, dt, is_rel, _, _ in trainable
+                if is_rel and dt == torch.float16 and p.grad is not None
+            }
 
         with torch.no_grad():
             for key, p, export_fn, dt, is_rel, _, base_t in trainable:
-                if is_rel and dt == torch.float16 and p.grad is not None and base_t is not None:
+                g_snap = snap_grads.get(key)
+                if is_rel and dt == torch.float16 and g_snap is not None and base_t is not None:
                     eff = export_fn().detach().float()
-                    g_eff = p.grad.detach().float() * torch.where(base_t.detach().float() >= 0.0, 1.0, -1.0)
+                    g_eff = g_snap * torch.where(base_t.detach().float() >= 0.0, 1.0, -1.0)
                     cand16 = snap_fp16_with_grad(eff, g_eff, midpoint_band=0.5)
                     snapped_export[key] = cand16
                     # Write snapped delta into p temporarily to evaluate exact held-out KLD.

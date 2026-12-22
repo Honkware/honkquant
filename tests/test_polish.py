@@ -10,11 +10,13 @@ import torch.nn.functional as F
 
 from pack_llama.polish import (
     DiagonalFisherTrustRegion,
+    EXL3BilateralAutograd,
     EXL3SvhAutograd,
     _fwht_128,
     apply_roco_projection,
     chunked_skewed_fkl,
     evaluate_polish_rollback,
+    exl3_bilateral_linear,
     exl3_svh_linear,
     should_run_polish,
     validate_reconstruct_slice_args,
@@ -314,3 +316,63 @@ def test_chunked_skewed_fkl_softcap_huber_conf_and_ulp_snap() -> None:
     assert float(snap_fp16_with_grad(x_mid, torch.tensor([1.0]), midpoint_band=0.5)) == float(base_16)
     # Negative grad wants larger value -> snaps up to next_16
     assert float(snap_fp16_with_grad(x_mid, torch.tensor([-1.0]), midpoint_band=0.5)) == float(next_16)
+
+
+def test_exl3_bilateral_autograd_matches_explicit_oracle() -> None:
+    torch.manual_seed(101)
+    k_dim, n_dim = 128, 256
+    x = torch.randn((2, 4, k_dim), dtype=torch.float32, requires_grad=True)
+    # Exact FP16-representable scales so STE matches oracle tightly.
+    suh = (torch.rand((k_dim,)) * 0.5 + 0.75).half().float().requires_grad_(True)
+    svh = (torch.rand((n_dim,)) * 0.5 + 0.75).half().float().requires_grad_(True)
+    w_rot = torch.randn((k_dim, n_dim), dtype=torch.float32) * 0.2
+    bias = torch.zeros((n_dim,), dtype=torch.float32, requires_grad=True)
+
+    y = exl3_bilateral_linear(x, suh, svh, w_rot, bias, slice_cols=128)
+    loss = (y.pow(2).sum()) * 0.5
+    loss.backward()
+
+    dx_got = x.grad.clone()
+    dsuh_got = suh.grad.clone()
+    dsvh_got = svh.grad.clone()
+    dbias_got = bias.grad.clone()
+
+    x_ref = x.detach().clone().requires_grad_(True)
+    suh_ref = suh.detach().clone().requires_grad_(True)
+    svh_ref = svh.detach().clone().requires_grad_(True)
+    bias_ref = bias.detach().clone().requires_grad_(True)
+    y_ref = _fwht_128(_fwht_128(x_ref * suh_ref) @ w_rot) * svh_ref + bias_ref
+    ((y_ref.pow(2).sum()) * 0.5).backward()
+
+    assert float((y.detach() - y_ref.detach()).abs().max().item()) < 1e-4
+    assert float((dx_got - x_ref.grad).abs().max().item()) < 1e-4
+    assert float((dsuh_got - suh_ref.grad).abs().max().item()) < 1e-4
+    assert float((dsvh_got - svh_ref.grad).abs().max().item()) < 1e-4
+    assert float((dbias_got - bias_ref.grad).abs().max().item()) < 1e-4
+
+    # Non-128-aligned slice_cols must be rejected.
+    with pytest.raises(ValueError):
+        EXL3BilateralAutograd.apply(x.detach(), suh.detach(), svh.detach(), w_rot, None, 64, 0.0, None)
+
+
+def test_run_exl3_torch_polish_speedup_defaults() -> None:
+    import inspect
+
+    from pack_llama.polish import run_exl3_torch_polish
+
+    sig = inspect.signature(run_exl3_torch_polish)
+    assert sig.parameters["chunk_size"].default == 8192
+    assert sig.parameters["micro_batch_size"].default == 1
+    assert sig.parameters["ulp_snap_use_ema"].default is True
+    # Gate still skips >= 4.0 even with new defaults.
+    res = run_exl3_torch_polish(
+        "/nonexistent",
+        "/nonexistent",
+        bits=4.0,
+        train_batches=[],
+        val_batches=[],
+        micro_batch_size=2,
+        ulp_snap_use_ema=True,
+    )
+    assert res["applied"] is False
+
