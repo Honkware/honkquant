@@ -465,7 +465,13 @@ class EXL3BilateralAutograd(torch.autograd.Function):
                     w_had_bf = w_had.to(torch.bfloat16)
                     u_slice = (x_s_bf @ w_had_bf).float()
                     dsvh[n_offset : n_offset + n_slice] = (dy_slice * u_slice).sum(dim=0)
-                    gx_s.add_((dy_s.to(torch.bfloat16) @ w_had_bf.T).float())
+                    del u_slice
+                    dy_s_bf = dy_s.to(torch.bfloat16)
+                    n_rows = dy_s_bf.shape[0]
+                    for r0 in range(0, n_rows, 512):
+                        r1 = min(r0 + 512, n_rows)
+                        gx_s[r0:r1].add_((dy_s_bf[r0:r1] @ w_had_bf.T).float())
+                    del dy_s_bf, w_had_bf
                 else:
                     w_had32 = w_had.to(torch.float32)
                     u_slice = x_s @ w_had32
