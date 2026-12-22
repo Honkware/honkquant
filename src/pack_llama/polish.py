@@ -406,7 +406,9 @@ class EXL3BilateralAutograd(torch.autograd.Function):
                 y = y + bias.detach().to(torch.float16).to(torch.float32)
             y = y.to(x.dtype)
 
-        ctx.save_for_backward(x, suh_f16, svh_f16, w_or_trellis, u_saved)
+        # Keep frozen w_or_trellis outside save_for_backward so inference-mode EXL3 trellis buffers work.
+        ctx.save_for_backward(x, suh_f16, svh_f16, u_saved)
+        ctx.w_or_trellis = w_or_trellis
         ctx.slice_cols = slice_cols
         ctx.k_bits = eff_k_bits
         ctx.mcg = mcg
@@ -422,7 +424,8 @@ class EXL3BilateralAutograd(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, dy: torch.Tensor):  # type: ignore[override]
-        x, suh_f16, svh_f16, w_or_trellis, u_saved = ctx.saved_tensors
+        x, suh_f16, svh_f16, u_saved = ctx.saved_tensors
+        w_or_trellis = ctx.w_or_trellis
         k_dim: int = ctx.k_dim
         n_dim: int = ctx.n_dim
         slice_cols: int = ctx.slice_cols
