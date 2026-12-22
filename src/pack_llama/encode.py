@@ -1066,6 +1066,97 @@ def _enforce_gate_up_lockstep(bpw_map: dict[str, float]) -> dict[str, float]:
     return out
 
 
+def _record_su_meta(
+    su_t: torch.Tensor,
+    quant_args: dict[str, Any],
+    *,
+    k_dim: int,
+    n_dim: int,
+) -> None:
+    """Stash per-tensor H_out / out_hessian_diag / x_max_abs keyed by su data_ptr for batched refit."""
+    h_out = quant_args.get("H_out")
+    ho_diag = quant_args.get("out_hessian_diag")
+    x_max = quant_args.get("x_max_abs")
+    if h_out is None and ho_diag is None:
+        return
+    store: dict[int, tuple[Any, Any, Any, int, int]] | None = getattr(_TLS, "su_meta", None)
+    if store is None:
+        store = {}
+        _TLS.su_meta = store
+    ptr = int(su_t.data_ptr())
+    store.pop(ptr, None)
+    store[ptr] = (h_out, ho_diag, x_max, int(k_dim), int(n_dim))
+    while len(store) > 2048:
+        oldest = next(iter(store))
+        store.pop(oldest, None)
+
+
+def _pop_su_meta(su_t: torch.Tensor, k_dim: int, n_dim: int) -> tuple[Any, Any]:
+    """Pop matching (ho, x_max_abs) for su_t if recorded by _wrapped_regularize."""
+    store: dict[int, tuple[Any, Any, Any, int, int]] | None = getattr(_TLS, "su_meta", None)
+    if not store:
+        return None, None
+    rec = store.pop(int(su_t.data_ptr()), None)
+    if rec is None:
+        return None, None
+    h_out, ho_diag, x_max, rec_k, rec_n = rec
+    if rec_k != int(k_dim) or rec_n != int(n_dim):
+        return None, None
+    ho = h_out if h_out is not None else ho_diag
+    return ho, x_max
+
+
+def _try_kron_refit_single(
+    w_t: torch.Tensor,
+    q_t: torch.Tensor,
+    h_t: torch.Tensor,
+    su_t: torch.Tensor,
+    sv_t: torch.Tensor,
+    ho: torch.Tensor,
+    x_max: Any,
+    *,
+    rounds: int,
+    active_cfg: Exl3HookConfig,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, float] | None:
+    """Try multiplicative Kronecker FP16 scale refit on one tensor; return None on skip/no-gain."""
+    if ho.shape[0] != w_t.shape[1] or w_t.numel() * 4 > 1_500_000_000:
+        return None
+    k_dim, n_dim = w_t.shape
+    work_dt = torch.float32 if (q_t.device.type == "cuda" and max(k_dim, n_dim) > 512) else torch.float64
+    su_max_abs: torch.Tensor | None = None
+    if active_cfg.enable_overflow_guard and isinstance(x_max, torch.Tensor) and x_max.numel() == k_dim:
+        xmax_f = x_max.detach().to(device=q_t.device, dtype=work_dt).reshape(k_dim).abs()
+        su_abs = su_t.detach().to(device=q_t.device, dtype=work_dt).reshape(k_dim).abs().clamp(min=1e-12)
+        su_max_abs = ((active_cfg.overflow_limit * 0.995) / xmax_f.clamp(min=1e-12)) / su_abs
+    r_ones = torch.ones((k_dim,), dtype=work_dt, device=q_t.device)
+    c_ones = torch.ones((n_dim,), dtype=work_dt, device=q_t.device)
+    try:
+        r_16, c_16 = refit_scales_kronecker_fp16(
+            w_t, q_t, h_t, ho, r_ones, c_ones, rounds=rounds, su_max_abs=su_max_abs
+        )
+        ho_w = ho.detach().to(device=q_t.device, dtype=work_dt)
+        w_w = w_t.detach().to(device=q_t.device, dtype=work_dt)
+        q_w = q_t.detach().to(device=q_t.device, dtype=work_dt)
+        h_w = h_t.detach().to(device=q_t.device, dtype=work_dt)
+        e_before = _kronecker_loss(w_w, q_w, h_w, ho_w, r_ones, c_ones)
+        r_w = r_16.to(work_dt)
+        c_w = c_16.to(work_dt)
+        e_after = _kronecker_loss(w_w, q_w, h_w, ho_w, r_w, c_w)
+        if e_after <= e_before:
+            den_e = max(_kronecker_loss(w_w, torch.zeros_like(q_w), h_w, ho_w, r_ones, c_ones), 1e-30)
+            q_new = (
+                q_t
+                * r_16.to(device=q_t.device, dtype=q_t.dtype).view(k_dim, 1)
+                * c_16.to(device=q_t.device, dtype=q_t.dtype).view(1, n_dim)
+            )
+            su_new = (su_t.float().reshape(-1) * r_16.to(device=su_t.device, dtype=torch.float32)).to(su_t.dtype).view(su_t.shape)
+            sv_new = (sv_t.float().reshape(-1) * c_16.to(device=sv_t.device, dtype=torch.float32)).to(sv_t.dtype).view(sv_t.shape)
+            return q_new, su_new, sv_new, float(e_before / den_e), float(e_after / den_e)
+    except RuntimeError:
+        return None
+    return None
+
+
 def install_exl3_hooks(
     config: Exl3HookConfig | None = None,
     *,
@@ -1074,7 +1165,8 @@ def install_exl3_hooks(
 ) -> dict[str, bool]:
     """Thread-safely install pack-llama v2 runtime hooks onto stock exllamav3 convert module.
 
-    Hooks `regularize`, `refit_scales`, and `quantize_tiles` when present on `target_module`.
+    Hooks `regularize`, `refit_scales`, `refit_scales_batch`, `quantize_tiles`, and
+    Cholesky/LDL caches when present on `target_module`.
     Idempotent: re-installing updates configuration without double-wrapping original functions.
     """
     cfg = config or Exl3HookConfig()
@@ -1085,7 +1177,15 @@ def install_exl3_hooks(
         entry = _ACTIVE_HOOKS.get(mod_id)
         if entry is None:
             originals: dict[str, Any] = {}
-            for name in ("regularize", "refit_scales", "quantize_tiles", "cholesky_H", "prepare_H", "scaled_ldl"):
+            for name in (
+                "regularize",
+                "refit_scales",
+                "refit_scales_batch",
+                "quantize_tiles",
+                "cholesky_H",
+                "prepare_H",
+                "scaled_ldl",
+            ):
                 if hasattr(mod, name):
                     originals[name] = getattr(mod, name)
             entry = {
@@ -1093,7 +1193,13 @@ def install_exl3_hooks(
                 "originals": originals,
                 "config": cfg,
                 "cholesky_cache": CholeskyCache(),
-                "calls": {"regularize_eh14": 0, "regularize_orig": 0, "refit_kron": 0, "sign_search": 0},
+                "calls": {
+                    "regularize_eh14": 0,
+                    "regularize_orig": 0,
+                    "refit_kron": 0,
+                    "kron_refit_batch": 0,
+                    "sign_search": 0,
+                },
             }
             _ACTIVE_HOOKS[mod_id] = entry
         else:
@@ -1103,6 +1209,7 @@ def install_exl3_hooks(
         hooked: dict[str, bool] = {
             "regularize": False,
             "refit_scales": False,
+            "refit_scales_batch": False,
             "quantize_tiles": False,
             "cholesky_cache": False,
             "cuda_patch_marker": bool(PATCH_MARKER),
@@ -1268,6 +1375,12 @@ def install_exl3_hooks(
                                 print(f"     - sample mse: {mse_scale.item():.6f}")
                             print(f"     - apply_out_scales: {apply_out_scales}")
 
+                        _record_su_meta(
+                            su,
+                            quant_args,
+                            k_dim=weight.shape[0],
+                            n_dim=weight.shape[1],
+                        )
                         entry["calls"]["regularize_eh14"] += 1
                         return apply_out_scales, weight, g_scale, su, sv
 
@@ -1300,6 +1413,21 @@ def install_exl3_hooks(
 
                 entry["calls"]["regularize_orig"] += 1
                 res = orig_regularize(*args, **kwargs)
+                if (
+                    isinstance(res, tuple)
+                    and len(res) >= 4
+                    and isinstance(res[3], torch.Tensor)
+                    and len(args) >= 4
+                    and isinstance(args[0], torch.Tensor)
+                    and isinstance(args[3], dict)
+                    and args[0].ndim == 2
+                ):
+                    _record_su_meta(
+                        res[3],
+                        args[3],
+                        k_dim=args[0].shape[0],
+                        n_dim=args[0].shape[1],
+                    )
                 if (
                     active_cfg.enable_overflow_guard
                     and isinstance(res, tuple)
@@ -1354,46 +1482,93 @@ def install_exl3_hooks(
                     and isinstance(args[2], torch.Tensor)
                     and isinstance(args[3], torch.Tensor)
                     and isinstance(args[4], torch.Tensor)
-                    and ho.shape[0] == args[0].shape[1]
-                    and args[0].numel() * 4 <= 1_500_000_000
                 ):
                     w_t, q_t, h_t, su_t, sv_t = args[0], args[1], args[2], args[3], args[4]
-                    k_dim, n_dim = w_t.shape
+                    _pop_su_meta(su_t, w_t.shape[0], w_t.shape[1])
                     rounds = int(args[5]) if len(args) >= 6 else int(kwargs.get("rounds", active_cfg.refit_rounds))
-                    # Solve multiplicative (r, c) against W_tgt ~ diag(r) Q diag(c)
-                    work_dt = torch.float32 if (q_t.device.type == "cuda" and max(k_dim, n_dim) > 512) else torch.float64
-                    su_max_abs: torch.Tensor | None = None
-                    if active_cfg.enable_overflow_guard and isinstance(x_max_tls, torch.Tensor) and x_max_tls.numel() == k_dim:
-                        xmax_f = x_max_tls.detach().to(device=q_t.device, dtype=work_dt).reshape(k_dim).abs()
-                        su_abs = su_t.detach().to(device=q_t.device, dtype=work_dt).reshape(k_dim).abs().clamp(min=1e-12)
-                        su_max_abs = ((active_cfg.overflow_limit * 0.995) / xmax_f.clamp(min=1e-12)) / su_abs
-                    r_ones = torch.ones((k_dim,), dtype=work_dt, device=q_t.device)
-                    c_ones = torch.ones((n_dim,), dtype=work_dt, device=q_t.device)
-                    try:
-                        r_16, c_16 = refit_scales_kronecker_fp16(
-                            w_t, q_t, h_t, ho, r_ones, c_ones, rounds=rounds, su_max_abs=su_max_abs
-                        )
-                        ho_w = ho.detach().to(device=q_t.device, dtype=work_dt)
-                        w_w = w_t.detach().to(device=q_t.device, dtype=work_dt)
-                        q_w = q_t.detach().to(device=q_t.device, dtype=work_dt)
-                        h_w = h_t.detach().to(device=q_t.device, dtype=work_dt)
-                        e_before = _kronecker_loss(w_w, q_w, h_w, ho_w, r_ones, c_ones)
-                        r_w = r_16.to(work_dt)
-                        c_w = c_16.to(work_dt)
-                        e_after = _kronecker_loss(w_w, q_w, h_w, ho_w, r_w, c_w)
-                        if e_after <= e_before:
-                            den_e = max(_kronecker_loss(w_w, torch.zeros_like(q_w), h_w, ho_w, r_ones, c_ones), 1e-30)
-                            q_new = q_t * r_16.to(device=q_t.device, dtype=q_t.dtype).view(k_dim, 1) * c_16.to(device=q_t.device, dtype=q_t.dtype).view(1, n_dim)
-                            su_new = (su_t.float().reshape(-1) * r_16.to(device=su_t.device, dtype=torch.float32)).to(su_t.dtype).view(su_t.shape)
-                            sv_new = (sv_t.float().reshape(-1) * c_16.to(device=sv_t.device, dtype=torch.float32)).to(sv_t.dtype).view(sv_t.shape)
-                            entry["calls"]["kron_refit_pos"] = entry["calls"].get("kron_refit_pos", 0) + 1
-                            return q_new, su_new, sv_new, float(e_before / den_e), float(e_after / den_e)
-                    except RuntimeError:
-                        pass
+                    kron_res = _try_kron_refit_single(
+                        w_t,
+                        q_t,
+                        h_t,
+                        su_t,
+                        sv_t,
+                        ho,
+                        x_max_tls,
+                        rounds=rounds,
+                        active_cfg=active_cfg,
+                    )
+                    if kron_res is not None:
+                        entry["calls"]["kron_refit_pos"] = entry["calls"].get("kron_refit_pos", 0) + 1
+                        return kron_res
                 return orig_refit(*args, **kwargs)
 
             mod.refit_scales = _wrapped_refit_scales
             hooked["refit_scales"] = True
+
+        if "refit_scales_batch" in originals:
+            orig_refit_batch = originals["refit_scales_batch"]
+
+            def _wrapped_refit_scales_batch(*args: Any, **kwargs: Any) -> Any:
+                active_cfg: Exl3HookConfig = entry["config"]
+                # Stock exllamav3 v1.7.5 signature:
+                # refit_scales_batch(W_list, Q_list, H_list, su_list, sv_list, shared_H, rounds=2, damping=0.0)
+                base_res = orig_refit_batch(*args, **kwargs)
+                if not active_cfg.enable_kron_refit or len(args) < 5:
+                    return base_res
+                w_list, q_list, h_list, su_list, sv_list = args[0], args[1], args[2], args[3], args[4]
+                if not (
+                    isinstance(w_list, list)
+                    and isinstance(q_list, list)
+                    and isinstance(h_list, list)
+                    and isinstance(su_list, list)
+                    and isinstance(sv_list, list)
+                    and len(w_list) > 0
+                ):
+                    return base_res
+                if not (isinstance(base_res, tuple) and len(base_res) == 3):
+                    return base_res
+                shared_H = bool(args[5]) if len(args) >= 6 else bool(kwargs.get("shared_H", False))
+                rounds = int(args[6]) if len(args) >= 7 else int(kwargs.get("rounds", active_cfg.refit_rounds))
+                su_out = list(base_res[0])
+                sv_out = list(base_res[1])
+                err_out = list(base_res[2])
+                replaced = 0
+                for idx in range(len(w_list)):
+                    w_t = w_list[idx]
+                    q_t = q_list[idx]
+                    su_t = su_list[idx]
+                    sv_t = sv_list[idx]
+                    if not all(isinstance(t, torch.Tensor) for t in (w_t, q_t, su_t, sv_t)):
+                        continue
+                    ho_i, x_max_i = _pop_su_meta(su_t, w_t.shape[0], w_t.shape[1])
+                    if not isinstance(ho_i, torch.Tensor):
+                        continue
+                    h_t = h_list[0] if shared_H else h_list[idx]
+                    if not isinstance(h_t, torch.Tensor):
+                        continue
+                    kron_res = _try_kron_refit_single(
+                        w_t,
+                        q_t,
+                        h_t,
+                        su_t,
+                        sv_t,
+                        ho_i,
+                        x_max_i,
+                        rounds=rounds,
+                        active_cfg=active_cfg,
+                    )
+                    if kron_res is not None:
+                        _q_new, su_new, sv_new, _e_bef, e_aft = kron_res
+                        su_out[idx] = su_new
+                        sv_out[idx] = sv_new
+                        err_out[idx] = e_aft
+                        replaced += 1
+                if replaced > 0:
+                    entry["calls"]["kron_refit_batch"] = entry["calls"].get("kron_refit_batch", 0) + replaced
+                return su_out, sv_out, err_out
+
+            mod.refit_scales_batch = _wrapped_refit_scales_batch
+            hooked["refit_scales_batch"] = True
 
         if "quantize_tiles" in originals:
             orig_qt = originals["quantize_tiles"]

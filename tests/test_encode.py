@@ -629,3 +629,95 @@ def test_select_low_kurtosis_hadamard_signs_outlier_finite_and_scaled_ldl_cache(
         assert mock_mod.scaled_ldl is _mock_scaled_ldl
 
 
+def test_refit_scales_batch_hook_per_tensor_meta_and_fallback() -> None:
+    from pack_llama import encode as _enc_mod
+
+    torch.manual_seed(71)
+    k_dim, n_dim = 32, 32
+    w0 = torch.randn((k_dim, n_dim), dtype=torch.float32)
+    q0 = w0 + 0.08 * torch.randn_like(w0)
+    w1 = torch.randn((k_dim, n_dim), dtype=torch.float32)
+    q1 = w1 + 0.08 * torch.randn_like(w1)
+    h_shared = torch.eye(k_dim, dtype=torch.float32)
+    h_d = torch.ones(k_dim, dtype=torch.float32)
+    h_d[0] = 2000.0
+    ho_0 = torch.linspace(0.25, 6.0, n_dim, dtype=torch.float32)
+    x_max_0 = torch.ones(k_dim, dtype=torch.float32) * 10.0
+
+    sentinel_su1 = torch.full((k_dim, 1), 1.25, dtype=torch.float32)
+    sentinel_sv1 = torch.full((1, n_dim), 0.75, dtype=torch.float32)
+
+    def _mock_refit_batch(w_list, q_list, h_list, su_list, sv_list, shared_H=False, rounds=2, damping=0.0):
+        return (
+            [su_list[0].clone(), sentinel_su1.clone()],
+            [sv_list[0].clone(), sentinel_sv1.clone()],
+            [0.99, 0.42],
+        )
+
+    mock_mod = types.SimpleNamespace(
+        had_k=32,
+        had_n=32,
+        codebook_scale=1.24371088,
+        block_rms=lambda x, dim, keepdim=True: torch.sqrt(x.float().square().mean(dim=dim, keepdim=keepdim) + 1e-12),
+        blockwise_preapply_had_r_=lambda x, n: x,
+        blockwise_preapply_had_l_=lambda x, k: x,
+        g_scale_gss=lambda ww, flag, qa, pb=None: (1.0, torch.tensor(0.01)),
+        regularize=lambda *a, **kw: ("orig",),
+        refit_scales_batch=_mock_refit_batch,
+    )
+
+    hooked = install_exl3_hooks(
+        Exl3HookConfig(enable_eh14=True, enable_kron_refit=True, enable_sinkhorn_fisher=True),
+        target_module=mock_mod,
+    )
+    try:
+        assert hooked["refit_scales_batch"] is True
+        su_in0 = torch.ones((k_dim, 1), dtype=torch.float32)
+        sv_in0 = torch.ones((1, n_dim), dtype=torch.float32)
+        su_in1 = torch.ones((k_dim, 1), dtype=torch.float32)
+        sv_in1 = torch.ones((1, n_dim), dtype=torch.float32)
+
+        # Tensor 0 carries out_hessian_diag + x_max_abs; tensor 1 carries neither.
+        _, _, _, su0, sv0 = mock_mod.regularize(
+            w0.clone(),
+            su_in0,
+            sv_in0,
+            {"apply_out_scales": True, "out_hessian_diag": ho_0, "x_max_abs": x_max_0},
+            False,
+            h_d,
+            None,
+            skip_g_scale=True,
+        )
+        _, _, _, su1, sv1 = mock_mod.regularize(
+            w1.clone(),
+            su_in1,
+            sv_in1,
+            {"apply_out_scales": True},
+            False,
+            h_d,
+            None,
+            skip_g_scale=True,
+        )
+        # Match quantize_exl3_batch in-place g_scale division (preserves data_ptr).
+        su0 /= 1.1
+        su1 /= 1.1
+
+        su_out, sv_out, err_out = mock_mod.refit_scales_batch(
+            [w0, w1], [q0, q1], [h_shared], [su0, su1], [sv0, sv1], shared_H=True, damping=0.01
+        )
+        assert len(su_out) == 2 and len(sv_out) == 2 and len(err_out) == 2
+        # Tensor 0 updated via Kronecker refit.
+        assert _enc_mod._ACTIVE_HOOKS[id(mock_mod)]["calls"]["kron_refit_batch"] == 1
+        assert err_out[0] < 0.99
+        # Tensor 1 preserved exact fallback output from orig refit_scales_batch.
+        assert torch.equal(su_out[1], sentinel_su1)
+        assert torch.equal(sv_out[1], sentinel_sv1)
+        assert err_out[1] == 0.42
+        # Metadata consumed cleanly.
+        assert int(su0.data_ptr()) not in getattr(_enc_mod._TLS, "su_meta", {})
+    finally:
+        remove_exl3_hooks(target_module=mock_mod)
+        assert mock_mod.refit_scales_batch is _mock_refit_batch
+
+
+
