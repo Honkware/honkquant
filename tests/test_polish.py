@@ -376,3 +376,94 @@ def test_run_exl3_torch_polish_speedup_defaults() -> None:
     )
     assert res["applied"] is False
 
+
+def test_closed_form_block_ridge_fp16_and_rollback() -> None:
+    from pack_llama.polish import run_closed_form_block_ridge_polish, solve_diagonal_ridge_fp16
+
+    torch.manual_seed(5)
+    y_ref = torch.randn((256, 32), dtype=torch.float32)
+    true_drift = torch.linspace(0.97, 1.03, 32, dtype=torch.float32)
+    y_q = y_ref / true_drift.unsqueeze(0)
+    base_s = torch.ones((32,), dtype=torch.float16)
+
+    y_ref_val = torch.randn((128, 32), dtype=torch.float32)
+    y_q_val = y_ref_val / true_drift.unsqueeze(0)
+
+    new_s, meta = solve_diagonal_ridge_fp16(
+        y_q, y_ref, base_s, ridge_lambda=1e-4, max_rel_step=0.05, eval_y_quant=y_q_val, eval_y_ref=y_ref_val
+    )
+    assert meta["accepted"] == 1.0
+    assert new_s.dtype == torch.float16
+    assert meta["after_mse"] < meta["before_mse"] * 0.05
+
+    # Rollback rejects shift that worsens held-out val set.
+    bad_s, bad_meta = solve_diagonal_ridge_fp16(
+        y_q, y_ref, base_s, ridge_lambda=1e-4, max_rel_step=0.05, eval_y_quant=y_ref_val * true_drift, eval_y_ref=y_ref_val
+    )
+    assert bad_meta["accepted"] == 0.0
+    assert torch.equal(bad_s, base_s)
+
+    applied: list[torch.Tensor] = []
+    summary = run_closed_form_block_ridge_polish(
+        [
+            {
+                "name": "blk0",
+                "y_quant_train": y_q,
+                "y_ref_train": y_ref,
+                "y_quant_val": y_q_val,
+                "y_ref_val": y_ref_val,
+                "base_scale": base_s,
+                "apply_fn": applied.append,
+            },
+            {
+                "name": "blk1_noop",
+                "y_quant_train": y_ref,
+                "y_ref_train": y_ref,
+                "y_quant_val": y_ref_val,
+                "y_ref_val": y_ref_val,
+                "base_scale": base_s,
+            },
+        ]
+    )
+    assert summary["accepted_blocks"] == 1
+    assert summary["rejected_blocks"] == 1
+    assert len(applied) == 1
+    assert summary["mean_mse_after"] < summary["mean_mse_before"]
+
+
+def test_align_moe_router_ridge_and_recommend_stage5_tuning() -> None:
+    from pack_llama.polish import align_moe_router_ridge, recommend_stage5_tuning
+
+    torch.manual_seed(9)
+    n_exp, d_in = 16, 32
+    w_router = torch.randn((n_exp, d_in), dtype=torch.float32)
+    x_ref_tr = torch.randn((512, d_in), dtype=torch.float32)
+    x_ref_va = torch.randn((256, d_in), dtype=torch.float32)
+    # Linear activation drift simulating cumulative quantization error across layers.
+    drift_mat = torch.eye(d_in) + 0.03 * torch.randn((d_in, d_in))
+    x_q_tr = x_ref_tr @ drift_mat
+    x_q_va = x_ref_va @ drift_mat
+
+    w_aligned, meta = align_moe_router_ridge(
+        w_router, x_q_tr, x_ref_tr, x_quant_val=x_q_va, x_ref_val=x_ref_va, top_k=2, ridge_lambda=1e-2, max_rel_frob=0.2
+    )
+    assert meta["accepted"] == 1.0
+    assert meta["topk_agreement_after"] >= meta["topk_agreement_before"]
+    assert meta["logit_mse_after"] < meta["logit_mse_before"] * 0.25
+    assert w_aligned.shape == w_router.shape
+
+    # Zero-drift case rejects noisy / non-improving update cleanly.
+    w_same, meta_same = align_moe_router_ridge(w_router, x_ref_tr, x_ref_tr, x_quant_val=x_ref_va, x_ref_val=x_ref_va)
+    assert meta_same["accepted"] == 0.0
+    assert torch.equal(w_same, w_router)
+
+    t24 = recommend_stage5_tuning(vram_gib=24.0, model_vram_gib=10.5)
+    t32 = recommend_stage5_tuning(vram_gib=32.0, model_vram_gib=10.5)
+    t80 = recommend_stage5_tuning(vram_gib=80.0, model_vram_gib=15.0)
+    assert t24["slice_cols"] == 2048 and t24["checkpoint_stride"] == 1 and t24["micro_batch_size"] == 2
+    assert t32["slice_cols"] == 4096 and t32["checkpoint_stride"] == 2 and t32["micro_batch_size"] == 2
+    assert t80["slice_cols"] == 4096 and t80["checkpoint_stride"] == 2
+    t_tight = recommend_stage5_tuning(vram_gib=18.0, model_vram_gib=10.5)
+    assert t_tight["micro_batch_size"] == 1
+
+

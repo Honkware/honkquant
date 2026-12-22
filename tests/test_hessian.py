@@ -217,3 +217,38 @@ def test_concisequant_stage2_target_gated_and_reduces_reflection_drift() -> None
     resid_after = ((x_cal @ w_tgt - (x_cal @ w - delta_cal)) @ v_unit) ** 2
     drift_after = float(resid_after.mean().item())
     assert drift_after < 0.05 * drift_before
+
+
+def test_moe_eb_shared_hessian_hot_cold_zero_and_role_guard() -> None:
+    import pytest
+
+    from pack_llama.hessian import moe_eb_shared_hessian
+
+    g = torch.Generator().manual_seed(13)
+    d = 16
+    x = torch.randn((256, d), generator=g, dtype=torch.float32)
+    h_shared = torch.eye(d, dtype=torch.float32) * 3.0
+
+    # Zero-token cold expert returns exact H_shared with n_eff=0.
+    h_zero, n_zero = moe_eb_shared_hessian(x, torch.zeros(256), h_shared, tau=128.0, role="gate_proj")
+    assert n_zero == 0.0
+    assert torch.equal(h_zero, h_shared)
+
+    # Cold expert (4 tokens) stays close to H_shared; hot expert (256 tokens) moves toward empirical H.
+    rw_cold = torch.zeros(256)
+    rw_cold[:4] = 1.0
+    x_bias = x.clone()
+    x_bias[:, 0] *= 4.0
+    h_cold, n_cold = moe_eb_shared_hessian(x_bias, rw_cold, h_shared, tau=128.0, role="gate_proj")
+    h_hot, n_hot = moe_eb_shared_hessian(x_bias, torch.ones(256), h_shared, tau=32.0, role="up_proj")
+    assert n_hot > n_cold > 0.0
+    dist_cold = float((h_cold - h_shared).abs().mean().item())
+    dist_hot = float((h_hot - h_shared).abs().mean().item())
+    assert dist_hot > dist_cold
+
+    # Strictly rejects down_proj.
+    with pytest.raises(ValueError, match="down_proj|gate_proj"):
+        moe_eb_shared_hessian(x, torch.ones(256), h_shared, role="down_proj")
+    with pytest.raises(ValueError, match="down_proj|gate_proj"):
+        moe_eb_shared_hessian(x, torch.zeros(256), h_shared, role="down_proj")
+

@@ -7,8 +7,10 @@ import importlib.util
 import json
 import math
 import os
+import queue
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -316,6 +318,7 @@ def install_pack_llama_hooks(
         "two_sided_refit_calls": 0,
         "fp16_gauge_balance_calls": 0,
         "ungated_moe_affinity_experts": 0,
+        "eb_shared_hessian_calls": 0,
         "viterbi_v2_enabled": 1 if enable_viterbi_v2 else 0,
     }
     saved: list[tuple[Any, str, Any]] = []
@@ -572,6 +575,7 @@ def install_pack_llama_hooks(
                         hit = s_cat == e_id
                         rw = (w_cat.float() * hit.float()).sum(dim=1)
                         res_eb = eb_shared_fn(x_cat, rw, h_shared)
+                        stats["eb_shared_hessian_calls"] += 1
                         h_eb = res_eb[0] if isinstance(res_eb, tuple) else res_eb
                         h_eb32 = h_eb.to(device=device, dtype=torch.float32)
                         qmap = f"{shared_qmap}.aff{e_id}"
@@ -1387,3 +1391,175 @@ def export_shared_moe_yaqa_hessians(
             expert_links += 1
 
     return {"layers_written": layers_written, "expert_links": expert_links}
+
+
+def batched_cholesky_ex(
+    h_stack: torch.Tensor,
+    *,
+    sigma_reg: float = 0.025,
+    rank_guard: float = 1e-5,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Batched Cholesky factorization for [B, K, K] Hessians with escalating damping fallback."""
+    if h_stack.ndim != 3 or h_stack.shape[1] != h_stack.shape[2]:
+        raise ValueError(f"Expected 3D square batch [B, K, K], got shape {tuple(h_stack.shape)}")
+    b_size, k_dim, _ = h_stack.shape
+    work_dt = torch.float32 if h_stack.is_cuda else torch.float64
+    h_sym = 0.5 * (h_stack.detach().to(work_dt) + h_stack.detach().to(work_dt).transpose(-1, -2))
+    if b_size == 0 or k_dim == 0:
+        return torch.linalg.cholesky_ex(h_sym)
+
+    diag = torch.diagonal(h_sym, dim1=-2, dim2=-1)
+    mean_diag = diag.mean(dim=-1).clamp(min=0.0)
+    damp = torch.clamp(mean_diag * float(sigma_reg), min=float(rank_guard))
+    eye = torch.eye(k_dim, dtype=work_dt, device=h_sym.device)
+    h_damped = h_sym + damp.view(b_size, 1, 1) * eye.unsqueeze(0)
+
+    l_out, info = torch.linalg.cholesky_ex(h_damped)
+    bad_idx = torch.nonzero(info != 0, as_tuple=False).reshape(-1)
+    if bad_idx.numel() > 0:
+        l_out = l_out.clone()
+        info = info.clone()
+        for scale in (10.0, 100.0, 1000.0):
+            if bad_idx.numel() == 0:
+                break
+            d_retry = damp[bad_idx] * scale
+            h_retry = h_sym[bad_idx] + d_retry.view(-1, 1, 1) * eye.unsqueeze(0)
+            l_retry, i_retry = torch.linalg.cholesky_ex(h_retry)
+            l_out[bad_idx] = l_retry
+            info[bad_idx] = i_retry
+            bad_idx = bad_idx[i_retry != 0]
+
+    return l_out.to(dtype=h_stack.dtype), info
+
+
+def quantize_moe_experts_parallel[TOut](
+    expert_items: Sequence[tuple[int, Any]],
+    quantize_one_fn: Callable[[int, Any, Any], TOut],
+    *,
+    devices: Sequence[Any] | None = None,
+    max_workers: int | None = None,
+) -> list[TOut]:
+    """Shard independent MoE experts round-robin across devices while preserving input order."""
+    if not expert_items:
+        return []
+    dev_list = list(devices) if devices else ["cpu"]
+    n_workers = len(dev_list) if max_workers is None else max(1, int(max_workers))
+    if len(dev_list) <= 1 and n_workers == 1:
+        return [quantize_one_fn(e_id, payload, dev_list[0]) for e_id, payload in expert_items]
+
+    results: list[Any] = [None] * len(expert_items)
+
+    def _run(pos: int, e_id: int, payload: Any, dev: Any) -> tuple[int, TOut]:
+        return pos, quantize_one_fn(e_id, payload, dev)
+
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        futs = [
+            pool.submit(_run, pos, e_id, payload, dev_list[pos % len(dev_list)])
+            for pos, (e_id, payload) in enumerate(expert_items)
+        ]
+        for fut in futs:
+            pos, val = fut.result()
+            results[pos] = val
+    return results
+
+
+class AsyncLayerPrefetcher[TItem, TOut]:
+    """Prefetch layer i+1 on a background thread while layer i is quantized."""
+
+    def __init__(self, items: Iterable[TItem], load_fn: Callable[[TItem], TOut]) -> None:
+        self._items = list(items)
+        self._load_fn = load_fn
+        self._pool: ThreadPoolExecutor | None = ThreadPoolExecutor(max_workers=1)
+        self._idx = 0
+        self._pending: Future[TOut] | None = None
+        if self._items:
+            self._pending = self._pool.submit(self._load_fn, self._items[0])
+
+    def __iter__(self) -> Iterator[tuple[TItem, TOut]]:
+        return self
+
+    def __next__(self) -> tuple[TItem, TOut]:
+        if self._idx >= len(self._items) or self._pending is None or self._pool is None:
+            self.close()
+            raise StopIteration
+        cur_item = self._items[self._idx]
+        cur_fut = self._pending
+        self._idx += 1
+        if self._idx < len(self._items):
+            self._pending = self._pool.submit(self._load_fn, self._items[self._idx])
+        else:
+            self._pending = None
+        return cur_item, cur_fut.result()
+
+    def close(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown(wait=True)
+            self._pool = None
+            self._pending = None
+
+    def __enter__(self) -> AsyncLayerPrefetcher[TItem, TOut]:
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
+
+
+class AsyncCheckpointWriter:
+    """Bounded single-thread background writer that propagates exceptions on submit/flush/exit."""
+
+    def __init__(self, write_fn: Callable[..., Any], max_pending: int = 2) -> None:
+        self._write_fn = write_fn
+        self._queue: queue.Queue[tuple[tuple[Any, ...], dict[str, Any]] | None] = queue.Queue(
+            maxsize=max(1, int(max_pending))
+        )
+        self._error: BaseException | None = None
+        self._error_lock = threading.Lock()
+        self._closed = False
+        self._thread = threading.Thread(target=self._worker, daemon=True)
+        self._thread.start()
+
+    def _worker(self) -> None:
+        while True:
+            item = self._queue.get()
+            try:
+                if item is None:
+                    return
+                args, kwargs = item
+                self._write_fn(*args, **kwargs)
+            except BaseException as exc:
+                with self._error_lock:
+                    if self._error is None:
+                        self._error = exc
+            finally:
+                self._queue.task_done()
+
+    def _raise_if_error(self) -> None:
+        with self._error_lock:
+            if self._error is not None:
+                err = self._error
+                self._error = None
+                raise err
+
+    def submit(self, *args: Any, **kwargs: Any) -> None:
+        self._raise_if_error()
+        if self._closed:
+            raise RuntimeError("AsyncCheckpointWriter is already closed")
+        self._queue.put((args, kwargs))
+        self._raise_if_error()
+
+    def flush(self) -> None:
+        self._queue.join()
+        self._raise_if_error()
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._queue.put(None)
+            self._thread.join()
+        self._raise_if_error()
+
+    def __enter__(self) -> AsyncCheckpointWriter:
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()

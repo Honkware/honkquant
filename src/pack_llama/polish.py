@@ -1806,5 +1806,295 @@ def run_exl3_torch_polish(
     }
 
 
+def _select_ulp_fp16_quadratic(
+    opt_val: torch.Tensor,
+    quad_a: torch.Tensor,
+    lin_b: torch.Tensor,
+) -> torch.Tensor:
+    """Select exact FP16 value in {prev_ulp, nearest, next_ulp} minimizing a*s^2 - 2*b*s."""
+    s0 = opt_val.to(torch.float16)
+    s_lo = torch.nextafter(s0, torch.full_like(s0, float("-inf")))
+    s_hi = torch.nextafter(s0, torch.full_like(s0, float("inf")))
+    calc_dt = opt_val.dtype
+    a = quad_a.to(calc_dt)
+    b = lin_b.to(calc_dt)
+    inf_val = torch.full_like(a, float("inf"))
+
+    def _loss(s16: torch.Tensor) -> torch.Tensor:
+        sf = s16.to(calc_dt)
+        ok = torch.isfinite(sf)
+        safe = torch.where(ok, sf, torch.zeros_like(sf))
+        return torch.where(ok, a * safe * safe - 2.0 * b * safe, inf_val)
+
+    l_lo = _loss(s_lo)
+    l_0 = _loss(s0)
+    l_hi = _loss(s_hi)
+    best = torch.where(l_lo < l_0, s_lo, s0)
+    best_l = torch.minimum(l_lo, l_0)
+    return torch.where(l_hi < best_l, s_hi, best)
+
+
+def solve_diagonal_ridge_fp16(
+    y_quant: torch.Tensor,
+    y_ref: torch.Tensor,
+    base_scale: torch.Tensor | None = None,
+    *,
+    ridge_lambda: float = 1e-2,
+    max_rel_step: float = 0.05,
+    eval_y_quant: torch.Tensor | None = None,
+    eval_y_ref: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Closed-form per-channel diagonal ridge scale polish with FP16 ULP choice and rollback gate.
+
+    Solves min ||y_ref - y_quant * m||^2 + lambda * ||m - 1||^2 in FP64 (with scale-invariant
+    lambda scaled by mean channel energy). When base_scale is FP16, picks exact optimal FP16 ULP
+    per channel. Accepts strictly only when evaluation MSE improves.
+    """
+    yq = y_quant.detach().to(torch.float64).reshape(-1, y_quant.shape[-1])
+    yr = y_ref.detach().to(device=yq.device, dtype=torch.float64).reshape(-1, y_ref.shape[-1])
+    if yq.shape != yr.shape:
+        raise ValueError(f"y_quant shape {tuple(yq.shape)} must match y_ref shape {tuple(yr.shape)}")
+    dim = yq.shape[1]
+
+    energy = yq.square().sum(dim=0)
+    cross = (yq * yr).sum(dim=0)
+    mean_e = float(energy.mean().item())
+    lam = max(0.0, float(ridge_lambda)) * max(mean_e, 1e-12)
+    step = max(0.0, float(max_rel_step))
+
+    m_raw = torch.where(
+        energy > 1e-24,
+        (cross + lam) / (energy + lam).clamp(min=1e-24),
+        torch.ones_like(energy),
+    )
+    m_clamped = torch.clamp(m_raw, min=1.0 - step, max=1.0 + step)
+
+    if base_scale is None:
+        orig_out = torch.ones((dim,), dtype=y_quant.dtype, device=y_quant.device)
+        cand_out = m_clamped.to(dtype=y_quant.dtype, device=y_quant.device)
+        mult = cand_out.to(device=yq.device, dtype=torch.float64)
+    else:
+        b_orig = base_scale.detach()
+        b64 = b_orig.to(device=yq.device, dtype=torch.float64).reshape(dim)
+        zero_mask = b64.abs() <= 1e-30
+        s_cont = torch.where(zero_mask, torch.zeros_like(b64), b64 * m_clamped)
+        if b_orig.dtype == torch.float16:
+            safe_b = torch.where(zero_mask, torch.ones_like(b64), b64)
+            # In terms of s = b * m: energy_s = energy / b^2, cross_s = cross / b.
+            quad_a = torch.where(zero_mask, torch.zeros_like(energy), energy / (safe_b * safe_b))
+            lin_b = torch.where(zero_mask, torch.zeros_like(cross), cross / safe_b)
+            s_ulp = _select_ulp_fp16_quadratic(s_cont, quad_a, lin_b)
+            s_ulp = torch.where(zero_mask.to(s_ulp.device), torch.zeros_like(s_ulp), s_ulp)
+            cand_out = s_ulp.to(device=b_orig.device).reshape(b_orig.shape)
+        else:
+            cand_out = s_cont.to(device=b_orig.device, dtype=b_orig.dtype).reshape(b_orig.shape)
+        orig_out = b_orig
+        safe_b = torch.where(zero_mask, torch.ones_like(b64), b64)
+        mult = torch.where(
+            zero_mask,
+            torch.ones_like(b64),
+            cand_out.to(device=yq.device, dtype=torch.float64).reshape(dim) / safe_b,
+        )
+
+    if eval_y_quant is not None and eval_y_ref is not None:
+        ev_q = eval_y_quant.detach().to(device=yq.device, dtype=torch.float64).reshape(-1, dim)
+        ev_r = eval_y_ref.detach().to(device=yq.device, dtype=torch.float64).reshape(-1, dim)
+    else:
+        ev_q = yq
+        ev_r = yr
+
+    before_mse = float((ev_q - ev_r).square().mean().item())
+    after_mse = float((ev_q * mult.unsqueeze(0) - ev_r).square().mean().item())
+    accepted = after_mse < before_mse
+
+    meta = {
+        "accepted": 1.0 if accepted else 0.0,
+        "before_mse": before_mse,
+        "after_mse": after_mse if accepted else before_mse,
+        "candidate_mse": after_mse,
+        "mean_mult": float(mult.mean().item()),
+    }
+    return (cand_out if accepted else orig_out), meta
+
+
+def run_closed_form_block_ridge_polish(
+    blocks: Iterable[dict[str, Any]],
+    *,
+    ridge_lambda: float = 1e-2,
+    max_rel_step: float = 0.05,
+) -> dict[str, Any]:
+    """Stream blocks through closed-form diagonal ridge polish with zero autograd."""
+    accepted_blocks = 0
+    rejected_blocks = 0
+    before_list: list[float] = []
+    after_list: list[float] = []
+    per_block: list[dict[str, Any]] = []
+
+    for idx, blk in enumerate(blocks):
+        name = str(blk.get("name", f"block_{idx}"))
+        new_scale, meta = solve_diagonal_ridge_fp16(
+            blk["y_quant_train"],
+            blk["y_ref_train"],
+            blk.get("base_scale"),
+            ridge_lambda=ridge_lambda,
+            max_rel_step=max_rel_step,
+            eval_y_quant=blk.get("y_quant_val"),
+            eval_y_ref=blk.get("y_ref_val"),
+        )
+        ok = bool(meta["accepted"] > 0.5)
+        if ok:
+            accepted_blocks += 1
+            apply_fn = blk.get("apply_fn")
+            if callable(apply_fn):
+                apply_fn(new_scale)
+        else:
+            rejected_blocks += 1
+        before_list.append(meta["before_mse"])
+        after_list.append(meta["after_mse"])
+        per_block.append({"name": name, "accepted": ok, **meta})
+
+    total = accepted_blocks + rejected_blocks
+    mean_before = sum(before_list) / float(total) if total else 0.0
+    mean_after = sum(after_list) / float(total) if total else 0.0
+    return {
+        "accepted_blocks": accepted_blocks,
+        "rejected_blocks": rejected_blocks,
+        "total_blocks": total,
+        "mean_mse_before": mean_before,
+        "mean_mse_after": mean_after,
+        "per_block": per_block,
+    }
+
+
+def _topk_agreement(z_a: torch.Tensor, z_b: torch.Tensor, top_k: int) -> float:
+    k = max(1, min(int(top_k), z_a.shape[-1]))
+    tk_a = torch.topk(z_a, k=k, dim=-1).indices
+    tk_b = torch.topk(z_b, k=k, dim=-1).indices
+    matches = (tk_a.unsqueeze(-1) == tk_b.unsqueeze(-2)).any(dim=-1).float().sum(dim=-1)
+    return float((matches / float(k)).mean().item())
+
+
+def align_moe_router_ridge(
+    router_weight: torch.Tensor,
+    x_quant_train: torch.Tensor,
+    x_ref_train: torch.Tensor,
+    *,
+    x_quant_val: torch.Tensor | None = None,
+    x_ref_val: torch.Tensor | None = None,
+    top_k: int = 2,
+    ridge_lambda: float = 1e-1,
+    max_rel_frob: float = 0.05,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Closed-form ridge alignment of an MoE router matrix [E, D] to suppress expert flips.
+
+    Solves (X_q^T X_q + lam * I) dW^T = X_q^T (X_ref W^T - X_q W^T) in FP64, clamps relative
+    Frobenius norm of dW, and accepts strictly only when held-out top-k routing agreement does
+    not decrease and logit MSE improves.
+    """
+    if router_weight.ndim != 2:
+        raise ValueError(f"router_weight must be 2D [E, D], got {tuple(router_weight.shape)}")
+    n_exp, d_in = router_weight.shape
+    w64 = router_weight.detach().to(torch.float64)
+    xq = x_quant_train.detach().to(device=w64.device, dtype=torch.float64).reshape(-1, d_in)
+    xr = x_ref_train.detach().to(device=w64.device, dtype=torch.float64).reshape(-1, d_in)
+    if xq.shape != xr.shape:
+        raise ValueError(f"x_quant_train {tuple(xq.shape)} must match x_ref_train {tuple(xr.shape)}")
+
+    z_ref = xr @ w64.T
+    z_q = xq @ w64.T
+    residual = z_ref - z_q
+
+    gram = xq.T @ xq
+    gram = 0.5 * (gram + gram.T)
+    mean_diag = max(float(torch.diagonal(gram).mean().item()), 1e-12)
+    damp = max(float(ridge_lambda) * mean_diag, 1e-12)
+    gram_d = gram + damp * torch.eye(d_in, dtype=torch.float64, device=w64.device)
+    rhs = xq.T @ residual
+
+    try:
+        l_mat, info = torch.linalg.cholesky_ex(gram_d)
+        if int(info.item()) == 0:
+            dw_t = torch.cholesky_solve(rhs, l_mat)
+        else:
+            dw_t = torch.linalg.solve(gram_d, rhs)
+    except RuntimeError:
+        dw_t = torch.linalg.lstsq(gram_d, rhs).solution
+
+    dw = dw_t.T
+    w_norm = float(torch.linalg.norm(w64).item())
+    dw_norm = float(torch.linalg.norm(dw).item())
+    cap = max(0.0, float(max_rel_frob)) * w_norm
+    if cap > 0.0 and dw_norm > cap:
+        dw = dw * (cap / max(dw_norm, 1e-24))
+    elif cap == 0.0:
+        dw = torch.zeros_like(dw)
+
+    w_cand = (w64 + dw).to(dtype=router_weight.dtype, device=router_weight.device)
+    wc64 = w_cand.detach().to(device=w64.device, dtype=torch.float64)
+
+    if x_quant_val is not None and x_ref_val is not None:
+        ev_xq = x_quant_val.detach().to(device=w64.device, dtype=torch.float64).reshape(-1, d_in)
+        ev_xr = x_ref_val.detach().to(device=w64.device, dtype=torch.float64).reshape(-1, d_in)
+    else:
+        ev_xq = xq
+        ev_xr = xr
+
+    ev_z_ref = ev_xr @ w64.T
+    ev_z_before = ev_xq @ w64.T
+    ev_z_after = ev_xq @ wc64.T
+
+    agree_before = _topk_agreement(ev_z_before, ev_z_ref, top_k=top_k)
+    agree_after = _topk_agreement(ev_z_after, ev_z_ref, top_k=top_k)
+    mse_before = float((ev_z_before - ev_z_ref).square().mean().item())
+    mse_after = float((ev_z_after - ev_z_ref).square().mean().item())
+    accepted = (agree_after >= agree_before) and (mse_after < mse_before)
+
+    meta = {
+        "accepted": 1.0 if accepted else 0.0,
+        "topk_agreement_before": agree_before,
+        "topk_agreement_after": agree_after if accepted else agree_before,
+        "topk_agreement_cand": agree_after,
+        "logit_mse_before": mse_before,
+        "logit_mse_after": mse_after if accepted else mse_before,
+        "logit_mse_cand": mse_after,
+        "rel_frob_step": float(torch.linalg.norm(wc64 - w64).item() / max(w_norm, 1e-24)),
+        "num_experts": float(n_exp),
+    }
+    return (w_cand if accepted else router_weight), meta
+
+
+def recommend_stage5_tuning(
+    vram_gib: float | None = None,
+    *,
+    model_vram_gib: float = 10.5,
+) -> dict[str, Any]:
+    """Recommend Stage 5 slice_cols, checkpoint_stride, and batching based on GPU VRAM."""
+    if vram_gib is None:
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(0)
+            total_gib = float(props.total_memory) / float(1024**3)
+        else:
+            total_gib = 24.0
+    else:
+        total_gib = float(vram_gib)
+
+    if total_gib >= 32.0:
+        return {
+            "vram_gib": total_gib,
+            "slice_cols": 4096,
+            "checkpoint_stride": 2,
+            "micro_batch_size": 2,
+            "chunk_size": 8192,
+        }
+    headroom = total_gib - float(model_vram_gib)
+    return {
+        "vram_gib": total_gib,
+        "slice_cols": 2048,
+        "checkpoint_stride": 1,
+        "micro_batch_size": 2 if headroom >= 10.0 else 1,
+        "chunk_size": 8192,
+    }
+
+
 
 

@@ -515,12 +515,76 @@ def concisequant_stage2_target(
     return w_target.to(W.dtype)
 
 
+def moe_eb_shared_hessian(
+    x_cat: torch.Tensor,
+    router_w: torch.Tensor,
+    H_shared: torch.Tensor,
+    *,
+    tau: float = 128.0,
+    role: str = "gate_proj",
+    winsor_q: float = 0.99,
+) -> tuple[torch.Tensor, float]:
+    """Compute empirical-Bayes MoE expert Hessian shrunk toward H_shared.
+
+    Uses winsorized quadratic routing weights (with adaptive N_eff protection),
+    computes the weighted empirical covariance H_exp, and delegates strictly to
+    shrink_eb_shared (gate_proj/up_proj only). Zero-token experts return H_shared.
+    """
+    x_2d = x_cat.detach().to(torch.float64).reshape(-1, x_cat.shape[-1])
+    rw = router_w.detach().to(device=x_2d.device, dtype=torch.float64).reshape(-1)
+    if x_2d.shape[0] != rw.shape[0]:
+        raise ValueError(
+            f"x_cat rows ({x_2d.shape[0]}) must match router_w length ({rw.shape[0]})"
+        )
+    if x_2d.shape[1] != H_shared.shape[0] or H_shared.ndim != 2 or H_shared.shape[0] != H_shared.shape[1]:
+        raise ValueError(
+            f"x_cat dim ({x_2d.shape[1]}) incompatible with H_shared shape {tuple(H_shared.shape)}"
+        )
+
+    rw_abs = rw.abs()
+    pos_mask = rw_abs > 1e-12
+    if not bool(pos_mask.any()):
+        # Validate role constraint even for zero-token cold experts.
+        _ = shrink_eb_shared(H_shared, H_shared, n_eff=0.0, tau=tau, role=role)
+        return H_shared.detach().clone(), 0.0
+
+    x_act = x_2d[pos_mask]
+    w_pos = rw_abs[pos_mask]
+    q_val = min(max(float(winsor_q), 0.5), 1.0)
+    if q_val < 1.0 and w_pos.numel() > 1:
+        cap = torch.quantile(w_pos, q_val)
+        rw_clip = torch.clamp(w_pos, max=cap)
+    else:
+        rw_clip = w_pos
+
+    w2 = _adaptive_neff_quadratic_weights(rw_clip)
+    w_sum = float(w2.sum().item())
+    if w_sum <= 1e-12:
+        _ = shrink_eb_shared(H_shared, H_shared, n_eff=0.0, tau=tau, role=role)
+        return H_shared.detach().clone(), 0.0
+
+    w_sq_sum = float(w2.square().sum().item())
+    n_eff = (w_sum * w_sum) / max(w_sq_sum, 1e-24)
+    x_w = x_act * (w2 / w_sum).unsqueeze(1)
+    h_exp = x_act.T @ x_w
+    h_exp = 0.5 * (h_exp + h_exp.T)
+    h_eb = shrink_eb_shared(
+        h_exp.to(H_shared.dtype),
+        H_shared,
+        n_eff=n_eff,
+        tau=tau,
+        role=role,
+    )
+    return h_eb, float(n_eff)
+
+
 __all__ = [
     "accumulate_moe_hessians_with_cold_supplement",
     "apply_gdn_diag_damping",
     "apply_q_mask_k_keep",
     "compute_kronecker_coreq",
     "concisequant_stage2_target",
+    "moe_eb_shared_hessian",
     "pack_upper_tri",
     "shrink_eb_shared",
     "shrink_lw_qis",

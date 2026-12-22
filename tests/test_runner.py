@@ -131,6 +131,7 @@ def test_reversible_pack_llama_hooks_and_pre_ldl_order() -> None:
             "two_sided_refit_calls": 1,
             "fp16_gauge_balance_calls": 1,
             "ungated_moe_affinity_experts": 2,
+            "eb_shared_hessian_calls": 2,
             "viterbi_v2_enabled": 1,
         }
 
@@ -536,4 +537,106 @@ def test_hook_tls_forwarding_shapes_and_no_double_wrap(tmp_path: Path, monkeypat
     assert qcfg["pack_llama_eptp_applied"] is True
     assert qcfg["pack_llama_eptp_accepted"] == 1
     assert "pack_llama_coreq_enabled" not in qcfg
+
+
+def test_phase3_throughput_helpers_and_eb_shared_wiring() -> None:
+    import pytest
+
+    from pack_llama.runner import (
+        AsyncCheckpointWriter,
+        AsyncLayerPrefetcher,
+        batched_cholesky_ex,
+        quantize_moe_experts_parallel,
+    )
+
+    torch.manual_seed(3)
+    # 1. batched_cholesky_ex matches per-matrix Cholesky and rescues a singular entry.
+    a = torch.randn((3, 8, 8), dtype=torch.float64)
+    h_stack = torch.bmm(a, a.transpose(-1, -2))
+    h_stack[1].zero_()  # rank-0 ill-conditioned entry
+    l_bat, info = batched_cholesky_ex(h_stack, sigma_reg=0.05, rank_guard=1e-4)
+    assert l_bat.shape == h_stack.shape
+    assert bool((info == 0).all())
+    mean_d0 = float(torch.diagonal(h_stack[0]).mean().item())
+    l_ref0 = torch.linalg.cholesky(h_stack[0] + max(mean_d0 * 0.05, 1e-4) * torch.eye(8, dtype=torch.float64))
+    assert torch.allclose(l_bat[0], l_ref0, atol=1e-10, rtol=1e-10)
+
+    # 2. quantize_moe_experts_parallel shards round-robin across devices and preserves order.
+    seen_devs: dict[int, str] = {}
+    items = [(i, i * 10) for i in range(6)]
+    out = quantize_moe_experts_parallel(
+        items,
+        lambda e_id, payload, dev: (seen_devs.__setitem__(e_id, str(dev)), (e_id, payload, str(dev)))[1],
+        devices=["cuda:0", "cuda:1"],
+    )
+    assert [r[0] for r in out] == [0, 1, 2, 3, 4, 5]
+    assert [r[1] for r in out] == [0, 10, 20, 30, 40, 50]
+    assert seen_devs[0] == "cuda:0" and seen_devs[1] == "cuda:1" and seen_devs[2] == "cuda:0"
+
+    # 3. AsyncLayerPrefetcher yields items in order.
+    with AsyncLayerPrefetcher([1, 2, 3, 4], lambda x: x * 100) as pref:
+        collected = list(pref)
+    assert collected == [(1, 100), (2, 200), (3, 300), (4, 400)]
+
+    # 4. AsyncCheckpointWriter flushes writes and propagates background errors.
+    written: list[int] = []
+    with AsyncCheckpointWriter(lambda v: written.append(v), max_pending=2) as writer:
+        writer.submit(1)
+        writer.submit(2)
+        writer.flush()
+    assert written == [1, 2]
+
+    def _boom(_v: int) -> None:
+        raise RuntimeError("disk_full")
+
+    with (
+        pytest.raises(RuntimeError, match="disk_full"),
+        AsyncCheckpointWriter(_boom, max_pending=1) as writer,
+    ):
+        writer.submit(1)
+        writer.flush()
+
+    # 5. install_pack_llama_hooks resolves real hessian.moe_eb_shared_hessian and increments counter.
+    from pack_llama.hessian import moe_eb_shared_hessian as _real_eb
+
+    captured_calls: list[int] = []
+
+    class _FakeProj:
+        def __init__(self, key: str, qmap: str) -> None:
+            self.key = key
+            self.qmap = qmap
+
+    g0 = _FakeProj("l0.experts.0.gate", "shared")
+    u0 = _FakeProj("l0.experts.0.up", "shared")
+    moe_mod = SimpleNamespace(key="l0.mlp", gated=True, gates=[g0], ups=[u0])
+    aff_mod = SimpleNamespace(
+        EXPERT_BATCH=4,
+        quantize_gate_up=lambda *a, **kw: [],
+    )
+    q_mod = SimpleNamespace(NO_SWAP=True)
+    with install_pack_llama_hooks(
+        exl3_quant_mod=q_mod,
+        exl3_linear_mod=SimpleNamespace(),
+        exl3_moe_aff_mod=aff_mod,
+        enable_ungated_moe_affinity=True,
+    ) as stats:
+        store = {
+            "layers": {
+                "l0.mlp": {
+                    "x": [torch.randn((32, 8))],
+                    "sel": [torch.zeros((32, 1), dtype=torch.long)],
+                    "w": [torch.ones((32, 1))],
+                }
+            }
+        }
+        cap_h = {"shared": {"H": torch.eye(8), "count": 1}}
+        rem = aff_mod.quantize_gate_up(
+            [moe_mod], [g0, u0], cap_h, store, lambda sub, local: captured_calls.append(len(sub)), "cpu"
+        )
+        assert rem == []
+        assert stats["eb_shared_hessian_calls"] == 1
+        assert stats["ungated_moe_affinity_experts"] == 1
+        assert callable(_real_eb)
+        assert captured_calls == [2]
+
 

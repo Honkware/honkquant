@@ -278,7 +278,7 @@ def test_install_exl3_hooks_stock_positional_regularize() -> None:
         assert apply_os is True
         assert g_scale == 0.75
         assert w_out.shape == (32, 32)
-        assert abs(float(su_out[0, 0])) < abs(float(su_out[1:, 0].mean()))
+        assert abs(float(su_out[0, 0])) < float(su_out[1:, 0].abs().mean())
         # Confirm su/sv are FP16-representable (cast-before-encode)
         assert torch.equal(su_out, su_out.half().float())
         assert torch.equal(sv_out, sv_out.half().float())
@@ -402,3 +402,116 @@ def test_sinkhorn_fisher_positional_refit_and_hout_vo() -> None:
     v_ref = (x_in @ w_v_orig).view(4, 1, 1, 128).expand(4, 1, 2, 128).reshape(4, n_q_dim)
     v_new = (x_in @ v_lin.inner.weight).view(4, 1, 1, 128).expand(4, 1, 2, 128).reshape(4, n_q_dim)
     assert torch.allclose(v_ref @ w_o_orig, v_new @ o_lin.inner.weight, atol=1e-5, rtol=1e-4)
+
+
+def test_select_low_kurtosis_hadamard_signs_and_hook_wiring() -> None:
+    from pack_llama.encode import select_low_kurtosis_hadamard_signs
+
+    torch.manual_seed(7)
+    w = torch.randn((128, 128), dtype=torch.float32)
+    # Inject correlated spike rows to give sign search real crest-factor leverage.
+    w[:16, :16] += 4.0
+    su = torch.ones((128, 1), dtype=torch.float32)
+    sv = torch.ones((1, 128), dtype=torch.float32)
+
+    su1, sv1, m1 = select_low_kurtosis_hadamard_signs(w, su, sv, had_k=128, had_n=128, num_trials=6, seed=11)
+    su2, sv2, m2 = select_low_kurtosis_hadamard_signs(w, su, sv, had_k=128, had_n=128, num_trials=6, seed=11)
+    assert torch.equal(su1, su2) and torch.equal(sv1, sv2)
+    assert m1 == m2
+    assert su1.shape == su.shape and sv1.shape == sv.shape
+    assert torch.allclose(su1.abs(), su.abs())
+    assert torch.allclose(sv1.abs(), sv.abs())
+    assert m1["score_after"] <= m1["score_before"]
+
+    # Non-multiple shape returns inputs untouched.
+    su_bad, sv_bad, m_bad = select_low_kurtosis_hadamard_signs(
+        torch.randn((64, 64)), torch.ones((64, 1)), torch.ones((1, 64)), had_k=128, had_n=128
+    )
+    assert m_bad["improved"] == 0.0 and su_bad.shape == (64, 1) and sv_bad.shape == (1, 64)
+
+    # Hook wiring increments sign_search call counter on stock positional signature.
+    mock_mod = types.SimpleNamespace(
+        had_k=128,
+        had_n=128,
+        codebook_scale=1.24371088,
+        block_rms=lambda x, dim, keepdim=True: torch.sqrt(x.float().square().mean(dim=dim, keepdim=keepdim) + 1e-12),
+        blockwise_preapply_had_r_=lambda x, n: x,
+        blockwise_preapply_had_l_=lambda x, k: x,
+        g_scale_gss=lambda ww, flag, qa, pb=None: (1.0, torch.tensor(0.01)),
+        regularize=lambda *a, **kw: ("orig",),
+    )
+    hooked = install_exl3_hooks(
+        Exl3HookConfig(enable_eh14=True, enable_sign_search=True, sign_search_trials=4),
+        target_module=mock_mod,
+    )
+    try:
+        assert hooked["regularize"] is True
+        h_d = torch.ones(128)
+        h_d[0] = 2000.0
+        mock_mod.regularize(w.clone(), su.clone(), sv.clone(), {"seed": 3}, False, h_d, None)
+        from pack_llama import encode as _enc_mod
+
+        assert _enc_mod._ACTIVE_HOOKS[id(mock_mod)]["calls"]["sign_search"] == 1
+    finally:
+        remove_exl3_hooks(target_module=mock_mod)
+
+
+def test_refit_scales_kronecker_fp16_ulp_monotonic_and_cholesky_cache() -> None:
+    from pack_llama.encode import CholeskyCache, _kronecker_loss, cached_cholesky_ex
+
+    torch.manual_seed(21)
+    q = torch.randn((32, 32), dtype=torch.float32)
+    true_sv = torch.linspace(0.5, 2.0, 32, dtype=torch.float32)
+    w_tgt = q * true_sv.unsqueeze(0) + 0.01 * torch.randn((32, 32), dtype=torch.float32)
+    h_in = torch.eye(32, dtype=torch.float32)
+    h_out = torch.linspace(0.5, 3.0, 32, dtype=torch.float32)
+    su0 = torch.ones(32, dtype=torch.float32)
+    sv0 = true_sv + 0.02 * torch.randn(32, dtype=torch.float32)
+
+    su_plain, sv_plain = refit_scales_kronecker_fp16(
+        w_tgt, q, h_in, h_out, su0, sv0, rounds=2, enable_ulp_quadratic_refit=False
+    )
+    su_ulp, sv_ulp = refit_scales_kronecker_fp16(
+        w_tgt, q, h_in, h_out, su0, sv0, rounds=2, enable_ulp_quadratic_refit=True
+    )
+    l_plain = _kronecker_loss(
+        w_tgt.double(), q.double(), h_in.double(), h_out.double(), su_plain.double(), sv_plain.double()
+    )
+    l_ulp = _kronecker_loss(
+        w_tgt.double(), q.double(), h_in.double(), h_out.double(), su_ulp.double(), sv_ulp.double()
+    )
+    assert l_ulp <= l_plain + 1e-12
+
+    # CholeskyCache hit/miss, bit-identity, ABA content sensitivity, and hook wrapping.
+    cache = CholeskyCache(maxsize=2)
+    a_raw = torch.randn((16, 16), dtype=torch.float64)
+    h_mat = a_raw @ a_raw.T + torch.eye(16, dtype=torch.float64)
+    l1, i1 = cached_cholesky_ex(h_mat, sigma_reg=0.01, cache=cache)
+    l2, i2 = cached_cholesky_ex(h_mat, sigma_reg=0.01, cache=cache)
+    assert torch.equal(l1, l2) and torch.equal(i1, i2)
+    assert cache.stats()["misses"] == 1 and cache.stats()["hits"] == 1
+
+    # In-place mutation must miss cache (ABA safety).
+    h_mat[0, 0] += 5.0
+    l3, _ = cached_cholesky_ex(h_mat, sigma_reg=0.01, cache=cache)
+    assert cache.stats()["misses"] == 2
+    assert not torch.equal(l1, l3)
+
+    chol_calls = 0
+
+    def _mock_chol(h_in_t: torch.Tensor, sigma_reg: float = 0.0):
+        nonlocal chol_calls
+        chol_calls += 1
+        return torch.linalg.cholesky_ex(h_in_t + sigma_reg * torch.eye(h_in_t.shape[0]))
+
+    mock_cmod = types.SimpleNamespace(cholesky_H=_mock_chol)
+    hooked = install_exl3_hooks(Exl3HookConfig(enable_cholesky_cache=True), target_module=mock_cmod)
+    try:
+        assert hooked["cholesky_cache"] is True
+        mock_cmod.cholesky_H(h_mat, sigma_reg=0.01)
+        mock_cmod.cholesky_H(h_mat, sigma_reg=0.01)
+        assert chol_calls == 1
+    finally:
+        remove_exl3_hooks(target_module=mock_cmod)
+        assert mock_cmod.cholesky_H is _mock_chol
+
