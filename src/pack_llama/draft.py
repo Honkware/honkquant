@@ -2009,7 +2009,7 @@ def run_draft_weighted_ridge_polish(
 
                 e_mods = list(t_model.modules[:embed_modules])
                 for e_mod in e_mods:
-                    e_mod.load(device=torch.device("cpu"))
+                    e_mod.load(device=dev)
                     loaded_mods.append(e_mod)
                 with torch.no_grad():
                     m_ids = torch.tensor([[mask_token_id]], dtype=torch.long, device="cpu")
