@@ -51,6 +51,10 @@ _SAFETENSORS_DTYPE_TO_TORCH: dict[str, torch.dtype] = {
     "U8": torch.uint8,
     "I8": torch.int8,
 }
+if hasattr(torch, "float8_e4m3fn"):
+    _SAFETENSORS_DTYPE_TO_TORCH["F8_E4M3"] = torch.float8_e4m3fn
+if hasattr(torch, "float8_e5m2"):
+    _SAFETENSORS_DTYPE_TO_TORCH["F8_E5M2"] = torch.float8_e5m2
 
 
 def inspect_model_topology(config_source: Path | str | dict[str, Any]) -> ModelTopology:
@@ -164,12 +168,23 @@ def inspect_model_topology(config_source: Path | str | dict[str, Any]) -> ModelT
                 i for i, t in enumerate(raw_thetas) if isinstance(t, (int, float)) and float(t) == 0.0
             ]
     if not nope_layers and cfg.get("nope") == "nope" and num_layers > 0:
-        nope_layers = list(range(num_layers))
+        if hybrid_pat and "*" in hybrid_pat:
+            block_i = -1
+            stars: list[int] = []
+            for ch in hybrid_pat:
+                if ch in ("M", "*"):
+                    block_i += 1
+                    if ch == "*":
+                        stars.append(block_i)
+            nope_layers = stars
+        else:
+            nope_layers = list(range(num_layers))
 
     has_gdn = (
         any("linear" in str(lt).lower() or "mamba" in str(lt).lower() or "delta" in str(lt).lower() for lt in layer_types)
         or "M" in hybrid_pat
         or bool(cfg.get("gdp_n_qk_heads"))
+        or isinstance(cfg.get("gdp"), dict)
         or "mamba" in arch_low
         or "nemotronh" in arch_low
         or "nemochonk" in arch_low
@@ -192,11 +207,14 @@ def inspect_model_topology(config_source: Path | str | dict[str, Any]) -> ModelT
         cfg.get("dflash_config") or raw.get("dflash_config") or "dflash" in arch_low or "glimmer" in arch_low
     )
     has_ple = bool(cfg.get("ple_dim") or cfg.get("attn_residual") or "inkling" in arch_low)
+    residual_cfg = cfg.get("residual") if isinstance(cfg.get("residual"), dict) else {}
     has_mhc = bool(
         cfg.get("hc_mult")
         or cfg.get("hc_count")
         or cfg.get("hyper_connections")
         or cfg.get("wide_residual_num_streams")
+        or isinstance(cfg.get("wide_residual"), dict)
+        or isinstance(residual_cfg.get("wide_residual"), dict)
     )
     has_qsa = bool(
         cfg.get("index_n_heads")
@@ -565,7 +583,7 @@ def validate_export_contract(
                     f"{idx_fp}: FP16 index_qk_proj disables stock BC_Attention CUDA graphs on QSA/DSA layers (pin to 8-bit EXL3)"
                 )
         idx_leaf = leaves.get("index_qk_proj") or layer_groups.get(f"{parent}.indexer", {}).get("index_qk_proj")
-        if idx_leaf is not None and not parent.startswith("mtp."):
+        if idx_leaf is not None and not (parent.startswith("mtp.") or ".mtp." in parent):
             idx_bits = idx_leaf.get("bits", 0.0)
             if idx_bits != 8.0:
                 errors.append(

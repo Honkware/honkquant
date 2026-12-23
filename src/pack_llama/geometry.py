@@ -43,16 +43,29 @@ def classify_tensor_role(name: str) -> tuple[str, int]:
 
     if "conv.kernel_projection" in low or "candidate_selector" in low:
         return "dflash_selector", layer_idx
-    if any(k in low for k in ("mhc", "hyper_connection", "h_pre", "h_post", "h_res")):
+    if any(
+        k in low
+        for k in (
+            "mhc",
+            "hyper_connection",
+            "h_pre",
+            "h_post",
+            "h_res",
+            "wide_residual",
+            "attention_connection",
+            "ffn_connection",
+            "shortcut_moe_reader",
+        )
+    ):
         return "mhc", layer_idx
-    if any(k in low for k in ("patch_embed", "patch_embedding")):
+    if any(k in low for k in ("patch_embed", "patch_embedding", "patch_conv")):
         return "patch_embed", layer_idx
-    if any(k in low for k in ("merger", "mm_projector", "multi_modal_projector")):
+    if any(k in low for k in ("merger", "mm_projector", "multi_modal_projector", "vision_language_adapter")):
         return "merger", layer_idx
     if any(k in low for k in ("conv1d", "a_log", "dt_bias")) or low.endswith(".d"):
         return "conv1d", layer_idx
     if (
-        any(k in low for k in ("layernorm", "rmsnorm", "layer_scalar", "aux_hidden_norms"))
+        any(k in low for k in ("layernorm", "rmsnorm", "layer_scalar", "aux_hidden_norms", "ln_pre"))
         or low in ("norm.weight", "norm.bias", "hidden_norm.weight", "hidden_norm.bias")
         or low.endswith(
             (
@@ -61,6 +74,9 @@ def classify_tensor_role(name: str) -> tuple[str, int]:
                 ".hidden_norm.weight",
                 ".hidden_norm.bias",
                 ".output_norm_enc.weight",
+                ".routed_expert_norm.weight",
+                ".shortcut_moe_pre_norm.weight",
+                ".o_norm.weight",
                 "q_norm.weight",
                 "k_norm.weight",
                 "v_norm.weight",
@@ -68,71 +84,93 @@ def classify_tensor_role(name: str) -> tuple[str, int]:
         )
     ):
         return "norm", layer_idx
-    if any(k in low for k in ("mlp.gate.weight", "block_sparse_moe.gate.weight", ".router.")):
+    if (
+        any(
+            k in low
+            for k in (
+                "mlp.gate.weight",
+                "ffn.gate.weight",
+                "block_sparse_moe.gate.weight",
+                ".router.",
+                "router_biases",
+                "load_balancing_bias",
+                "e_score_correction_bias",
+                "expert_bias",
+            )
+        )
+        or low.endswith(".gate.weight")
+    ):
         return "router", layer_idx
-    if "index_qk_proj" in low or ".indexer." in low:
+    if "index_qk_proj" in low or ".indexer." in low or "indexer_" in low:
         return "qsa_indexer", layer_idx
     if "eh_proj" in low or "fc_hidden" in low:
         return "mtp_eh", layer_idx
     if low in ("fc", "fc.weight", "fc.bias", "encoder.fc", "encoder.fc.weight", "encoder.fc.bias"):
         return "dflash_fc", -1
-    if "lm_head" in low:
+    if "lm_head" in low or low in ("output.weight", "output.bias"):
         return "lm_head", -1
-    if any(k in low for k in ("embed_tokens", "word_embeddings", ".wte.")):
+    if any(k in low for k in ("embed_tokens", "word_embeddings", ".wte.", "tok_embeddings")):
         return "embed", -1
 
-    is_vision = any(k in low for k in ("visual.", "vision_tower.", "vision_model.", "v.blk."))
+    is_vision = any(k in low for k in ("visual.", "vision_tower.", "vision_model.", "vision_encoder.", "v.blk."))
     if is_vision:
         if "qkv" in low:
             return "vit_qkv", layer_idx
         if "proj" in low and "attn" in low:
             return "vit_proj", layer_idx
-        if "fc1" in low or "up_proj" in low or "gate_proj" in low:
+        if "fc1" in low or "up_proj" in low or "gate_proj" in low or ".w1." in low or ".w3." in low:
             return "vit_fc1", layer_idx
-        if "fc2" in low or "down_proj" in low:
+        if "fc2" in low or "down_proj" in low or ".w2." in low:
             return "vit_fc2", layer_idx
         return "vit_linear", layer_idx
 
-    if any(k in low for k in ("linear_attn.", "mamba.", "ssm.")):
-        if "out_proj" in low:
+    if any(k in low for k in ("linear_attn.", "mamba.", "ssm.", "gdp.", "gated_deltanet.")) or (
+        ".mixer." in low and any(k in low for k in ("o_gate_proj", "beta_proj", "decay_proj", "w_beta", "w_decay"))
+    ):
+        if "out_proj" in low or "o_proj" in low:
             return "gdn_out", layer_idx
         return "gdn_in", layer_idx
 
-    if "shared_expert" in low:
-        if "gate_proj" in low or ".w1." in low:
+    if "routed_expert_down_proj" in low or "latent_in" in low:
+        return "expert_latent_in", layer_idx
+    if "routed_expert_up_proj" in low or "latent_out" in low:
+        return "expert_latent_out", layer_idx
+
+    if "shared_expert" in low or "shared_w1" in low or "shared_w2" in low:
+        if "gate_proj" in low or ".w1." in low or "shared_w1" in low or "linear_fc1" in low:
             return "shared_gate", layer_idx
         if "up_proj" in low or ".w3." in low:
             return "shared_up", layer_idx
-        if "down_proj" in low or ".w2." in low:
+        if "down_proj" in low or ".w2." in low or "shared_w2" in low or "linear_fc2" in low:
             return "shared_down", layer_idx
 
     if ".experts." in low or "routed_expert" in low:
-        if "gate_proj" in low or ".w1." in low:
+        if "gate_proj" in low or ".w1." in low or "fc1" in low:
             return "expert_gate", layer_idx
         if "up_proj" in low or ".w3." in low:
             return "expert_up", layer_idx
-        if "down_proj" in low or ".w2." in low:
+        if "down_proj" in low or ".w2." in low or "fc2" in low:
             return "expert_down", layer_idx
 
-    if any(k in low for k in ("self_attn.", ".attn.")):
+    if any(k in low for k in ("self_attn.", ".attn.", ".mixer.", "self_attention.")):
         if "gate_proj" in low or "o_gate_proj" in low or "g_proj" in low:
             return "attn_gate", layer_idx
-        if "qkv_proj" in low or low.endswith(".qkv"):
+        if "qkv_proj" in low or "linear_qkv" in low or low.endswith(".qkv"):
             return "attn_qkv", layer_idx
-        if "q_proj" in low:
+        if "q_proj" in low or low.endswith(".wq.weight"):
             return "attn_q", layer_idx
-        if "k_proj" in low:
+        if "k_proj" in low or low.endswith(".wk.weight"):
             return "attn_k", layer_idx
-        if "v_proj" in low:
+        if "v_proj" in low or low.endswith(".wv.weight"):
             return "attn_v", layer_idx
-        if "o_proj" in low or "out_proj" in low:
+        if "o_proj" in low or "out_proj" in low or "linear_proj" in low or low.endswith(".wo.weight"):
             return "attn_o", layer_idx
 
-    if "gate_proj" in low or ".w1." in low:
+    if "gate_proj" in low or ".w1." in low or "linear_fc1" in low:
         return "ffn_gate", layer_idx
     if "up_proj" in low or ".w3." in low:
         return "ffn_up", layer_idx
-    if "down_proj" in low or ".w2." in low:
+    if "down_proj" in low or ".w2." in low or "linear_fc2" in low:
         return "ffn_down", layer_idx
 
     return "linear", layer_idx

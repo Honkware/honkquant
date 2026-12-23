@@ -1054,11 +1054,17 @@ def _resolve_exl3_convert_module(target_module: Any) -> Any:
 
 
 def _enforce_gate_up_lockstep(bpw_map: dict[str, float]) -> dict[str, float]:
-    """Enforce K_gate == K_up hard constraint (exllamav3 Issue #502)."""
+    """Enforce K_gate == K_up hard constraint (exllamav3 Issue #502), including .w1/.w3."""
     out = dict(bpw_map)
     for key, val in list(out.items()):
         if "gate_proj" in key:
             up_key = key.replace("gate_proj", "up_proj")
+            if up_key in out and out[up_key] != val:
+                locked = max(float(val), float(out[up_key]))
+                out[key] = locked
+                out[up_key] = locked
+        elif key.endswith(".w1") or ".w1." in key:
+            up_key = key.replace(".w1", ".w3", 1) if ".w1." in key else f"{key[:-3]}.w3"
             if up_key in out and out[up_key] != val:
                 locked = max(float(val), float(out[up_key]))
                 out[key] = locked
@@ -1086,7 +1092,7 @@ def _record_su_meta(
     ptr = int(su_t.data_ptr())
     store.pop(ptr, None)
     store[ptr] = (h_out, ho_diag, x_max, int(k_dim), int(n_dim))
-    while len(store) > 2048:
+    while len(store) > 32768:
         oldest = next(iter(store))
         store.pop(oldest, None)
 
@@ -1277,7 +1283,7 @@ def install_exl3_hooks(
                                 seed=int(quant_args.get("seed", 0)),
                             )
                             entry["calls"]["sign_search"] = entry["calls"].get("sign_search", 0) + 1
-                        codebook_scale = float(getattr(mod, "codebook_scale", 1.24371088))
+                        codebook_scale = float(getattr(mod, "codebook_scale", 1.00031))
                         force_out_scales = quant_args.get("apply_out_scales")
                         quant_args["out_scales_hessian"] = False
                         apply_out_scales = True if force_out_scales is None else bool(force_out_scales)

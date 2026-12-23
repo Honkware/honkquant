@@ -508,7 +508,11 @@ def inspect_topology(
         norm_weight_means=norm_means if norm_means else None,
     )
 
-    vision_cfg = raw.get("vision_config") if isinstance(raw.get("vision_config"), dict) else {}
+    vision_cfg = (
+        raw.get("vision_config")
+        if isinstance(raw.get("vision_config"), dict)
+        else (cfg.get("vision_encoder") if isinstance(cfg.get("vision_encoder"), dict) else {})
+    )
     num_vision_layers = int(
         vision_cfg.get("depth")
         or vision_cfg.get("num_hidden_layers")
@@ -536,7 +540,7 @@ def inspect_topology(
         or any(_ATTN_GATE_TENSOR_RE.search(n) for n in names)
     )
     has_headwise_gate = bool(cfg.get("headwise_gate") or cfg.get("headwise_attn_output_gate"))
-    has_gdn = bool(traits & ArchTrait.RECURRENT_SSM)
+    has_gdn = bool(traits & ArchTrait.RECURRENT_SSM) or isinstance(cfg.get("gdp"), dict)
     is_dflash_draft, dflash_version = detect_dflash_draft(raw, cfg, archs, names)
     has_dflash2 = (not is_dflash_draft) and bool(
         cfg.get("dflash_config")
@@ -544,12 +548,19 @@ def inspect_topology(
         or any(_DFLASH_TENSOR_RE.search(n) for n in names)
     )
     has_ple = bool(cfg.get("ple_dim") or cfg.get("attn_residual"))
+    residual_cfg = cfg.get("residual") if isinstance(cfg.get("residual"), dict) else {}
     has_mhc = bool(
         cfg.get("hc_mult")
         or cfg.get("hc_count")
         or cfg.get("hyper_connections")
         or cfg.get("wide_residual_num_streams")
-        or any(".mhc." in n or "hyper_connection" in n for n in names)
+        or isinstance(cfg.get("wide_residual"), dict)
+        or isinstance(residual_cfg.get("wide_residual"), dict)
+        or any(
+            k in n
+            for n in names
+            for k in (".mhc.", "hyper_connection", "attention_connection", "ffn_connection", "wide_residual")
+        )
     )
     has_qsa = bool(
         cfg.get("index_n_heads")

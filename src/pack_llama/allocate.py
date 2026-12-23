@@ -42,15 +42,16 @@ _EMPIRICAL_EXL3_RD: dict[float, float] = {
 def default_allowed_bits(target_bpw: float) -> tuple[float, ...]:
     """Return balanced EXL3 candidate bitrates bracketing target_bpw up to 8.0."""
     tb = float(target_bpw)
-    lo = max(1.5, round((tb - 1.0) * 2.0) / 2.0)
+    pool = (1.0, *_STANDARD_EXL3_BITS) if tb <= 1.85 else _STANDARD_EXL3_BITS
+    lo = max(pool[0], round((tb - 1.0) * 2.0) / 2.0)
     hi = min(8.0, round((tb + 2.0) * 2.0) / 2.0)
-    bits = tuple(b for b in _STANDARD_EXL3_BITS if lo <= b <= hi)
+    bits = tuple(b for b in pool if lo <= b <= hi)
     if len(bits) >= 2:
         return bits
-    below = [b for b in _STANDARD_EXL3_BITS if b <= tb]
-    above = [b for b in _STANDARD_EXL3_BITS if b >= tb]
+    below = [b for b in pool if b <= tb]
+    above = [b for b in pool if b >= tb]
     picked = sorted(set(([below[-1]] if below else []) + ([above[0]] if above else [])))
-    return tuple(picked) if picked else _STANDARD_EXL3_BITS
+    return tuple(picked) if picked else pool
 
 
 def _apply_hybrid_full_attn_floor(
@@ -2248,14 +2249,15 @@ def measure_adjoint_sensitivities_streamed(
                         payload["hout"] = _pack_upper_tri_f32(cov_mean)
                     save_file(payload, str(hout_root / f"{name}.safetensors"))
             else:
-                w32 = fallback_reader.get_tensor(f"{name}.weight", device="cpu", dtype=torch.float32)
-                if w32 is not None:
-                    raw_sens[name] = max(float((w32 * w32).sum().item()) / 12.0, 1e-18)
-                else:
-                    in_f, out_f = linear_shapes[name]
-                    raw_sens[name] = max(float(in_f * out_f) / 12.0, 1e-18)
+                raw_sens[name] = -1.0
     finally:
         fallback_reader.close()
+
+    _active_vals = [v for v in raw_sens.values() if v > 0.0]
+    _med_active = float(np.median(_active_vals)) if _active_vals else 1e-6
+    for name in list(raw_sens):
+        if raw_sens[name] <= 0.0:
+            raw_sens[name] = _med_active
 
     if hout_root is not None and raw_sens:
         (hout_root / "_fisher_sens.json").write_text(
@@ -3555,7 +3557,8 @@ def build_moe_hybrid_recipe(
         raise ValueError("tensor_numels must be non-empty")
 
     base_b = float(expert_base_bits if expert_base_bits is not None else round(float(target_bpw) * 2.0) / 2.0)
-    floor_b = float(expert_floor_bits if expert_floor_bits is not None else max(2.0, base_b - 0.5))
+    default_floor = 1.0 if float(target_bpw) < 1.85 else (1.5 if float(target_bpw) < 2.5 else max(2.0, base_b - 0.5))
+    floor_b = float(expert_floor_bits if expert_floor_bits is not None else default_floor)
     total_numel = sum(int(v) for v in tensor_numels.values())
     budget_bits = float(total_numel) * float(target_bpw)
 
@@ -3572,7 +3575,7 @@ def build_moe_hybrid_recipe(
                     break
             expert_layers.setdefault(lidx, []).append(name)
             bits[name] = base_b
-        elif ".self_attn." in low or ".attn." in low:
+        elif ".self_attn." in low or ".attn." in low or ".mixer." in low:
             bits[name] = float(attn_bits)
         elif ".conv." in low or "linear_attn" in low or "mamba" in low:
             bits[name] = float(conv_bits)
@@ -3707,19 +3710,24 @@ def _collect_shaped_targets(mod: Any) -> list[tuple[str, list[Any], str]]:
         elif GatedDeltaNet and isinstance(m, GatedDeltaNet):
             _add_group(m, "qkvz", [getattr(m, "qkv_proj", None), getattr(m, "z_proj", None)])
         if BlockSparseMLP and isinstance(m, BlockSparseMLP):
-            experts = [
+            up_gates = [
                 lin
-                for lin in (
-                    list(getattr(m, "gates", []))
-                    + list(getattr(m, "ups", []))
-                    + list(getattr(m, "downs", []))
-                )
+                for lin in (list(getattr(m, "gates", [])) + list(getattr(m, "ups", [])))
                 if lin is not None and getattr(lin, "qmap", None) is not None
             ]
-            if experts:
-                qbk = str(getattr(experts[0], "qbits_key", "bits"))
-                targets.append((f"{m.key}.experts", experts, qbk))
-                grouped_ids.update(id(lin) for lin in experts)
+            downs = [
+                lin
+                for lin in list(getattr(m, "downs", []))
+                if lin is not None and getattr(lin, "qmap", None) is not None
+            ]
+            if up_gates:
+                qbk = str(getattr(up_gates[0], "qbits_key", "bits"))
+                targets.append((f"{m.key}.experts.w1", up_gates, qbk))
+                grouped_ids.update(id(lin) for lin in up_gates)
+            if downs:
+                qbk = str(getattr(downs[0], "qbits_key", "bits"))
+                targets.append((f"{m.key}.experts.w2", downs, qbk))
+                grouped_ids.update(id(lin) for lin in downs)
         elif GatedMLP and isinstance(m, GatedMLP):
             gates = list(getattr(m, "gates", []))
             ups = list(getattr(m, "ups", []))

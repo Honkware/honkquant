@@ -510,7 +510,29 @@ def build_parser() -> argparse.ArgumentParser:
     pub.add_argument("-m", "--message", dest="message", default="Upload pack-llama EXL3 checkpoint", help="Commit message for HF upload")
     pub.set_defaults(fn=_cmd_publish)
 
+    cm = sub.add_parser(
+        "convert-mistral",
+        help="Losslessly convert Mistral consolidated NemoChonk checkpoint to HF format preserving MXFP4/FP8 packing",
+    )
+    cm.add_argument("-i", "--in-dir", dest="in_dir", required=True, help="Mistral consolidated source directory")
+    cm.add_argument("-o", "--out-dir", dest="out_dir", required=True, help="Output HF NemoChonkForConditionalGeneration directory")
+    cm.add_argument("--dry-run", action="store_true", help="Validate key mapping without writing shards")
+    cm.set_defaults(fn=_cmd_convert_mistral)
+
     return p
+
+
+def _cmd_convert_mistral(args: argparse.Namespace) -> int:
+    from .mistral_convert import convert_mistral_nemochonk_to_hf
+
+    res = convert_mistral_nemochonk_to_hf(
+        args.in_dir,
+        args.out_dir,
+        dry_run=bool(args.dry_run),
+        log=lambda msg: print(f"[pack-llama] {msg}", file=sys.stderr, flush=True),
+    )
+    print(json.dumps(res, indent=2))
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:

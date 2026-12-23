@@ -786,7 +786,8 @@ def compile_recipe_from_sc_measure(
         ref_rfn = float(r.get("anchor_rfn", 0.145))
 
         is_head = r.get("qbits_key") == "head_bits" or key.endswith("lm_head")
-        is_idx = "index_qk_proj" in key or "indexer" in key
+        is_nemochonk = "nemochonk" in topo.arch.lower() or topo.activation_fn == "squared_relu"
+        is_idx = (not is_nemochonk) and ("index_qk_proj" in key or "indexer" in key)
         pinned = 8.0 if (topo.has_qsa_indexer and is_idx) else None
 
         if pinned is not None:
@@ -881,53 +882,73 @@ def build_launch_recipe(
     """Build trait-driven stock exllamav3 YAML recipe with bitrate-calibrated structural floors."""
     hb = _snap_valid_exl3_bit(8.0 if head_bits is None else head_bits)
     base_b = _snap_valid_exl3_bit(target_bpw)
+    is_nemochonk = "nemochonk" in topo.arch.lower() or topo.activation_fn == "squared_relu"
     entries: list[tuple[str, float]] = [("*", base_b)]
 
-    if topo.has_qsa_indexer:
+    if topo.has_qsa_indexer and not is_nemochonk:
         entries.append(("*.self_attn.indexer.index_qk_proj", 8.0))
         entries.append(("*.index_qk_proj", 8.0))
 
     if topo.is_moe:
-        attn_floor = _snap_valid_exl3_bit(min(8.0, max(4.0, target_bpw + 2.0)))
-        if target_bpw <= 2.0:
+        attn_floor = _snap_valid_exl3_bit(min(8.0, max(3.5 if target_bpw < 2.0 else 4.0, target_bpw + 2.0)))
+        if target_bpw <= 1.85:
+            gu_b, dn_b = 1.5, 1.5
+        elif target_bpw <= 2.0:
             gu_b, dn_b = 1.5, 2.0
         elif target_bpw <= 2.6:
             gu_b, dn_b = 2.0, 2.5
         elif target_bpw <= 3.2:
             gu_b, dn_b = 2.5, 3.5
-        elif target_bpw <= 4.1:
+        elif target_bpw <= 4.15:
             gu_b, dn_b = 3.5, 4.0
         else:
             gu_b, dn_b = 4.0, 5.0
 
-        entries.append(("*.self_attn.*", attn_floor))
-        if topo.has_gdn_or_mamba:
+        if is_nemochonk:
+            # NemoChonk (exllamav3 v1.7.5) uses .mixer.* (GDP + sparse MQA), .ffn.shared_w1/w2,
+            # and unquantized DSAIndexer (qmap=None).
+            latent_b = 6.0 if target_bpw <= 2.0 else 8.0
+            entries.append(("*.mixer.*", attn_floor))
+            if topo.has_shared_expert:
+                entries.append(("*.ffn.shared_w1", attn_floor))
+                entries.append(("*.ffn.shared_w2", attn_floor))
             entries.extend(
                 [
-                    ("*.linear_attn.in_proj_qkv", attn_floor),
-                    ("*.linear_attn.in_proj_z", attn_floor),
-                    ("*.linear_attn.out_proj", attn_floor),
-                ]
-            )
-        if topo.has_shared_expert:
-            entries.append(("*.mlp.shared_expert.*", attn_floor))
-        if topo.activation_fn == "squared_relu":
-            entries.extend(
-                [
-                    ("*.ffn.routed_expert_down_proj", 8.0),
-                    ("*.ffn.routed_expert_up_proj", 8.0),
+                    ("*.ffn.routed_expert_down_proj", latent_b),
+                    ("*.ffn.routed_expert_up_proj", latent_b),
                     ("*.ffn.experts.*.w1", gu_b),
                     ("*.ffn.experts.*.w2", dn_b),
                 ]
             )
         else:
-            entries.extend(
-                [
-                    ("*.mlp.experts.*.gate_proj", gu_b),
-                    ("*.mlp.experts.*.up_proj", gu_b),
-                    ("*.mlp.experts.*.down_proj", dn_b),
-                ]
-            )
+            entries.append(("*.self_attn.*", attn_floor))
+            if topo.has_gdn_or_mamba:
+                entries.extend(
+                    [
+                        ("*.linear_attn.in_proj_qkv", attn_floor),
+                        ("*.linear_attn.in_proj_z", attn_floor),
+                        ("*.linear_attn.out_proj", attn_floor),
+                    ]
+                )
+            if topo.has_shared_expert:
+                entries.append(("*.mlp.shared_expert.*", attn_floor))
+            if topo.activation_fn == "squared_relu":
+                entries.extend(
+                    [
+                        ("*.ffn.routed_expert_down_proj", 8.0),
+                        ("*.ffn.routed_expert_up_proj", 8.0),
+                        ("*.ffn.experts.*.w1", gu_b),
+                        ("*.ffn.experts.*.w2", dn_b),
+                    ]
+                )
+            else:
+                entries.extend(
+                    [
+                        ("*.mlp.experts.*.gate_proj", gu_b),
+                        ("*.mlp.experts.*.up_proj", gu_b),
+                        ("*.mlp.experts.*.down_proj", dn_b),
+                    ]
+                )
     elif topo.nope_layers or topo.is_hybrid:
         slide_b = 4 if target_bpw <= 4.1 else 5
         nope_b = 5 if target_bpw <= 4.1 else 6
@@ -1188,22 +1209,63 @@ def estimate_model_footprint(
                 continue
             seen_keys.add(key)
             shape = meta.get("shape", ())
+            dtype_str = str(meta.get("dtype", "BF16")).upper()
             numel = math.prod(int(d) for d in shape) if shape else 0
             total_params += numel
-            b_bf16 = numel * 2
+            if dtype_str == "U8" and key.endswith(".weight"):
+                b_raw = numel
+                b_bf16 = numel * 4  # packed MXFP4: 2 weights per byte
+            elif dtype_str in ("F8_E4M3", "F8_E5M2"):
+                b_raw = numel
+                b_bf16 = numel * 2
+            elif dtype_str == "F32":
+                b_raw = numel * 4
+                b_bf16 = numel * 2
+            else:
+                b_raw = numel * 2
+                b_bf16 = numel * 2
+            _ = b_raw
             m = _LAYER_IDX_HDR_RE.search(key)
-            if m:
+            if m and not any(s in key for s in ("vision_encoder", "vision_tower", "visual.", "mtp")):
                 l_idx = int(m.group(1))
                 layer_bytes[l_idx] = layer_bytes.get(l_idx, 0) + b_bf16
-            if "lm_head" in key:
+            if "lm_head" in key or key in ("output.weight", "output.bias"):
                 head_bytes += b_bf16
-            if "embed_tokens" in key:
+            if "embed_tokens" in key or "tok_embeddings" in key:
                 embed_bytes += b_bf16
             if (
                 len(shape) == 2
-                and not any(s in key for s in ("vision_tower", "visual.", "multi_modal_projector"))
+                and not any(
+                    s in key
+                    for s in (
+                        "vision_tower",
+                        "vision_encoder",
+                        "visual.",
+                        "multi_modal_projector",
+                        "mtp_layers",
+                        "mtp.",
+                    )
+                )
                 and (
-                    (m is not None and key.endswith(_DECODER_LINEAR_SUFFIXES))
+                    (
+                        m is not None
+                        and (
+                            key.endswith(_DECODER_LINEAR_SUFFIXES)
+                            or key.endswith(
+                                (
+                                    ".shared_w1.weight",
+                                    ".shared_w2.weight",
+                                    ".routed_expert_down_proj.weight",
+                                    ".routed_expert_up_proj.weight",
+                                    ".o_gate_proj.weight",
+                                    ".linear_qkv.weight",
+                                    ".linear_proj.weight",
+                                    ".linear_fc1.weight",
+                                    ".linear_fc2.weight",
+                                )
+                            )
+                        )
+                    )
                     or (
                         is_dflash_draft
                         and (
@@ -1213,7 +1275,7 @@ def estimate_model_footprint(
                     )
                 )
             ):
-                tensor_numels[key[:-7]] = numel
+                tensor_numels[key[:-7]] = numel * 2 if dtype_str == "U8" else numel
 
     gib = float(1024**3)
     bf16_gb = round(total_params * 2 / gib, 2)
@@ -1976,14 +2038,20 @@ def run_quant_job(
                             f_h = pool.submit(_run_hout_task)
                             f_s = pool.submit(_run_shaped_task)
                             f_s.result()
-                            f_h.result()
-                        has_valid_cached_hout = True
-                        eff_hessians_dir = adj_hout_dir
+                            try:
+                                f_h.result()
+                                has_valid_cached_hout = True
+                                eff_hessians_dir = adj_hout_dir
+                            except Exception as h_exc:
+                                _warn(f"parallel hout_diag pass failed (keeping shaped_sens): {h_exc}")
                     else:
                         if need_hout:
-                            _run_hout_task()
-                            has_valid_cached_hout = True
-                            eff_hessians_dir = adj_hout_dir
+                            try:
+                                _run_hout_task()
+                                has_valid_cached_hout = True
+                                eff_hessians_dir = adj_hout_dir
+                            except Exception as h_exc:
+                                _warn(f"hout_diag pass failed (continuing with shaped_sens): {h_exc}")
                         _run_shaped_task()
 
                     yaml_text, _ = compile_recipe_from_sc_measure(
@@ -2316,9 +2384,12 @@ def run_quant_job(
                 refit_rounds=cfg.kron_refit_rounds,
                 traits=topo.traits,
             )
+            from .geometry import classify_tensor_role as _classify_role
+
             encode_hook_status = encode_mod.install_exl3_hooks(
                 enc_cfg,
                 target_module=resolved_quant_mod,
+                role_resolver=lambda k: _classify_role(k)[0],
             )
         except ModuleNotFoundError:
             encode_hook_status = {}

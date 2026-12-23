@@ -974,6 +974,16 @@ def load_shard_map(model_dir: Any) -> dict[str, str]:
 
         with safe_open(str(single), framework="pt", device="cpu") as f:
             return {str(k): "model.safetensors" for k in f.keys()}  # noqa: SIM118
+    shards = sorted(root.glob("*.safetensors"))
+    if shards:
+        from safetensors import safe_open
+
+        out: dict[str, str] = {}
+        for shard in shards:
+            with safe_open(str(shard), framework="pt", device="cpu") as f:
+                for k in f.keys():  # noqa: SIM118
+                    out.setdefault(str(k), shard.name)
+        return out
     return {}
 
 
@@ -2106,6 +2116,8 @@ def run_exl3_block_ridge_polish(
             m = stack.pop()
             if isinstance(m, Linear):
                 key = str(getattr(m, "key", ""))
+                if ".experts." in key and key.endswith((".w2", ".down_proj")):
+                    continue
                 if any(key.endswith(sfx) for sfx in target_suffixes):
                     targets[key] = m
             stack.extend(getattr(m, "modules", []))
