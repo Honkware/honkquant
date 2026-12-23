@@ -42,7 +42,7 @@ if _HAS_TRITON:
         packed_ptr,
         scale_ptr,
         out_ptr,
-        n: tl.constexpr,
+        n,
         has_scale: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
@@ -56,7 +56,7 @@ if _HAS_TRITON:
         mask_j = offs_j < n
         ii = offs_i[:, None].to(tl.int64)
         jj = offs_j[None, :].to(tl.int64)
-        n64 = tl.full((), n, tl.int64)
+        n64 = tl.cast(n, tl.int64)
         valid_tri = mask_i[:, None] & mask_j[None, :] & (ii <= jj)
         # Row-major upper-triangular packed offset: i*n - i*(i-1)/2 + (j - i)
         idx = ii * n64 - (ii * (ii - 1)) // 2 + (jj - ii)
@@ -75,7 +75,7 @@ if _HAS_TRITON:
     def _pack_tril_kernel(
         mat_ptr,
         packed_ptr,
-        n: tl.constexpr,
+        n,
         BLOCK: tl.constexpr,
     ):
         pid_i = tl.program_id(0)
@@ -88,7 +88,7 @@ if _HAS_TRITON:
         mask_j = offs_j < n
         ii = offs_i[:, None].to(tl.int64)
         jj = offs_j[None, :].to(tl.int64)
-        n64 = tl.full((), n, tl.int64)
+        n64 = tl.cast(n, tl.int64)
         valid = mask_i[:, None] & mask_j[None, :] & (jj <= ii)
         vals = tl.load(mat_ptr + ii * n64 + jj, mask=valid, other=0.0).to(tl.float32)
         idx = (ii * (ii + 1)) // 2 + jj
@@ -98,7 +98,7 @@ if _HAS_TRITON:
     def _unpack_tril_kernel(
         packed_ptr,
         mat_ptr,
-        n: tl.constexpr,
+        n,
         BLOCK: tl.constexpr,
     ):
         pid_i = tl.program_id(0)
@@ -111,11 +111,35 @@ if _HAS_TRITON:
         mask_j = offs_j < n
         ii = offs_i[:, None].to(tl.int64)
         jj = offs_j[None, :].to(tl.int64)
-        n64 = tl.full((), n, tl.int64)
+        n64 = tl.cast(n, tl.int64)
         valid = mask_i[:, None] & mask_j[None, :] & (jj <= ii)
         idx = (ii * (ii + 1)) // 2 + jj
         vals = tl.load(packed_ptr + idx, mask=valid, other=0.0).to(tl.float32)
         tl.store(mat_ptr + ii * n64 + jj, vals, mask=valid)
+
+    @triton.jit
+    def _pack_sym_kernel(
+        mat_ptr,
+        packed_ptr,
+        n,
+        BLOCK: tl.constexpr,
+    ):
+        """Pack upper triangle of `(n, n)` FP32 symmetric matrix into 1D row-major vector."""
+        pid_i = tl.program_id(0)
+        pid_j = tl.program_id(1)
+        if pid_i > pid_j:
+            return
+        offs_i = pid_i * BLOCK + tl.arange(0, BLOCK)
+        offs_j = pid_j * BLOCK + tl.arange(0, BLOCK)
+        mask_i = offs_i < n
+        mask_j = offs_j < n
+        ii = offs_i[:, None].to(tl.int64)
+        jj = offs_j[None, :].to(tl.int64)
+        n64 = tl.cast(n, tl.int64)
+        valid = mask_i[:, None] & mask_j[None, :] & (ii <= jj)
+        vals = tl.load(mat_ptr + ii * n64 + jj, mask=valid, other=0.0).to(tl.float32)
+        idx = ii * n64 - (ii * (ii - 1)) // 2 + (jj - ii)
+        tl.store(packed_ptr + idx, vals, mask=valid)
 
 
 class _PackedSymHandle:
@@ -487,7 +511,54 @@ def install_fast_2sided_hooks(
 
         exl3_quant_mod.prepare_H_out = _fast_prepare_H_out
 
-    # 3. Hook original_H -> default cache=True to eliminate repeated unrotate_H
+    # 3. Hook blockwise_preapply_had_r_ / _l_ -> EXL3 ext.had_r_128 + Triton had_l_128
+    ext_had_r_128 = None
+    try:
+        from exllamav3.ext import exllamav3_ext as _ext
+
+        ext_had_r_128 = getattr(_ext, "had_r_128", None)
+    except Exception:
+        ext_had_r_128 = None
+
+    if ext_had_r_128 is not None and hasattr(exl3_quant_mod, "blockwise_preapply_had_r_"):
+        originals["blockwise_preapply_had_r_"] = exl3_quant_mod.blockwise_preapply_had_r_
+        orig_had_r = exl3_quant_mod.blockwise_preapply_had_r_
+
+        def _fast_blockwise_had_r_(x: torch.Tensor, had_dim: int):
+            if had_dim == 128 and x.is_cuda and x.dtype == torch.float32 and x.is_contiguous() and x.shape[-1] % 128 == 0:
+                x2d = x.view(-1, x.shape[-1])
+                ext_had_r_128(x2d, x2d, None, None, 1.0)
+                return
+            return orig_had_r(x, had_dim)
+
+        exl3_quant_mod.blockwise_preapply_had_r_ = _fast_blockwise_had_r_
+
+    # 4. Hook original_H + unrotate_H -> cache H_orig to eliminate quantize.py:2181 double unrotate_H
+    unrot_cache: dict[tuple[int, tuple[int, ...], int], tuple[torch.Tensor, torch.Tensor]] = {}
+    unrot_order: list[tuple[int, tuple[int, ...], int]] = []
+
+    if hasattr(exl3_quant_mod, "unrotate_H"):
+        originals["unrotate_H"] = exl3_quant_mod.unrotate_H
+        orig_unrotate_H = exl3_quant_mod.unrotate_H
+
+        def _fast_unrotate_H(H: torch.Tensor, su: torch.Tensor):
+            dev_idx = H.device.index if H.device.type == "cuda" else -1
+            ckey = (id(su), tuple(H.shape), dev_idx)
+            entry = unrot_cache.get(ckey)
+            if entry is not None and entry[0] is su:
+                return entry[1]
+            res = orig_unrotate_H(H, su)
+            # Keep a small bounded 2-entry cache (covers active layer's H_in across siblings + refit_scales).
+            # Strong ref to `su` prevents Python from reusing id(su) while cached.
+            if len(unrot_order) >= 2:
+                evict = unrot_order.pop(0)
+                unrot_cache.pop(evict, None)
+            unrot_cache[ckey] = (su, res)
+            unrot_order.append(ckey)
+            return res
+
+        exl3_quant_mod.unrotate_H = _fast_unrotate_H
+
     if hasattr(exl3_quant_mod, "original_H"):
         originals["original_H"] = exl3_quant_mod.original_H
         orig_original_H = exl3_quant_mod.original_H
@@ -497,7 +568,7 @@ def install_fast_2sided_hooks(
 
         exl3_quant_mod.original_H = _fast_original_H
 
-    # 4. Hook refit_scales -> larger default chunk (32768) so 19968-wide gate/up cache HW
+    # 5. Hook refit_scales -> larger default chunk (32768) so 19968-wide gate/up cache HW
     if hasattr(exl3_quant_mod, "refit_scales"):
         originals["refit_scales"] = exl3_quant_mod.refit_scales
         orig_refit = exl3_quant_mod.refit_scales
@@ -509,7 +580,7 @@ def install_fast_2sided_hooks(
 
         exl3_quant_mod.refit_scales = _fast_refit_scales
 
-    # 5. Hook convert_mod.get_H_data -> return _PackedSymHandle for packed 1D hout
+    # 6. Hook convert_mod.get_H_data -> return _PackedSymHandle for packed 1D hout
     if convert_mod is not None and hasattr(convert_mod, "get_H_data"):
         conv_originals["get_H_data"] = convert_mod.get_H_data
         orig_unpack_sym = getattr(convert_mod, "unpack_sym", None)
@@ -550,6 +621,7 @@ def install_fast_2sided_hooks(
         "convert_mod": convert_mod,
         "originals": originals,
         "conv_originals": conv_originals,
+        "unrot_cache": unrot_cache,
     }
 
 
@@ -563,6 +635,9 @@ def remove_fast_2sided_hooks(handle: dict[str, Any]) -> None:
     if cmod is not None:
         for name, fn in handle.get("conv_originals", {}).items():
             setattr(cmod, name, fn)
+    uc = handle.get("unrot_cache")
+    if isinstance(uc, dict):
+        uc.clear()
 
 
 __all__ = [
