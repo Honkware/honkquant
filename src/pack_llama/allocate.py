@@ -2559,7 +2559,6 @@ def _measure_block_kl_exl3_streamed(
 
         # Pass 0: clean reference sweep, caching inputs only at steps that own probe-quantized blocks.
         saved_step_states: dict[int, list[Any]] = {}
-        saved_step_params: dict[int, list[dict[str, Any]]] = {}
         block_specs: list[tuple[int, str, list[str]]] = []
         tensor_numels: dict[str, int] = {}
         block_to_linears: dict[str, list[str]] = {}
@@ -2578,7 +2577,6 @@ def _measure_block_kl_exl3_streamed(
                         tensor_numels[k] = int(lin.in_features) * int(lin.out_features)
                 if step_blocks:
                     saved_step_states[idx] = [_clone_state(s) for s in cur_states]
-                    saved_step_params[idx] = [dict(p) for p in cur_params]
                     for bkey, keys in step_blocks.items():
                         block_specs.append((idx, bkey, keys))
                         block_to_linears[bkey] = keys
@@ -2649,7 +2647,9 @@ def _measure_block_kl_exl3_streamed(
                                             swapped.append((r_lin, r_lin.inner))
                                             r_lin.inner = p_lin.inner
                                     try:
-                                        b_params = [dict(p) for p in saved_step_params[idx]]
+                                        b_params = [{} for _ in seqs_cpu]
+                                        for s_row, p_row in zip(seqs_cpu, b_params, strict=True):
+                                            ref_model.prepare_inputs(s_row, p_row)
                                         b_states = _run_module_rows(
                                             ref_mod,
                                             ref_inst,
