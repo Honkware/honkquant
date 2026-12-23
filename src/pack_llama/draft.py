@@ -965,10 +965,17 @@ def _dflash2_block_autograd_forward(
 
     y_mlp_in = _apply_rms_weight(x, blk.mlp_norm, norm_eps)
     y_mlp_conv, m_dyn = _conv_prepare(blk.mlp_conv, y_mlp_in)
-    gate_out = _lin(blk.mlp.gate_proj, y_mlp_conv)
-    up_out = _lin(blk.mlp.up_proj, y_mlp_conv)
-    act_out = F.silu(gate_out) * up_out
-    m_out = _lin(blk.mlp.down_proj, act_out)
+    gates = getattr(blk.mlp, "gates", None) or [blk.mlp.gate_proj]
+    ups = getattr(blk.mlp, "ups", None) or [blk.mlp.up_proj]
+    downs = getattr(blk.mlp, "downs", None) or [blk.mlp.down_proj]
+    m_out = None
+    for g_mod, u_mod, d_mod in zip(gates, ups, downs, strict=True):
+        gate_out = _lin(g_mod, y_mlp_conv)
+        up_out = _lin(u_mod, y_mlp_conv)
+        act_out = F.silu(gate_out) * up_out
+        part = _lin(d_mod, act_out)
+        m_out = part if m_out is None else (m_out + part)
+    assert m_out is not None
     x = _conv_finish(blk.mlp_conv, m_out, m_dyn, x)
     return x
 
