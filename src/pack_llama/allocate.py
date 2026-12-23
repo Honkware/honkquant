@@ -1092,21 +1092,30 @@ def generate_recipe(
 
     # Enforce hard K_gate == K_up lockstep (exllamav3 Issue #502) for gate_proj/up_proj and w1/w3.
     for key in list(overrides.keys()):
-        if "gate_proj" in key and ".self_attn." not in key:
-            mate = key.replace("gate_proj", "up_proj")
+        if key.endswith(".gate_proj") and ".self_attn." not in key:
+            mate = key[:-len("gate_proj")] + "up_proj"
         elif key.endswith(".w1"):
             mate = key[:-3] + ".w3"
         else:
             role, _ = classify_tensor_role(key)
             mate = (
                 key.replace("gate_proj", "up_proj")
-                if role in ("ffn_gate", "expert_gate", "shared_gate") and "gate_proj" in key
+                if role in ("ffn_gate", "expert_gate", "shared_gate") and key.endswith(".gate_proj")
                 else ""
             )
         if mate and mate in overrides and overrides[key] != overrides[mate]:
             locked = max(overrides[key], overrides[mate])
             overrides[key] = locked
             overrides[mate] = locked
+
+    # Enforce GDP3 / GatedDeltaNetSplit lockstep: {q_proj, k_proj, v_proj, o_gate_proj} share identical EXL3 K.
+    gdp3_parents = {k.rsplit(".", 1)[0] for k in overrides if k.endswith(".o_gate_proj") and "." in k}
+    for parent in sorted(gdp3_parents):
+        sibs = [f"{parent}.{leaf}" for leaf in ("q_proj", "k_proj", "v_proj", "o_gate_proj") if f"{parent}.{leaf}" in overrides]
+        if len(sibs) > 1:
+            locked = max(overrides[s] for s in sibs)
+            for s in sibs:
+                overrides[s] = locked
 
     # Enforce uniform expert bitrate per (layer, role) for exl3_moe_coop_dp4a.
     expert_groups: dict[str, list[str]] = {}

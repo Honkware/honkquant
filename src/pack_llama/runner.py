@@ -810,6 +810,11 @@ def compile_recipe_from_sc_measure(
     median_alpha = max(1.2, min(2.6, median_alpha))
     base_allowed = default_allowed_bits(target_bpw)
 
+    gdp3_parents = {
+        str(r["key"]).rsplit(".", 1)[0]
+        for r in results
+        if str(r["key"]).endswith(".o_gate_proj") and "." in str(r["key"])
+    }
     groups: list[TensorGroupSens] = []
     members_by_key: dict[str, list[str]] = {}
     for r, raw_a in zip(results, per_tensor_raw_alpha, strict=True):
@@ -864,7 +869,10 @@ def compile_recipe_from_sc_measure(
         kl_map = {b: sens * ((ref_rfn * (bit_ratio ** (b - ref_k))) ** alpha_t) for b in allowed}
 
         coupled: str | None = None
-        if ".experts" in key and (key.endswith(".gate_proj") or key.endswith(".up_proj")):
+        parent_k, _, leaf_k = key.rpartition(".")
+        if parent_k in gdp3_parents and leaf_k in ("q_proj", "k_proj", "v_proj", "o_gate_proj"):
+            coupled = f"{parent_k}.gdp3_qkvg"
+        elif ".experts" in key and (key.endswith(".gate_proj") or key.endswith(".up_proj")):
             coupled = key.rsplit(".", 1)[0] + ".gate_up"
         elif ".experts" in key and (key.endswith(".w1") or key.endswith(".w3")):
             coupled = key.rsplit(".", 1)[0] + ".w1_w3"
