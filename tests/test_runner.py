@@ -922,13 +922,20 @@ def test_two_level_cached_prep_uses_fisher_sens_and_couples_moe(tmp_path: Path) 
     for tn in t_names:
         save_file({"hout_diag": torch.ones((128,), dtype=torch.float32)}, str(hout_dir / f"{tn}.safetensors"))
     (prep_root / "block_kl.json").write_text(
-        json.dumps({"probe_bpw": 2.5, "block_kl": {"0.self_attn": 1.0}}),
+        json.dumps({"probe_bpw": 2.5, "block_kl": {"model.layers.0.self_attn": 1.0}}),
         encoding="utf-8",
     )
     footprint = {"tensor_numels": {tn: 128 * 128 for tn in t_names}}
 
     rcp_legacy = tmp_path / "legacy.yaml"
-    assert _build_two_level_from_cached_prep(prep_root, footprint, 3.0, 6, rcp_legacy, 2.5)
+    assert _build_two_level_from_cached_prep(
+        prep_root,
+        footprint,
+        3.0,
+        head_bits=6,
+        recipe_path=rcp_legacy,
+        probe_bpw=2.5,
+    )
     legacy_bits = yaml.safe_load(rcp_legacy.read_text(encoding="utf-8"))["overrides"]
 
     (hout_dir / "_fisher_sens.json").write_text(
@@ -943,7 +950,14 @@ def test_two_level_cached_prep_uses_fisher_sens_and_couples_moe(tmp_path: Path) 
         encoding="utf-8",
     )
     rcp_fisher = tmp_path / "fisher.yaml"
-    assert _build_two_level_from_cached_prep(prep_root, footprint, 3.0, 6, rcp_fisher, 2.5)
+    assert _build_two_level_from_cached_prep(
+        prep_root,
+        footprint,
+        3.0,
+        head_bits=6,
+        recipe_path=rcp_fisher,
+        probe_bpw=2.5,
+    )
     fisher_bits = yaml.safe_load(rcp_fisher.read_text(encoding="utf-8"))["overrides"]
 
     # With true Fisher, q_proj must strictly outrank the other projections (unlike uniform legacy).
@@ -968,8 +982,8 @@ def test_two_level_cached_prep_uses_fisher_sens_and_couples_moe(tmp_path: Path) 
         "model.layers.0.mlp.experts.1.w2": 1.0,
     }
     moe_rcp = tmp_path / "moe.yaml"
-    _, sol = build_two_level_tensor_milp_recipe(
-        {"0.mlp": 0.5},
+    _, sol, _ = build_two_level_tensor_milp_recipe(
+        {"model.layers.0.mlp.experts": 0.5},
         moe_numels,
         moe_sens,
         target_bpw=3.0,
@@ -981,5 +995,5 @@ def test_two_level_cached_prep_uses_fisher_sens_and_couples_moe(tmp_path: Path) 
     assert mb["model.layers.0.mlp.experts.0.w1"] == mb["model.layers.0.mlp.experts.0.w3"]
     assert mb["model.layers.0.mlp.experts.0.w1"] == mb["model.layers.0.mlp.experts.1.w1"]
     assert mb["model.layers.0.mlp.experts.0.w2"] == mb["model.layers.0.mlp.experts.1.w2"]
-    assert sol.achieved_bpw <= 3.0 + 1e-6
+    assert sol.total_bits / sum(moe_numels.values()) <= 3.0 + 1e-6
 
