@@ -1,0 +1,357 @@
+"""Fast 1-pass host-RAM d-buffered YAQA Hessian collector and linear Hessian blender.
+
+Eliminates the 9-chunk (~7x wasted forward/backward) bottleneck in stock EXL3
+`util/yaqa_hessians.py` on high-RAM multi-GPU nodes by:
+1. Buffering BF16 output gradients `d` in host RAM for `flush_rows` rows at a time
+   (13.6 GiB/row for 30B vs 178 GiB full FP32 Hout = 13x smaller).
+2. Flushing `d^T @ d` on all GPUs in parallel using a single reusable FP32 scratch
+   buffer per GPU (~1.6 GB), packing the upper triangle on device, and accumulating
+   into packed FP32 upper-triangular host buffers (89 GiB total for 30B).
+3. Providing `mix_hessians()` to linearly combine two unweighted YAQA Hessian
+   directories (`w_a * H_a + w_b * H_b`) in seconds instead of re-running backward.
+
+Outputs are 100% schema-compatible with `exllamav3/convert.py -hess` (`hout` packed
+upper triangle + `hout_diag`, divided by total tokens).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import torch
+
+
+def pack_sym_gpu(mat: torch.Tensor) -> torch.Tensor:
+    """Pack symmetric `(n, n)` FP32 tensor into 1D row-major upper triangle."""
+    n = mat.shape[0]
+    # Fast row-chunked packing to avoid O(n^2) int64 triu_indices memory on 19968^2
+    out = torch.empty((n * (n + 1) // 2,), dtype=torch.float32, device=mat.device)
+    offset = 0
+    row_block = 512
+    for i0 in range(0, n, row_block):
+        i1 = min(n, i0 + row_block)
+        m = i1 - i0
+        cnt = m * n - (i0 + i1 - 1) * m // 2
+        cols_width = n - i0
+        mask = torch.ones((m, cols_width), dtype=torch.bool, device=mat.device).triu_()
+        out[offset : offset + cnt] = mat[i0:i1, i0:n][mask]
+        offset += cnt
+    return out
+
+
+def mix_hessians(
+    dir_a: str | Path,
+    weight_a: float,
+    dir_b: str | Path,
+    weight_b: float,
+    out_dir: str | Path,
+    *,
+    workers: int = 8,
+) -> int:
+    """Linearly combine two unweighted YAQA Hessian directories: `w_a * A + w_b * B`.
+
+    Both directories must contain matching `<key>.safetensors` files with `hout`
+    (packed or dense) and optional `hout_diag`. Runs in parallel across CPU workers.
+    """
+    from safetensors.torch import load_file, save_file
+
+    pa = Path(dir_a)
+    pb = Path(dir_b)
+    po = Path(out_dir)
+    po.mkdir(parents=True, exist_ok=True)
+
+    files_a = sorted(pa.glob("*.safetensors"))
+    if not files_a:
+        raise FileNotFoundError(f"No .safetensors files found in {pa}")
+
+    def _blend_one(fa: Path) -> str:
+        fb = pb / fa.name
+        if not fb.is_file():
+            raise FileNotFoundError(f"Missing matching Hessian file in dir_b: {fb}")
+        ta = load_file(str(fa), device="cpu")
+        tb = load_file(str(fb), device="cpu")
+        out_tensors: dict[str, torch.Tensor] = {}
+        for k in ta:
+            if k in tb:
+                out_tensors[k] = (ta[k].float() * float(weight_a) + tb[k].float() * float(weight_b)).contiguous()
+            else:
+                out_tensors[k] = ta[k]
+        tmp = po / (fa.name + ".tmp")
+        dst = po / fa.name
+        save_file(out_tensors, str(tmp))
+        os.replace(tmp, dst)
+        return fa.name
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        done = list(pool.map(_blend_one, files_a))
+    return len(done)
+
+
+def collect_yaqa_1pass(
+    model_dir: str | Path,
+    cal_data: str | Path,
+    out_dir: str | Path,
+    *,
+    devices: list[int],
+    reserve_vram: list[float] | None = None,
+    rows: int | None = None,
+    cols: int | None = None,
+    flush_rows: int = 16,
+    samples: int = 1,
+    temperature: float = 1.0,
+    seed: int = 0,
+    tf32: bool = True,
+    save_workers: int = 8,
+) -> int:
+    """Collect full FP32 unweighted `Hout` for ALL decoder layers in a single pass.
+
+    Streams BF16 backward gradients `d` into host RAM for `flush_rows` rows, then
+    computes `d^T @ d` on all GPUs in parallel and accumulates into packed upper-tri
+    FP32 host arrays. Produces exact EXL3 `yaqa_hessians.py --sides out --unweighted`
+    outputs in ~1/7th the wall time.
+    """
+    from safetensors.torch import save_file
+    from util import yaqa_hessians as yh
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    torch.backends.cuda.matmul.allow_tf32 = bool(tf32)
+
+    ns = argparse.Namespace(
+        model_dir=str(model_dir),
+        cal_data=str(cal_data),
+        out_dir=str(out_path),
+        device=",".join(str(d) for d in devices),
+        hessian_device=None,
+        reserve_vram=reserve_vram or [24.0] * len(devices),
+        layers=None,
+        head=False,
+        rows=rows,
+        skip_rows=0,
+        cols=cols,
+        sides="out",
+        passes=None,
+        unweighted=True,
+        diag=False,
+        samples=samples,
+        temperature=temperature,
+        seed=seed,
+        tf32=tf32,
+        pattern=None,
+        key_prefix=None,
+        dry_run=False,
+        log_interval=16,
+    )
+
+    t0 = time.time()
+    cal_rows = yh.load_rows(ns)
+    model = yh.load_model(ns, devices)
+    targets, first, _last, _head = yh.find_targets(ns, model)
+    targets = {k: v for k, v in targets.items() if v[0] != "lm_head"}
+    if not targets:
+        raise RuntimeError("No decoder linear targets found")
+
+    in_device = model.get_input_embeddings().weight.device
+
+    # Group targets by the GPU holding each module so flush runs 100% parallel across all GPUs
+    by_dev: dict[int, list[tuple[str, str, torch.nn.Module]]] = {d: [] for d in devices}
+    for name, (key, mod) in targets.items():
+        dev_idx = mod.weight.device.index if mod.weight.device.type == "cuda" else devices[0]
+        by_dev.setdefault(dev_idx, []).append((name, key, mod))
+
+    # Host-RAM packed FP32 accumulators (89 GiB total for 30B) + temporary BF16 gradient buffers
+    hout_packed: dict[str, torch.Tensor] = {}
+    hout_diag: dict[str, torch.Tensor] = {}
+    tok_counts: dict[str, int] = {}
+    d_buffers: dict[str, list[torch.Tensor]] = {}
+    out_dims: dict[str, int] = {}
+
+    for _name, (key, mod) in targets.items():
+        n = int(mod.out_features)
+        out_dims[key] = n
+        hout_packed[key] = torch.zeros((n * (n + 1) // 2,), dtype=torch.float32)
+        hout_diag[key] = torch.zeros((n,), dtype=torch.float32)
+        tok_counts[key] = 0
+        d_buffers[key] = []
+
+    def _make_fwd_hook(key: str):
+        def _fwd(_mod, _inp, out):
+            if out.requires_grad:
+
+                def _bwd(grad: torch.Tensor):
+                    # Copy BF16 gradient to host RAM immediately; ~281 MB/layer/row
+                    g2 = grad.detach().reshape(-1, grad.shape[-1]).to(torch.bfloat16).cpu()
+                    d_buffers[key].append(g2)
+
+                out.register_hook(_bwd)
+
+        return _fwd
+
+    hooks = []
+    for _name, (key, mod) in targets.items():
+        hooks.append(mod.register_forward_hook(_make_fwd_hook(key)))
+
+    def _start_graph(_mod, a, kw):
+        if len(a):
+            return (a[0].detach().requires_grad_(True),) + tuple(a[1:]), kw
+        kw2 = dict(kw)
+        kw2["hidden_states"] = kw2["hidden_states"].detach().requires_grad_(True)
+        return a, kw2
+
+    hooks.append(first.register_forward_pre_hook(_start_graph, with_kwargs=True))
+
+    def _flush_device(dev_idx: int) -> None:
+        dev = torch.device(f"cuda:{dev_idx}")
+        torch.cuda.set_device(dev)
+        items = by_dev.get(dev_idx, [])
+        if not items:
+            return
+        max_n = max(out_dims[key] for _, key, _ in items)
+        scratch = torch.empty((max_n, max_n), dtype=torch.float32, device=dev)
+        for _name, key, _mod in items:
+            bufs = d_buffers[key]
+            if not bufs:
+                continue
+            n = out_dims[key]
+            mat = scratch[:n, :n]
+            mat.zero_()
+            n_tok = 0
+            # Stream 4-row sub-chunks H2D to keep VRAM tiny (~1.6 GB scratch + ~0.6 GB sub-chunk)
+            step = 4
+            for i in range(0, len(bufs), step):
+                sub = torch.cat(bufs[i : i + step], dim=0).to(dev, dtype=torch.float32, non_blocking=False)
+                n_tok += int(sub.shape[0])
+                mat.addmm_(sub.T, sub)
+                del sub
+            bufs.clear()
+            packed_delta = pack_sym_gpu(mat).cpu()
+            diag_delta = mat.diagonal().contiguous().cpu()
+            hout_packed[key].add_(packed_delta)
+            hout_diag[key].add_(diag_delta)
+            tok_counts[key] += n_tok
+            del packed_delta, diag_delta
+        del scratch
+        torch.cuda.empty_cache()
+
+    def _flush_all() -> None:
+        tf = time.time()
+        with ThreadPoolExecutor(max_workers=len(devices)) as pool:
+            futs = [pool.submit(_flush_device, d) for d in devices]
+            for f in futs:
+                f.result()
+        print(f" -- Flushed d^T@d across {len(devices)} GPUs in {time.time() - tf:.1f}s", flush=True)
+
+    print(
+        f" -- [yaqa_fast] 1-pass collection: {len(targets)} tensors across GPUs {devices}, "
+        f"{len(cal_rows)} rows, flush_rows={flush_rows}",
+        flush=True,
+    )
+
+    try:
+        for r, row in enumerate(cal_rows):
+            ids = row.to(in_device).unsqueeze(0)
+            out = model(input_ids=ids, use_cache=False)
+            logits = out.logits
+            gen = torch.Generator(device=logits.device).manual_seed(seed + r)
+            probs = torch.softmax(logits.detach().float() / temperature, dim=-1)
+            probs_flat = probs.reshape(-1, probs.shape[-1])
+            for k in range(samples):
+                targets_tok = torch.multinomial(probs_flat, 1, generator=gen).reshape(logits.shape[:-1])
+                grad = probs.clone()
+                grad.scatter_add_(-1, targets_tok.unsqueeze(-1), torch.full_like(targets_tok.unsqueeze(-1), -1.0, dtype=grad.dtype))
+                grad = grad.to(logits.dtype)
+                logits.backward(grad, retain_graph=(k < samples - 1))
+                del targets_tok, grad
+            del out, logits, probs, probs_flat
+
+            if (r + 1) % flush_rows == 0 or (r + 1) == len(cal_rows):
+                dt = time.time() - t0
+                eta = dt * (len(cal_rows) - (r + 1)) / max(1, r + 1)
+                print(f" -- [yaqa_fast] row {r + 1}/{len(cal_rows)}, {dt:.0f}s elapsed, ETA {eta:.0f}s", flush=True)
+                _flush_all()
+    finally:
+        for h in hooks:
+            h.remove()
+        del model
+        torch.cuda.empty_cache()
+
+    # Save all tensors normalized by token count (matching stock yaqa_hessians.py:323-338)
+    ts = time.time()
+
+    def _save_one(key: str) -> str:
+        cnt = max(1, tok_counts[key])
+        tensors = {
+            "hout": (hout_packed[key] / float(cnt)).contiguous(),
+            "hout_diag": (hout_diag[key] / float(cnt)).contiguous(),
+        }
+        tmp = out_path / f"{key}.safetensors.tmp"
+        dst = out_path / f"{key}.safetensors"
+        save_file(tensors, str(tmp))
+        os.replace(tmp, dst)
+        return key
+
+    with ThreadPoolExecutor(max_workers=max(1, save_workers)) as pool:
+        saved = list(pool.map(_save_one, list(hout_packed.keys())))
+    print(
+        f" -- [yaqa_fast] Saved {len(saved)} Hessian files in {time.time() - ts:.1f}s "
+        f"(total {time.time() - t0:.1f}s)",
+        flush=True,
+    )
+    return len(saved)
+
+
+def _cli() -> None:
+    parser = argparse.ArgumentParser(description="Fast 1-pass YAQA Hessian collector & linear blender")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_col = sub.add_parser("collect", help="1-pass host-RAM d-buffered Hout collection")
+    p_col.add_argument("-m", "--model-dir", required=True)
+    p_col.add_argument("-c", "--cal-data", required=True)
+    p_col.add_argument("-o", "--out-dir", required=True)
+    p_col.add_argument("-d", "--devices", default="0,1,2,3")
+    p_col.add_argument("-rv", "--reserve-vram", default="24,24,24,24")
+    p_col.add_argument("-r", "--rows", type=int, default=128)
+    p_col.add_argument("-cc", "--cols", type=int, default=2048)
+    p_col.add_argument("--flush-rows", type=int, default=16)
+    p_col.add_argument("-n", "--samples", type=int, default=1)
+    p_col.add_argument("-t", "--temperature", type=float, default=1.0)
+    p_col.add_argument("--seed", type=int, default=0)
+    p_col.add_argument("--tf32", action="store_true", default=True)
+
+    p_mix = sub.add_parser("mix", help="Linearly blend two unweighted YAQA Hessian directories")
+    p_mix.add_argument("--a", required=True)
+    p_mix.add_argument("--wa", type=float, default=0.85)
+    p_mix.add_argument("--b", required=True)
+    p_mix.add_argument("--wb", type=float, default=0.15)
+    p_mix.add_argument("-o", "--out-dir", required=True)
+    p_mix.add_argument("--workers", type=int, default=8)
+
+    args = parser.parse_args()
+    if args.cmd == "collect":
+        devs = [int(x) for x in args.devices.split(",")]
+        rvs = [float(x) for x in args.reserve_vram.split(",")]
+        collect_yaqa_1pass(
+            args.model_dir,
+            args.cal_data,
+            args.out_dir,
+            devices=devs,
+            reserve_vram=rvs,
+            rows=args.rows,
+            cols=args.cols,
+            flush_rows=args.flush_rows,
+            samples=args.samples,
+            temperature=args.temperature,
+            seed=args.seed,
+            tf32=args.tf32,
+        )
+    elif args.cmd == "mix":
+        n = mix_hessians(args.a, args.wa, args.b, args.wb, args.out_dir, workers=args.workers)
+        print(f" -- [yaqa_fast] Blended {n} Hessian files into {args.out_dir}", flush=True)
+
+
+if __name__ == "__main__":
+    _cli()

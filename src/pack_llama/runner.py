@@ -2666,6 +2666,19 @@ def run_quant_job(
         except ModuleNotFoundError:
             encode_hook_status = {}
 
+    fast_2sided_handle: dict[str, Any] | None = None
+    fast_2sided_mod = _optional_import("fast_2sided")
+    if fast_2sided_mod is not None and resolved_quant_mod is not None:
+        lout_cache_env = os.environ.get("PACK_LLAMA_LOUT_CACHE") or None
+        if lout_cache_env is None and cfg.prep_dir is not None:
+            lout_cache_env = str(Path(cfg.prep_dir) / "lout_cache")
+        fast_2sided_handle = fast_2sided_mod.install_fast_2sided_hooks(
+            resolved_quant_mod,
+            convert_mod,
+            ribbon_width=int(os.environ.get("PACK_LLAMA_RIBBON_M", "16")),
+            lout_cache_dir=lout_cache_env,
+        )
+
     vo_handle: dict[str, Any] | None = None
     if encode_mod is not None and hasattr(encode_mod, "install_block_vo_hooks"):
         vo_handle = encode_mod.install_block_vo_hooks(convert_mod, traits=topo.traits)
@@ -2711,6 +2724,8 @@ def run_quant_job(
             vo_applied = int(vo_handle.get("stats", {}).get("vo_applied", 0))
             if encode_mod is not None and hasattr(encode_mod, "remove_block_vo_hooks"):
                 encode_mod.remove_block_vo_hooks(convert_mod, vo_handle)
+        if fast_2sided_handle is not None and fast_2sided_mod is not None:
+            fast_2sided_mod.remove_fast_2sided_hooks(fast_2sided_handle)
         if encode_hook_status and encode_mod is not None and hasattr(encode_mod, "remove_exl3_hooks"):
             encode_mod.remove_exl3_hooks(target_module=resolved_quant_mod)
 
