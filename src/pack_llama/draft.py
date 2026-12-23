@@ -894,9 +894,23 @@ def capture_draft_hessians_prefill(
         chunks.clear()
         cpu_buf_rows[k_name] = 0
 
+    # Keep large (e.g. 18944x18944) H_in accumulators on GPU when free VRAM has >= 6 GiB headroom
+    # (400x faster than CPU addmm_); otherwise fall back to buffered CPU accumulation.
+    gpu_budget = 0
+    if dev.type == "cuda" and torch.cuda.is_available():
+        free_b, _ = torch.cuda.mem_get_info(dev)
+        head_reserve = (lm_head_weight.numel() * 2) if (compute_hout and lm_head_weight is not None) else 0
+        gpu_budget = max(0, int(free_b) - head_reserve - 6 * (1024**3))
+    gpu_used_acc = 0
+
     for k, lin in sorted(linears.items()):
         in_f = int(lin.in_features)
-        acc_dev = "cpu" if in_f > 8192 else str(dev)
+        mat_bytes = in_f * in_f * 4
+        if dev.type == "cuda" and (in_f <= 8192 or (gpu_used_acc + mat_bytes <= gpu_budget)):
+            acc_dev = str(dev)
+            gpu_used_acc += mat_bytes
+        else:
+            acc_dev = "cpu"
         h_acc[k] = torch.zeros((in_f, in_f), dtype=torch.float32, device=acc_dev)
         if acc_dev == "cpu":
             cpu_bufs[k] = []
@@ -951,8 +965,14 @@ def capture_draft_hessians_prefill(
     emb_scale = float(getattr(input_layer, "input_embedding_scale", 1.0)) if input_layer is not None else 1.0
     aux_norms = list(getattr(input_layer, "aux_norms", ())) if input_layer is not None else []
     n_taps = len(tids)
+    head_d: torch.Tensor | None = (
+        lm_head_weight.to(device=dev, dtype=torch.float16)
+        if (compute_hout and lm_head_weight is not None)
+        else None
+    )
 
     try:
+        n_total_rows = len(taps_by_row)
         for row_idx, (taps, emb) in enumerate(zip(taps_by_row, embeds_by_row, strict=True)):
             if token_weights is not None and row_idx < len(token_weights):
                 current_row_w[0] = token_weights[row_idx].detach().reshape(-1)
@@ -1016,7 +1036,7 @@ def capture_draft_hessians_prefill(
                     x_prop = torch.cat(out_chunks, dim=1)
 
             # Optional exact output-Fisher hout_diag capture on one representative chunk per row.
-            if compute_hout and lm_head_weight is not None and blocks:
+            if compute_hout and head_d is not None and blocks:
                 captured_out_refs.clear()
                 c_end = min(b_len, stride)
                 with torch.enable_grad():
@@ -1046,8 +1066,7 @@ def capture_draft_hessians_prefill(
                             is_causal=True,
                         )
                     h_post = _apply_rms_weight(xg_cur, final_norm)
-                    head_d = lm_head_weight.to(device=dev, dtype=torch.float32)
-                    logits_g = F.linear(h_post, head_d)
+                    logits_g = F.linear(h_post.to(head_d.dtype), head_d).float()
                     with torch.no_grad():
                         top_vals, top_idx = torch.topk(logits_g.detach(), k=min(int(top_k), head_d.shape[0]), dim=-1)
                         p_ref = torch.softmax(top_vals, dim=-1)
@@ -1067,6 +1086,12 @@ def capture_draft_hessians_prefill(
                             hout_acc[dk].add_(dv)
                             hout_counts[dk] += 1
                     captured_out_refs.clear()
+            if (row_idx + 1) % 32 == 0 or (row_idx + 1) == n_total_rows:
+                print(
+                    f"[pack-llama] draft hess capture: {row_idx + 1}/{n_total_rows} rows",
+                    file=sys.stderr,
+                    flush=True,
+                )
         for k_name in list(cpu_bufs):
             _flush_cpu_buf(k_name)
     finally:
