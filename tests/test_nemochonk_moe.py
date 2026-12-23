@@ -93,13 +93,14 @@ def test_mistral_key_mapping_shortcut_moe_and_qscale() -> None:
         "vision_encoder.transformer.layers.0.attention.wq.weight",
     ]
     km = build_key_mapping(_SAMPLE_PARAMS, keys)
-    assert km["layers.5.attention.wq.qscale_weight"] == "model.language_model.layers.3.mixer.q_proj.weight_scale"
-    assert km["layers.5.attention.indexer.wq_b.qscale_weight"] == "model.language_model.layers.3.mixer.indexer_wq_b.weight_scale"
-    assert km["layers.5.shared_experts.w1.qscale_weight"] == "model.language_model.layers.3.ffn.shared_w1.weight_scale"
+    assert "layers.5.attention.wq.qscale_weight" not in km
+    assert "layers.5.attention.indexer.wq_b.qscale_weight" not in km
+    assert "layers.5.shared_experts.w1.qscale_weight" not in km
+    assert "mtp_linear.qscale_weight" not in km
+    assert km["layers.5.experts.0.w1.weight_scale"] == "model.language_model.layers.3.ffn.experts.0.w1.weight_scale"
     assert km["layers.12.experts.0.w1.weight"] == "model.language_model.layers.7.ffn.experts.0.w1.weight"
     assert km["layers.0.attention_connection.writer.discount.retention_logit"] == "model.language_model.layers.0.attention_connection.writer.retention_logit"
     assert km["mtp_linear.weight"] == "mtp.fc.weight"
-    assert km["mtp_linear.qscale_weight"] == "mtp.fc.weight_scale"
     assert km["output.weight"] == "lm_head.weight"
 
 
@@ -113,8 +114,8 @@ def test_convert_mistral_nemochonk_dry_run(tmp_path: Path) -> None:
     )
     res = convert_mistral_nemochonk_to_hf(src, tmp_path / "dst", dry_run=True)
     assert res["dry_run"] is True
-    assert res["num_tensors"] == 2
-    assert res["num_qscale_renamed"] == 1
+    assert res["num_tensors"] == 1
+    assert res["num_qscale_dropped"] == 1
 
 
 def test_nemochonk_topology_roles_and_launch_recipe() -> None:

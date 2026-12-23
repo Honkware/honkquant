@@ -317,6 +317,12 @@ def build_key_mapping(
     mapping: dict[str, str] = {}
     seen_dst: dict[str, str] = {}
     for k in keys:
+        # In Mistral consolidated NemoChonk checkpoints, *.qscale_weight is a float32
+        # block-32 scale (blk_absmax / 448) accompanying ALREADY full-scale BF16 weights.
+        # Renaming it to .weight_scale causes exllamav3 apply_fp8_scales_ to rescale BF16 by ~1e-4.
+        # Keep MXFP4 uint8 *.weight_scale tensors untouched.
+        if k.endswith(".qscale_weight"):
+            continue
         dst = map_mistral_nemochonk_key(k, mixer_map, ffn_map)
         if dst in seen_dst:
             raise ValueError(f"Key collision mapping both {seen_dst[dst]!r} and {k!r} -> {dst!r}")
@@ -358,7 +364,7 @@ def convert_mistral_nemochonk_to_hf(
         raise FileNotFoundError(f"No consolidated safetensors found in {src}")
 
     key_map = build_key_mapping(params, sorted(weight_map.keys()))
-    qscale_count = sum(1 for k in weight_map if k.endswith(".qscale_weight"))
+    qscale_dropped = sum(1 for k in weight_map if k.endswith(".qscale_weight"))
 
     if dry_run:
         return {
@@ -366,7 +372,7 @@ def convert_mistral_nemochonk_to_hf(
             "src_dir": str(src),
             "dst_dir": str(dst),
             "num_tensors": len(key_map),
-            "num_qscale_renamed": qscale_count,
+            "num_qscale_dropped": qscale_dropped,
             "num_blocks": hf_cfg["num_hidden_layers"],
             "sample_mappings": dict(list(key_map.items())[:12]),
         }
@@ -385,6 +391,8 @@ def convert_mistral_nemochonk_to_hf(
 
     by_shard: dict[str, list[str]] = {}
     for k, sh in weight_map.items():
+        if k not in key_map:
+            continue
         by_shard.setdefault(sh, []).append(k)
 
     shards_sorted = sorted(by_shard.keys())
@@ -413,6 +421,6 @@ def convert_mistral_nemochonk_to_hf(
         "dst_dir": str(dst),
         "num_tensors": len(new_weight_map),
         "num_shards": len(shards_sorted),
-        "num_qscale_renamed": qscale_count,
+        "num_qscale_dropped": qscale_dropped,
         "num_blocks": hf_cfg["num_hidden_layers"],
     }
