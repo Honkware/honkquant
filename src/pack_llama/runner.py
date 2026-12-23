@@ -774,8 +774,10 @@ def _format_yaml_recipe(
     return "\n".join(lines) + "\n"
 
 
-def _load_rfn_probe_map(rfn_probe: Path | str | None) -> tuple[float | None, dict[str, tuple[float, float]]]:
-    """Load stock sc_rfn_probe.py JSON into (global_anchor_k, {tensor_key: (rfn, numel)})."""
+def _load_rfn_probe_map(
+    rfn_probe: Path | str | None,
+) -> tuple[float | None, dict[str, tuple[float, float, float | None]]]:
+    """Load stock sc_rfn_probe.py JSON into (global_anchor_k, {tensor_key: (rfn, numel, K)})."""
     if rfn_probe is None:
         return None, {}
     p = Path(rfn_probe)
@@ -784,20 +786,30 @@ def _load_rfn_probe_map(rfn_probe: Path | str | None) -> tuple[float | None, dic
     raw = json.loads(p.read_text(encoding="utf-8"))
     anchor_k = raw.get("bpw") or raw.get("anchor_k")
     anchor_k_f = float(anchor_k) if anchor_k is not None else None
-    out: dict[str, tuple[float, float]] = {}
+    out: dict[str, tuple[float, float, float | None]] = {}
     tensors = raw.get("tensors")
     if isinstance(tensors, dict):
         for k, v in tensors.items():
             if isinstance(v, dict) and v.get("rfn", 0.0) > 0:
-                out[str(k)] = (float(v["rfn"]), float(v.get("numel", 1.0)))
+                kv = v.get("K", v.get("k", anchor_k_f))
+                out[str(k)] = (
+                    float(v["rfn"]),
+                    float(v.get("numel", 1.0)),
+                    float(kv) if kv is not None else None,
+                )
             elif isinstance(v, (int, float)) and float(v) > 0:
-                out[str(k)] = (float(v), 1.0)
+                out[str(k)] = (float(v), 1.0, anchor_k_f)
     elif isinstance(raw.get("results"), list):
         for r in raw["results"]:
             k = str(r.get("key", ""))
             rfn_v = float(r.get("rfn", 0.0) or 0.0)
             if k and rfn_v > 0:
-                out[k] = (rfn_v, float(r.get("numel", 1.0)))
+                kv = r.get("K", r.get("k", anchor_k_f))
+                out[k] = (
+                    rfn_v,
+                    float(r.get("numel", 1.0)),
+                    float(kv) if kv is not None else None,
+                )
     return anchor_k_f, out
 
 
@@ -904,18 +916,26 @@ def compile_recipe_from_sc_measure(
         ref_rfn = float(r.get("anchor_rfn", 0.145))
         if probe_map:
             if key in probe_map:
-                ref_rfn = probe_map[key][0]
-                if probe_k is not None:
+                pv, _, pk = probe_map[key]
+                ref_rfn = pv
+                if pk is not None:
+                    ref_k = pk
+                elif probe_k is not None:
                     ref_k = probe_k
             elif members:
                 hits = [probe_map[m] for m in members if m in probe_map]
                 if hits:
-                    num_sq = sum((rv**2) * nw for rv, nw in hits)
-                    den_w = sum(nw for _, nw in hits)
+                    base_pk = hits[0][2] if hits[0][2] is not None else probe_k
+                    if base_pk is not None:
+                        ref_k = base_pk
+                    num_sq = 0.0
+                    den_w = 0.0
+                    for rv, nw, mk in hits:
+                        adj_rv = rv * (bit_ratio ** (ref_k - mk)) if mk is not None else rv
+                        num_sq += (adj_rv**2) * nw
+                        den_w += nw
                     if den_w > 0:
                         ref_rfn = math.sqrt(num_sq / den_w)
-                        if probe_k is not None:
-                            ref_k = probe_k
 
         is_head = r.get("qbits_key") == "head_bits" or key.endswith("lm_head")
         is_nemochonk = "nemochonk" in topo.arch.lower() or topo.activation_fn == "squared_relu"
