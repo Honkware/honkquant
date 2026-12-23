@@ -305,3 +305,73 @@ def test_nemochonk_and_qwen4_topology_and_qsa_k8_moe_contract_guards(tmp_path: P
     save_file(raw, str(tmp_path / "model.safetensors"))
     errs_oob = validate_export_contract(tmp_path)
     assert any("CUDA-graph OOB" in e for e in errs_oob)
+
+
+def test_contract_dflash_draft_topology_r1_guard_and_glimmer_assistant(tmp_path: Path) -> None:
+    from pack_llama.contract import allow_global_r1, inspect_model_topology
+
+    for arch, exp_ver in (
+        ("DFlashDraftModel", 1),
+        ("DFlash2DraftModel", 2),
+        ("DFlashLagunaForCausalLM", 1),
+        ("MuseGlimmerAssistantModel", 1),
+    ):
+        topo = inspect_model_topology(
+            {
+                "architectures": [arch],
+                "num_hidden_layers": 5,
+                "hidden_size": 256,
+                "vocab_size": 1024,
+                "target_layer_ids": [1, 2],
+            }
+        )
+        assert (topo.is_dflash_draft, topo.dflash_version, topo.has_dflash2) == (True, exp_ver, False)
+        assert allow_global_r1(topo) is False
+
+    # Anonymous directory checkpoint with fc.weight + target_layer_ids.
+    anon_dir = tmp_path / "anon_draft"
+    anon_dir.mkdir()
+    (anon_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["AnonDraft"],
+                "num_hidden_layers": 5,
+                "hidden_size": 128,
+                "vocab_size": 1024,
+                "target_layer_ids": [0, 1],
+            }
+        ),
+        encoding="utf-8",
+    )
+    save_file({"fc.weight": torch.zeros((128, 256), dtype=torch.float16)}, str(anon_dir / "model.safetensors"))
+    anon_topo = inspect_model_topology(anon_dir)
+    assert (anon_topo.is_dflash_draft, anon_topo.dflash_version, anon_topo.has_dflash2) == (True, 1, False)
+    assert allow_global_r1(anon_topo) is False
+
+    # MuseGlimmerAssistantModel must not fail target Glimmer EOS 200008 check.
+    asst_dir = tmp_path / "glimmer_asst"
+    asst_dir.mkdir()
+    _write_minimal_exl3_dir(asst_dir)
+    (asst_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["MuseGlimmerAssistantModel"],
+                "model_type": "muse_glimmer_assistant",
+                "num_hidden_layers": 5,
+                "hidden_size": 128,
+                "vocab_size": 1024,
+                "target_layer_ids": [3, 7],
+            }
+        ),
+        encoding="utf-8",
+    )
+    asst_topo = inspect_model_topology(asst_dir)
+    assert validate_export_contract(asst_dir, topo=asst_topo) == []
+
+    # spinquant_r1_applied=True must still be rejected on DFlash drafts.
+    qcfg_path = asst_dir / "quantization_config.json"
+    qcfg = json.loads(qcfg_path.read_text(encoding="utf-8"))
+    qcfg["spinquant_r1_applied"] = True
+    qcfg_path.write_text(json.dumps(qcfg), encoding="utf-8")
+    assert any("spinquant_r1_applied" in e for e in validate_export_contract(asst_dir, topo=asst_topo))
+

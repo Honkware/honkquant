@@ -360,6 +360,8 @@ def format_replay_command(resolved: dict[str, Any]) -> str:
         parts.extend(["-b", f"{float(resolved['bits']):g}"])
     if resolved.get("head_bits") is not None:
         parts.extend(["-hb", f"{float(resolved['head_bits']):g}"])
+    if resolved.get("vision_bits") is not None and int(resolved["vision_bits"]) != 6:
+        parts.extend(["-vb", str(int(resolved["vision_bits"]))])
     if resolved.get("recipe"):
         parts.extend(["-rcp", str(resolved["recipe"])])
     if resolved.get("cal_data"):

@@ -785,3 +785,75 @@ def test_streamed_block_kl_matches_resident_multi_wave(tmp_path: Path, monkeypat
         assert abs(bkl_res[bkey] - bkl_str[bkey]) <= 1e-4 * abs(bkl_res[bkey]) + 1e-6
     assert rcp_res["overrides"] == rcp_str["overrides"]
 
+
+def test_default_allowed_bits_high_bpw_and_7_rd_entry() -> None:
+    from pack_llama.allocate import _EMPIRICAL_EXL3_RD, default_allowed_bits
+
+    assert 7.0 in _EMPIRICAL_EXL3_RD
+    assert _EMPIRICAL_EXL3_RD[6.0] > _EMPIRICAL_EXL3_RD[7.0] > _EMPIRICAL_EXL3_RD[8.0]
+    b295 = default_allowed_bits(2.95)
+    assert 2.0 in b295 and 5.0 in b295
+    b425 = default_allowed_bits(4.25)
+    assert 3.5 in b425 and 6.0 in b425
+    b50 = default_allowed_bits(5.0)
+    assert 4.0 in b50 and 7.0 in b50
+    b60 = default_allowed_bits(6.0)
+    assert 5.0 in b60 and 7.0 in b60 and 8.0 in b60
+
+
+def test_two_level_milp_hybrid_full_attn_floor() -> None:
+    from pack_llama.allocate import build_two_level_tensor_milp_recipe
+    from pack_llama.specs import ModelTopology
+
+    topo = ModelTopology(
+        arch="GenericHybrid",
+        num_layers=4,
+        hidden_size=256,
+        intermediate_size=512,
+        vocab_size=1024,
+        head_dim=64,
+        num_q_heads=4,
+        num_kv_heads=2,
+        nope_layers=(3,),
+        sliding_layers=(0, 1, 2),
+    )
+    tensor_numels = {}
+    block_kl = {}
+    fisher = {}
+    for lidx in range(4):
+        attn_kl = 0.0001 if lidx == 3 else 0.0020
+        block_kl[f"model.layers.{lidx}.self_attn"] = attn_kl
+        block_kl[f"model.layers.{lidx}.mlp"] = 0.0015
+        for proj, n in (
+            ("self_attn.q_proj", 256 * 256),
+            ("self_attn.k_proj", 128 * 256),
+            ("self_attn.v_proj", 128 * 256),
+            ("self_attn.o_proj", 256 * 256),
+            ("self_attn.gate_proj", 256 * 256),
+            ("mlp.gate_proj", 512 * 256),
+            ("mlp.up_proj", 512 * 256),
+            ("mlp.down_proj", 256 * 512),
+        ):
+            name = f"model.layers.{lidx}.{proj}"
+            tensor_numels[name] = n
+            fisher[name] = 1.0 if lidx != 3 else 0.2
+
+    _rcp, sol, _ = build_two_level_tensor_milp_recipe(
+        block_kl,
+        tensor_numels,
+        fisher,
+        target_bpw=4.25,
+        head_bits=8,
+        topo=topo,
+    )
+    # Global NoPE layer 3 must keep k/v >= target+1.0 (5.25 -> >=6.0) and q/o/gate >= target (4.25 -> >=5.0).
+    assert sol.bits_by_group["model.layers.3.self_attn.k_proj"] >= 5.25
+    assert sol.bits_by_group["model.layers.3.self_attn.v_proj"] >= 5.25
+    assert sol.bits_by_group["model.layers.3.self_attn.q_proj"] >= 4.25
+    assert sol.bits_by_group["model.layers.3.self_attn.o_proj"] >= 4.25
+    assert sol.bits_by_group["model.layers.3.self_attn.gate_proj"] >= 4.25
+    # MLP gate/up remain locked together.
+    assert sol.bits_by_group["model.layers.3.mlp.gate_proj"] == sol.bits_by_group["model.layers.3.mlp.up_proj"]
+    assert abs(sol.total_bits - 4.25) <= 0.15
+
+

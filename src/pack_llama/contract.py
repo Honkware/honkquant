@@ -13,6 +13,7 @@ from typing import Any
 import torch
 
 from .specs import ModelTopology
+from .traits import detect_dflash_draft
 
 METHOD_ID = "pack_llama_v2"
 LEGACY_METHOD_IDS: frozenset[str] = frozenset({"honkquant_v1"})
@@ -53,6 +54,7 @@ _SAFETENSORS_DTYPE_TO_TORCH: dict[str, torch.dtype] = {
 
 
 def inspect_model_topology(config_source: Path | str | dict[str, Any]) -> ModelTopology:
+    tensor_names: list[str] = []
     if isinstance(config_source, dict):
         raw = config_source
     else:
@@ -61,6 +63,20 @@ def inspect_model_topology(config_source: Path | str | dict[str, Any]) -> ModelT
             cfg_file = path / "config.json"
             if not cfg_file.exists() and (path / "params.json").exists():
                 cfg_file = path / "params.json"
+            idx_file = path / "model.safetensors.index.json"
+            if idx_file.exists():
+                try:
+                    idx_data = json.loads(idx_file.read_text(encoding="utf-8"))
+                    tensor_names = list((idx_data.get("weight_map") or {}).keys())
+                except (OSError, json.JSONDecodeError):
+                    tensor_names = []
+            else:
+                for shard in sorted(path.glob("*.safetensors")):
+                    try:
+                        hdr, _ = read_safetensors_header(shard)
+                        tensor_names.extend(k for k in hdr if k != "__metadata__")
+                    except (OSError, ValueError, json.JSONDecodeError):
+                        continue
         else:
             cfg_file = path
         raw = json.loads(cfg_file.read_text(encoding="utf-8"))
@@ -115,17 +131,38 @@ def inspect_model_topology(config_source: Path | str | dict[str, Any]) -> ModelT
     hybrid_pat = str(cfg.get("hybrid_layer_pattern", ""))
     nope_layers: list[int] = []
     sliding_layers: list[int] = []
+    full_layers: list[int] = []
+    has_non_full = False
     for idx, lt in enumerate(layer_types):
         lts = str(lt).lower()
         if "sliding" in lts:
             sliding_layers.append(idx)
+            has_non_full = True
+        elif any(tag in lts for tag in ("linear", "mamba", "delta", "ssm", "recurrent", "gdn")):
+            has_non_full = True
         if "nope" in lts or ("full_attention" in lts and cfg.get("nope_layer_interval")):
             nope_layers.append(idx)
+        elif "full" in lts or "global" in lts:
+            full_layers.append(idx)
     if not nope_layers and cfg.get("no_rope_layers"):
         nope_layers = [int(i) for i, flag in enumerate(cfg["no_rope_layers"]) if not flag]
     if not nope_layers and cfg.get("nope_layer_interval"):
         iv = int(cfg["nope_layer_interval"])
         nope_layers = [i for i in range(num_layers) if (i + 1) % iv == 0]
+    if not nope_layers and full_layers and has_non_full:
+        nope_layers = full_layers
+    if not nope_layers:
+        raw_thetas = cfg.get("layer_rope_theta")
+        if (
+            isinstance(raw_thetas, list)
+            and len(raw_thetas) == num_layers
+            and num_layers > 0
+            and any(isinstance(t, (int, float)) and float(t) == 0.0 for t in raw_thetas)
+            and any(isinstance(t, (int, float)) and float(t) > 0.0 for t in raw_thetas)
+        ):
+            nope_layers = [
+                i for i, t in enumerate(raw_thetas) if isinstance(t, (int, float)) and float(t) == 0.0
+            ]
     if not nope_layers and cfg.get("nope") == "nope" and num_layers > 0:
         nope_layers = list(range(num_layers))
 
@@ -150,7 +187,10 @@ def inspect_model_topology(config_source: Path | str | dict[str, Any]) -> ModelT
     has_v_norm = bool(cfg.get("v_norm") or "gemma4" in mtype)
     has_full_gate = bool(cfg.get("attn_output_gate") or cfg.get("full_gate") or "qwen3_5" in mtype)
     has_headwise_gate = bool(cfg.get("headwise_gate") or cfg.get("headwise_attn_output_gate"))
-    has_dflash2 = bool(cfg.get("dflash_config") or "dflash" in arch_low or "glimmer" in arch_low)
+    is_dflash_draft, dflash_version = detect_dflash_draft(raw, cfg, archs, tensor_names)
+    has_dflash2 = (not is_dflash_draft) and bool(
+        cfg.get("dflash_config") or raw.get("dflash_config") or "dflash" in arch_low or "glimmer" in arch_low
+    )
     has_ple = bool(cfg.get("ple_dim") or cfg.get("attn_residual") or "inkling" in arch_low)
     has_mhc = bool(
         cfg.get("hc_mult")
@@ -205,6 +245,8 @@ def inspect_model_topology(config_source: Path | str | dict[str, Any]) -> ModelT
         q_lora_rank=q_lora,
         has_gdn_or_mamba=has_gdn,
         has_dflash2=has_dflash2,
+        is_dflash_draft=is_dflash_draft,
+        dflash_version=dflash_version,
         has_ple_or_attn_res=has_ple,
         has_mhc=has_mhc,
         has_qsa_indexer=has_qsa,
@@ -220,7 +262,13 @@ def inspect_model_topology(config_source: Path | str | dict[str, Any]) -> ModelT
 
 def allow_global_r1(topo: ModelTopology) -> bool:
     """Global R1 breaks DFlash-2 taps, PLE/AttnResidual, DSA LayerNorm, and mHC/GatedResidual."""
-    return not (topo.has_dflash2 or topo.has_ple_or_attn_res or topo.has_qsa_indexer or topo.has_mhc)
+    return not (
+        topo.has_dflash2
+        or topo.is_dflash_draft
+        or topo.has_ple_or_attn_res
+        or topo.has_qsa_indexer
+        or topo.has_mhc
+    )
 
 
 def min_cal_seqlen(topo: ModelTopology) -> int:
@@ -353,6 +401,8 @@ def check_glimmer_eos(config: dict[str, Any]) -> bool:
 
 
 def _is_glimmer_checkpoint(root: Path, topo: ModelTopology | None) -> bool:
+    if topo is not None and topo.is_dflash_draft:
+        return False
     if topo is not None and "glimmer" in topo.arch.lower():
         return True
     cfg_path = root / "config.json"
@@ -363,7 +413,10 @@ def _is_glimmer_checkpoint(root: Path, topo: ModelTopology | None) -> bool:
     except (OSError, json.JSONDecodeError):
         return False
     mtype = str(raw.get("model_type", "")).lower()
-    archs = " ".join(str(a).lower() for a in (raw.get("architectures") or []))
+    arch_list = [str(a).lower() for a in (raw.get("architectures") or [])]
+    if any("assistant" in a for a in arch_list):
+        return False
+    archs = " ".join(arch_list)
     return "glimmer" in mtype or "glimmer" in archs
 
 
@@ -560,7 +613,7 @@ def validate_export_contract(
                     f"{root_key}: {g_role} vs {u_role} bitrate/codebook mismatch breaks fused exl3_moe_coop_dp4a"
                 )
 
-    if topo is not None and topo.has_dflash2 and qcfg_path.exists():
+    if topo is not None and (topo.has_dflash2 or topo.is_dflash_draft) and qcfg_path.exists():
         qcfg = json.loads(qcfg_path.read_text(encoding="utf-8"))
         if qcfg.get("spinquant_r1_applied"):
             errors.append("spinquant_r1_applied=True on DFlash-2 target breaks stock DFlash-2 drafter taps")

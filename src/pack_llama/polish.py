@@ -1462,12 +1462,34 @@ def run_exl3_torch_polish(
     shard_map = load_shard_map(root)
 
     # Pass 1: Load teacher in BF16 (when supported), cache pre-lm_head hidden states, and grab lm_head weight.
-    teacher = AutoModelForCausalLM.from_pretrained(
-        str(ref_dir),
-        torch_dtype=load_dt,
-        device_map={"": dev},
-        trust_remote_code=True,
-    )
+    try:
+        teacher = AutoModelForCausalLM.from_pretrained(
+            str(ref_dir),
+            torch_dtype=load_dt,
+            device_map={"": dev},
+            trust_remote_code=True,
+        )
+    except ValueError:
+        import transformers as _tf  # type: ignore[import-not-found]
+
+        teacher = None
+        last_exc: Exception | None = None
+        for cls_name in ("AutoModelForImageTextToText", "AutoModelForVision2Seq"):
+            cls_obj = getattr(_tf, cls_name, None)
+            if cls_obj is None:
+                continue
+            try:
+                teacher = cls_obj.from_pretrained(
+                    str(ref_dir),
+                    torch_dtype=load_dt,
+                    device_map={"": dev},
+                    trust_remote_code=True,
+                )
+                break
+            except ValueError as exc:
+                last_exc = exc
+        if teacher is None:
+            raise (last_exc or ValueError(f"Could not load teacher model from {ref_dir}")) from last_exc
     teacher.eval()
     cfg_out_mult, cfg_softcap = _extract_logit_scaling(getattr(teacher, "config", None))
     eff_out_mult = cfg_out_mult if output_multiplier is None else float(output_multiplier)
@@ -1478,6 +1500,7 @@ def run_exl3_torch_polish(
         ids = (batch if batch.ndim == 2 else batch.unsqueeze(0)).to(dev)
         base = getattr(mdl, "model", getattr(mdl, "transformer", None))
         if base is not None:
+            base = getattr(base, "language_model", base)
             out = base(input_ids=ids, use_cache=False)
             return out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
         out = mdl(input_ids=ids, output_hidden_states=True, use_cache=False)
@@ -1875,6 +1898,7 @@ def solve_diagonal_ridge_fp16(
     *,
     ridge_lambda: float = 1e-2,
     max_rel_step: float = 0.05,
+    min_rel_gain: float = 0.0,
     eval_y_quant: torch.Tensor | None = None,
     eval_y_ref: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
@@ -1882,7 +1906,7 @@ def solve_diagonal_ridge_fp16(
 
     Solves min ||y_ref - y_quant * m||^2 + lambda * ||m - 1||^2 in FP64 (with scale-invariant
     lambda scaled by mean channel energy). When base_scale is FP16, picks exact optimal FP16 ULP
-    per channel. Accepts strictly only when evaluation MSE improves.
+    per channel. Accepts strictly only when evaluation MSE improves (by min_rel_gain when > 0).
     """
     yq_2d = y_quant.detach().reshape(-1, y_quant.shape[-1])
     yr_2d = y_ref.detach().to(device=yq_2d.device).reshape(-1, y_ref.shape[-1])
@@ -1923,9 +1947,12 @@ def solve_diagonal_ridge_fp16(
         s_cont = torch.where(zero_mask, torch.zeros_like(b64), b64 * m_clamped)
         if b_orig.dtype == torch.float16:
             safe_b = torch.where(zero_mask, torch.ones_like(b64), b64)
-            # In terms of s = b * m: energy_s = energy / b^2, cross_s = cross / b.
-            quad_a = torch.where(zero_mask, torch.zeros_like(energy), energy / (safe_b * safe_b))
-            lin_b = torch.where(zero_mask, torch.zeros_like(cross), cross / safe_b)
+            # In terms of s = b * m with ridge penalty lam * (m - 1)^2:
+            # quad_a = (energy + lam) / b^2, lin_b = (cross + lam) / b.
+            quad_a = torch.where(
+                zero_mask, torch.zeros_like(energy), (energy + lam) / (safe_b * safe_b)
+            )
+            lin_b = torch.where(zero_mask, torch.zeros_like(cross), (cross + lam) / safe_b)
             s_ulp = _select_ulp_fp16_quadratic(s_cont, quad_a, lin_b)
             s_ulp = torch.where(zero_mask.to(s_ulp.device), torch.zeros_like(s_ulp), s_ulp)
             cand_out = s_ulp.to(device=b_orig.device).reshape(b_orig.shape)
@@ -1960,7 +1987,11 @@ def solve_diagonal_ridge_fp16(
 
     before_mse = float(before_sse.item() / ev_denom)
     after_mse = float(after_sse.item() / ev_denom)
-    accepted = after_mse < before_mse
+    gain_margin = max(0.0, float(min_rel_gain))
+    if gain_margin > 0.0:
+        accepted = before_mse > 0.0 and after_mse < before_mse * (1.0 - gain_margin)
+    else:
+        accepted = after_mse < before_mse
 
     meta = {
         "accepted": 1.0 if accepted else 0.0,
@@ -2029,6 +2060,7 @@ def run_exl3_block_ridge_polish(
     num_train: int | None = None,
     ridge_lambda: float = 1e-2,
     max_rel_step: float = 0.05,
+    min_rel_gain: float = 1e-4,
     target_suffixes: tuple[str, ...] = (".o_proj", ".out_proj", ".down_proj", ".w2"),
     device: str | torch.device | None = None,
 ) -> dict[str, Any]:
@@ -2106,7 +2138,12 @@ def run_exl3_block_ridge_polish(
                         out_dtype: torch.dtype | None = None,
                     ) -> torch.Tensor:
                         y = fn(x, params, out_dtype) if out_dtype is not None else fn(x, params)
-                        captured[k_name].append(y.detach().to(torch.float16).cpu())
+                        cap_dt = (
+                            torch.bfloat16
+                            if y.dtype in (torch.float32, torch.bfloat16)
+                            else torch.float16
+                        )
+                        captured[k_name].append(y.detach().to(cap_dt).cpu())
                         return y
 
                     return _wrap
@@ -2143,6 +2180,15 @@ def run_exl3_block_ridge_polish(
     before_list: list[float] = []
     after_list: list[float] = []
     per_tensor: list[dict[str, Any]] = []
+
+    exl3_mod: Any = None
+    prev_int8_mode: Any = None
+    with suppress(Exception):
+        from exllamav3.modules.quant import exl3 as exl3_mod  # type: ignore[import-not-found]
+
+        if hasattr(exl3_mod, "int8_prefill_mode"):
+            prev_int8_mode = exl3_mod.int8_prefill_mode
+            exl3_mod.int8_prefill_mode = 0
 
     try:
         ref_cfg = Config.from_directory(str(ref_path))
@@ -2219,6 +2265,7 @@ def run_exl3_block_ridge_polish(
                         base_scale=svh,
                         ridge_lambda=ridge_lambda,
                         max_rel_step=max_rel_step,
+                        min_rel_gain=min_rel_gain,
                         eval_y_quant=yq_va.to(dev),
                         eval_y_ref=yr_va.to(dev),
                     )
@@ -2245,6 +2292,8 @@ def run_exl3_block_ridge_polish(
                 q_cfg.stc.close()
                 _clear()
     finally:
+        if exl3_mod is not None and prev_int8_mode is not None:
+            exl3_mod.int8_prefill_mode = prev_int8_mode
         for mdl in (ref_model, q_model):
             if mdl is not None:
                 with suppress(Exception):

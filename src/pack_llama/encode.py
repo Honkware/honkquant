@@ -1664,6 +1664,7 @@ def apply_block_vo_diagonal_transform(
     traits: ArchTrait = ArchTrait.NONE,
     o_hout_diag: torch.Tensor | None = None,
     head_dim: int | None = None,
+    o_hin: torch.Tensor | None = None,
     clamp_min: float = 0.25,
     clamp_max: float = 4.0,
 ) -> bool:
@@ -1671,10 +1672,20 @@ def apply_block_vo_diagonal_transform(
 
     Safe for both Glimmer-style elementwise gated attention (HAS_ATTN_GATE) and ungated GQA.
     When `o_hout_diag` is provided, weights o_proj output rows by E2E Fisher sensitivity.
-    Skipped when HAS_V_NORM is set or when v_proj/o_proj weights or H_o are unavailable.
-    Updates W_V, W_O, and capture_H[o_proj.qmap]['H'] in-place with zero functional drift.
+    When `capture_H` is None, accepts an external `o_hin` matrix (e.g. uncalibrated / DFlash path).
+    Skipped when HAS_V_NORM is set, when v_proj_ctx is present, or when v_proj/o_proj weights or H_o are unavailable.
+    Updates W_V, W_O, and H_O in-place with zero functional drift.
     """
-    if (traits & ArchTrait.HAS_V_NORM) or not capture_H:
+    if traits & ArchTrait.HAS_V_NORM:
+        return False
+    if not capture_H and o_hin is None:
+        return False
+
+    if any(
+        str(getattr(m, "key", "")).endswith(".v_proj_ctx")
+        or str(getattr(m, "key", "")) == "v_proj_ctx"
+        for m in linears
+    ):
         return False
 
     v_lin = next((m for m in linears if str(getattr(m, "key", "")).endswith(".v_proj")), None)
@@ -1687,18 +1698,18 @@ def apply_block_vo_diagonal_transform(
     w_v = getattr(v_inner, "weight", None)
     w_o = getattr(o_inner, "weight", None)
     o_qmap = getattr(o_lin, "qmap", None)
-    if (
-        not isinstance(w_v, torch.Tensor)
-        or not isinstance(w_o, torch.Tensor)
-        or o_qmap not in capture_H
-    ):
+    if not isinstance(w_v, torch.Tensor) or not isinstance(w_o, torch.Tensor):
         return False
     # Skip if v_proj has a bias (would require shifting o_proj bias too)
     if getattr(v_inner, "bias", None) is not None:
         return False
 
-    h_entry = capture_H[o_qmap]
-    h_o = h_entry.get("H") if isinstance(h_entry, dict) else None
+    h_o: torch.Tensor | None = None
+    if isinstance(capture_H, dict) and o_qmap in capture_H:
+        h_entry = capture_H[o_qmap]
+        h_o = h_entry.get("H") if isinstance(h_entry, dict) else None
+    elif isinstance(o_hin, torch.Tensor):
+        h_o = o_hin
     if not isinstance(h_o, torch.Tensor) or h_o.ndim not in (1, 2):
         return False
 
@@ -1781,6 +1792,59 @@ def apply_block_vo_diagonal_transform(
     return True
 
 
+def _unpack_sym_triu(t: torch.Tensor, n: int) -> torch.Tensor | None:
+    """Unpack row-major upper-triangular symmetric matrix (or clone 2D) into a fresh float32 tensor."""
+    if n <= 0:
+        return None
+    if t.ndim == 2 and tuple(t.shape) == (n, n):
+        return t.detach().to(dtype=torch.float32, device="cpu").clone()
+    if t.ndim == 1 and t.numel() == n * (n + 1) // 2:
+        out = torch.zeros((n, n), dtype=torch.float32, device="cpu")
+        r_idx, c_idx = torch.triu_indices(n, n)
+        vals = t.detach().to(dtype=torch.float32, device="cpu")
+        out[r_idx, c_idx] = vals
+        out[c_idx, r_idx] = vals
+        return out
+    return None
+
+
+def _load_o_hin(in_args: Any, linears: list[Any]) -> tuple[str, torch.Tensor] | None:
+    """Load o_proj external 'hin' from in_args['hessians'] as a fresh 2D CPU float32 matrix."""
+    if not isinstance(in_args, dict):
+        return None
+    hess_dir = in_args.get("hessians")
+    if not hess_dir:
+        return None
+    o_lin = next((m for m in linears if str(getattr(m, "key", "")).endswith(".o_proj")), None)
+    if o_lin is None:
+        return None
+    import os
+
+    path = os.path.join(str(hess_dir), f"{o_lin.key}.safetensors")
+    if not os.path.isfile(path):
+        return None
+    n = int(getattr(o_lin, "in_features", 0) or 0)
+    if n <= 0:
+        o_inner = getattr(o_lin, "inner", o_lin)
+        w_o = getattr(o_inner, "weight", None)
+        if isinstance(w_o, torch.Tensor) and w_o.ndim == 2:
+            n = int(w_o.shape[0])
+    if n <= 0:
+        return None
+    try:
+        from safetensors import safe_open
+
+        with safe_open(path, framework="pt", device="cpu") as f:
+            if "hin" not in f.keys():  # noqa: SIM118
+                return None
+            unpacked = _unpack_sym_triu(f.get_tensor("hin"), n)
+            if unpacked is None:
+                return None
+            return str(o_lin.key), unpacked
+    except Exception:
+        return None
+
+
 def _load_o_hout_diag(in_args: Any, linears: list[Any]) -> torch.Tensor | None:
     if not isinstance(in_args, dict):
         return None
@@ -1799,8 +1863,17 @@ def _load_o_hout_diag(in_args: Any, linears: list[Any]) -> torch.Tensor | None:
         from safetensors import safe_open
 
         with safe_open(path, framework="pt", device="cpu") as f:
-            if "hout_diag" in f.keys():  # noqa: SIM118
+            keys = set(f.keys())  # noqa: SIM118
+            if "hout_diag" in keys:
                 return f.get_tensor("hout_diag").float()
+            if "hout" in keys:
+                o_inner = getattr(o_lin, "inner", o_lin)
+                w_o = getattr(o_inner, "weight", None)
+                m = int(getattr(o_lin, "out_features", 0) or (w_o.shape[1] if isinstance(w_o, torch.Tensor) and w_o.ndim == 2 else 0))
+                if m > 0:
+                    unpacked = _unpack_sym_triu(f.get_tensor("hout"), m)
+                    if unpacked is not None:
+                        return torch.diagonal(unpacked).clone()
     except Exception:
         return None
     return None
@@ -1814,6 +1887,27 @@ def install_block_vo_hooks(
     """Wrap convert_model.quantize_linears_single/parallel to apply H_out-weighted Diagonal V <-> O."""
     originals: dict[str, Any] = {}
     stats = {"vo_applied": 0}
+    override_lock = threading.Lock()
+    hin_overrides: dict[str, torch.Tensor] = {}
+
+    orig_get_h_data = getattr(convert_mod, "get_H_data", None)
+    if orig_get_h_data is not None:
+        originals["get_H_data"] = orig_get_h_data
+
+        def _wrapped_get_h_data(in_args: Any, linear: Any, capture_H: Any, state: Any) -> Any:
+            hd, hout = orig_get_h_data(in_args, linear, capture_H, state)
+            lin_key = str(getattr(linear, "key", ""))
+            with override_lock:
+                h_ov = hin_overrides.get(lin_key)
+            if h_ov is not None and not state and isinstance(hd, dict):
+                hd["H"] = h_ov
+                hd["count"] = 1
+                if not hd.get("H_swap_device"):
+                    hd["H_swap_device"] = getattr(linear, "device", None)
+            return hd, hout
+
+        convert_mod.get_H_data = _wrapped_get_h_data
+
     for fn_name in ("quantize_linears_single", "quantize_linears_parallel"):
         if hasattr(convert_mod, fn_name):
             orig_fn = getattr(convert_mod, fn_name)
@@ -1822,6 +1916,7 @@ def install_block_vo_hooks(
             def _make_wrapper(orig: Any) -> Any:
                 def _wrapped(*args: Any, **kwargs: Any) -> Any:
                     # Signature: (args, linears, config, strategy, idx, devices, device_ratios, capture_H, ...)
+                    ov_key: str | None = None
                     if len(args) >= 8 and isinstance(args[1], list) and isinstance(args[7], dict):
                         o_hout_diag = _load_o_hout_diag(args[0], args[1])
                         cfg_hd = getattr(args[2], "head_dim", None)
@@ -1829,18 +1924,55 @@ def install_block_vo_hooks(
                             args[1], args[7], traits=traits, o_hout_diag=o_hout_diag, head_dim=cfg_hd
                         ):
                             stats["vo_applied"] += 1
-                    return orig(*args, **kwargs)
+                    elif (
+                        len(args) >= 8
+                        and isinstance(args[1], list)
+                        and args[7] is None
+                        and orig_get_h_data is not None
+                        and not (traits & ArchTrait.HAS_V_NORM)
+                        and not any(
+                            str(getattr(m, "key", "")).endswith(".v_proj_ctx")
+                            or str(getattr(m, "key", "")) == "v_proj_ctx"
+                            for m in args[1]
+                        )
+                    ):
+                        loaded = _load_o_hin(args[0], args[1])
+                        if loaded is not None:
+                            o_key, h_o_ext = loaded
+                            o_hout_diag = _load_o_hout_diag(args[0], args[1])
+                            cfg_hd = getattr(args[2], "head_dim", None)
+                            if apply_block_vo_diagonal_transform(
+                                args[1],
+                                None,
+                                traits=traits,
+                                o_hout_diag=o_hout_diag,
+                                head_dim=cfg_hd,
+                                o_hin=h_o_ext,
+                            ):
+                                with override_lock:
+                                    hin_overrides[o_key] = h_o_ext
+                                ov_key = o_key
+                                stats["vo_applied"] += 1
+                    try:
+                        return orig(*args, **kwargs)
+                    finally:
+                        if ov_key is not None:
+                            with override_lock:
+                                hin_overrides.pop(ov_key, None)
 
                 return _wrapped
 
             setattr(convert_mod, fn_name, _make_wrapper(orig_fn))
-    return {"originals": originals, "stats": stats}
+    return {"originals": originals, "stats": stats, "hin_overrides": hin_overrides}
 
 
 def remove_block_vo_hooks(convert_mod: Any, handle: dict[str, Any]) -> None:
-    """Restore original quantize_linears_single/parallel functions on convert_mod."""
+    """Restore original quantize_linears_single/parallel and get_H_data functions on convert_mod."""
     for fn_name, orig_fn in handle.get("originals", {}).items():
         setattr(convert_mod, fn_name, orig_fn)
+    overrides = handle.get("hin_overrides")
+    if isinstance(overrides, dict):
+        overrides.clear()
 
 
 __all__ = [

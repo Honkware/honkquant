@@ -8,7 +8,7 @@ import re
 from collections import OrderedDict
 from collections.abc import Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +22,7 @@ from .specs import ArchTrait, LayerGeometry, ModelTopology, RungPlan
 
 CODEBOOK_LOCK = "mul1"
 VALID_EXL3_BITS: tuple[float, ...] = (1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0, 16.0)
-_STANDARD_EXL3_BITS: tuple[float, ...] = (1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 8.0)
+_STANDARD_EXL3_BITS: tuple[float, ...] = (1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0)
 _EXPERT_IDX_RE = re.compile(r"\.experts\.\d+\.")
 _EMPIRICAL_EXL3_RD: dict[float, float] = {
     1.5: 9.50,
@@ -33,8 +33,47 @@ _EMPIRICAL_EXL3_RD: dict[float, float] = {
     4.0: 0.11,
     5.0: 0.035,
     6.0: 0.011,
+    7.0: 0.0033,
     8.0: 0.001,
 }
+
+
+def default_allowed_bits(target_bpw: float) -> tuple[float, ...]:
+    """Return balanced EXL3 candidate bitrates bracketing target_bpw up to 8.0."""
+    tb = float(target_bpw)
+    lo = max(1.5, round((tb - 1.0) * 2.0) / 2.0)
+    hi = min(8.0, round((tb + 2.0) * 2.0) / 2.0)
+    bits = tuple(b for b in _STANDARD_EXL3_BITS if lo <= b <= hi)
+    if len(bits) >= 2:
+        return bits
+    below = [b for b in _STANDARD_EXL3_BITS if b <= tb]
+    above = [b for b in _STANDARD_EXL3_BITS if b >= tb]
+    picked = sorted(set(([below[-1]] if below else []) + ([above[0]] if above else [])))
+    return tuple(picked) if picked else _STANDARD_EXL3_BITS
+
+
+def _apply_hybrid_full_attn_floor(
+    name: str,
+    bits: tuple[float, ...],
+    target_bpw: float,
+    topo: ModelTopology | None,
+) -> tuple[float, ...]:
+    """Keep global/NoPE full-attention layers from starving under short-context MILP calibration."""
+    if not bits or topo is None or not topo.is_hybrid or not topo.nope_layers:
+        return bits
+    role, lidx = classify_tensor_role(name)
+    if lidx not in set(topo.nope_layers):
+        return bits
+    if role in ("attn_k", "attn_v"):
+        want = float(target_bpw) + 1.0
+    elif role in ("attn_q", "attn_o", "attn_gate", "attn_qkv"):
+        want = float(target_bpw)
+    else:
+        return bits
+    hi = max(bits)
+    floor_req = min(hi, want)
+    filtered = tuple(b for b in bits if b >= floor_req)
+    return filtered if filtered else (hi,)
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,7 +114,13 @@ class AutoDecision:
 
 
 def _allow_global_r1(topo: ModelTopology) -> bool:
-    return not (topo.has_dflash2 or topo.has_ple_or_attn_res or topo.has_qsa_indexer or topo.has_mhc)
+    return not (
+        topo.has_dflash2
+        or topo.is_dflash_draft
+        or topo.has_ple_or_attn_res
+        or topo.has_qsa_indexer
+        or topo.has_mhc
+    )
 
 
 def exl3_adjoint_kl_second_order(
@@ -970,7 +1015,7 @@ def generate_recipe(
 
     # Enforce hard K_gate == K_up lockstep (exllamav3 Issue #502) for gate_proj/up_proj and w1/w3.
     for key in list(overrides.keys()):
-        if "gate_proj" in key:
+        if "gate_proj" in key and ".self_attn." not in key:
             mate = key.replace("gate_proj", "up_proj")
         elif key.endswith(".w1"):
             mate = key[:-3] + ".w3"
@@ -1273,7 +1318,7 @@ def measure_adjoint_sensitivities(
         }
         coupled: str | None = None
         norm_name = _EXPERT_IDX_RE.sub(".experts.*.", name)
-        if "gate_proj" in norm_name:
+        if "gate_proj" in norm_name and ".self_attn." not in norm_name:
             coupled = norm_name.replace("gate_proj", "mlp_swiglu")
         elif "up_proj" in norm_name:
             coupled = norm_name.replace("up_proj", "mlp_swiglu")
@@ -1308,9 +1353,7 @@ def build_adjoint_milp_recipe(
 ) -> tuple[dict[str, Any], AllocationSolution]:
     """Run 1-pass adjoint Fisher sensitivity + exact HiGHS MILP (+ optional --hessians hout export) and emit -rcp YAML."""
     if allowed_bits is None:
-        lo = max(2.0, round((target_bpw - 1.0) * 2.0) / 2.0)
-        hi = min(6.0, round((target_bpw + 1.5) * 2.0) / 2.0)
-        allowed_bits = tuple(b for b in VALID_EXL3_BITS if lo <= b <= hi)
+        allowed_bits = default_allowed_bits(target_bpw)
     groups = measure_adjoint_sensitivities(
         model,
         input_batches,
@@ -1318,6 +1361,16 @@ def build_adjoint_milp_recipe(
         hout_dir=hout_dir,
         export_full_hout=export_full_hout,
     )
+    if topo is not None and topo.is_hybrid and topo.nope_layers:
+        groups = [
+            replace(
+                g,
+                allowed_bits=_apply_hybrid_full_attn_floor(
+                    g.name, g.allowed_bits, float(target_bpw), topo
+                ),
+            )
+            for g in groups
+        ]
     sol = solve_joint_milp(
         groups,
         target_bpw=float(target_bpw),
@@ -2213,7 +2266,7 @@ def measure_adjoint_sensitivities_streamed(
         }
         coupled: str | None = None
         norm_name = _EXPERT_IDX_RE.sub(".experts.*.", name)
-        if "gate_proj" in norm_name:
+        if "gate_proj" in norm_name and ".self_attn." not in norm_name:
             coupled = norm_name.replace("gate_proj", "mlp_swiglu")
         elif "up_proj" in norm_name:
             coupled = norm_name.replace("up_proj", "mlp_swiglu")
@@ -2250,9 +2303,7 @@ def build_adjoint_milp_recipe_streamed(
 ) -> tuple[dict[str, Any], AllocationSolution]:
     """Run layer-streamed 1-pass adjoint Fisher sensitivity + exact HiGHS MILP and emit -rcp YAML."""
     if allowed_bits is None:
-        lo = max(2.0, round((target_bpw - 1.0) * 2.0) / 2.0)
-        hi = min(6.0, round((target_bpw + 1.5) * 2.0) / 2.0)
-        allowed_bits = tuple(b for b in VALID_EXL3_BITS if lo <= b <= hi)
+        allowed_bits = default_allowed_bits(target_bpw)
     groups = measure_adjoint_sensitivities_streamed(
         ref_dir,
         input_batches,
@@ -2262,6 +2313,16 @@ def build_adjoint_milp_recipe_streamed(
         device=device,
         model_factory=model_factory,
     )
+    if topo is not None and topo.is_hybrid and topo.nope_layers:
+        groups = [
+            replace(
+                g,
+                allowed_bits=_apply_hybrid_full_attn_floor(
+                    g.name, g.allowed_bits, float(target_bpw), topo
+                ),
+            )
+            for g in groups
+        ]
     sol = solve_joint_milp(
         groups,
         target_bpw=float(target_bpw),
@@ -2378,9 +2439,7 @@ def build_two_level_tensor_milp_recipe(
     if not tensor_numels:
         raise ValueError("tensor_numels must be non-empty")
     if allowed_bits is None:
-        lo = max(2.0, round((target_bpw - 0.5) * 2.0) / 2.0)
-        hi = min(6.0, round((target_bpw + 1.5) * 2.0) / 2.0)
-        allowed_bits = tuple(b for b in VALID_EXL3_BITS if lo <= b <= hi)
+        allowed_bits = default_allowed_bits(target_bpw)
     valid_bits = tuple(b for b in allowed_bits if b in VALID_EXL3_BITS) or _STANDARD_EXL3_BITS
 
     tensor_kl = disaggregate_block_kl_to_tensors(
@@ -2402,6 +2461,7 @@ def build_two_level_tensor_milp_recipe(
     groups: list[TensorGroupSens] = []
     for name, numel in tensor_numels.items():
         base_kl = tensor_kl[name]
+        t_bits = _apply_hybrid_full_attn_floor(name, valid_bits, float(target_bpw), topo)
         kl_map = {
             float(b): base_kl * (_EMPIRICAL_EXL3_RD.get(float(b), 4.0 ** (-(float(b) - 2.5))) / probe_scale)
             for b in valid_bits
@@ -2414,7 +2474,7 @@ def build_two_level_tensor_milp_recipe(
                 for b in valid_bits
             }
         coupled = None
-        if "gate_proj" in name:
+        if "gate_proj" in name and ".self_attn." not in name:
             coupled = name.replace("gate_proj", "mlp_swiglu")
         elif "up_proj" in name:
             coupled = name.replace("up_proj", "mlp_swiglu")
@@ -2424,7 +2484,7 @@ def build_two_level_tensor_milp_recipe(
                 numel=int(numel),
                 kl_by_bits=kl_map,
                 long_kl_by_bits=long_map,
-                allowed_bits=valid_bits,
+                allowed_bits=t_bits,
                 coupled_group=coupled,
             )
         )
@@ -3135,6 +3195,7 @@ def measure_exact_block_kl_recipe(
     streaming: bool | str = "auto",
     max_wave_gb: float = 6.0,
     model_factory: Any | None = None,
+    topo: ModelTopology | None = None,
 ) -> tuple[dict[str, Any], AllocationSolution, dict[str, float]]:
     """Measure exact single-block E2E KL perturbation from a probe EXL3 checkpoint and solve HiGHS MILP.
 
@@ -3155,9 +3216,7 @@ def measure_exact_block_kl_recipe(
     )
 
     if allowed_bits is None:
-        lo = max(2.0, round((target_bpw - 0.5) * 2.0) / 2.0)
-        hi = min(6.0, round((target_bpw + 1.5) * 2.0) / 2.0)
-        allowed_bits = tuple(b for b in VALID_EXL3_BITS if lo <= b <= hi)
+        allowed_bits = default_allowed_bits(target_bpw)
 
     dev = (
         torch.device(device)
@@ -3399,6 +3458,7 @@ def measure_exact_block_kl_recipe(
             head_bits=int(head_bits),
             long_block_kl=long_block_kl,
             allowed_bits=allowed_bits,
+            topo=topo,
             out_path=out_path,
             lambda_long=lambda_long,
             long_nonreg_eps=long_nonreg_eps,

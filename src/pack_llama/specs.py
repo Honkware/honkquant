@@ -103,6 +103,8 @@ class ModelTopology:
     q_lora_rank: int = 0
     has_gdn_or_mamba: bool = False
     has_dflash2: bool = False
+    is_dflash_draft: bool = False
+    dflash_version: int = 0
     has_ple_or_attn_res: bool = False
     has_mhc: bool = False
     has_qsa_indexer: bool = False

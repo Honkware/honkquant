@@ -808,3 +808,112 @@ def test_preflight_and_runner_select_layer_streamed_on_24gb_30b_model(
     assert seen["streaming_flag"] is True
 
 
+def test_estimate_model_footprint_dflash_draft_and_cal_helpers(tmp_path: Path, monkeypatch) -> None:
+    import pack_llama.runner as runner_mod
+    from pack_llama.cli import build_parser
+    from pack_llama.config import format_replay_command
+    from pack_llama.runner import (
+        _load_auto_cal_rows,
+        _load_cal_split_rows,
+        estimate_model_footprint,
+        plan_preflight,
+    )
+    from pack_llama.specs import HostProfile, ModelTopology
+
+    d_dir = tmp_path / "draft"
+    d_dir.mkdir()
+    save_file(
+        {
+            "fc.weight": torch.zeros((128, 256), dtype=torch.float16),
+            "encoder.fc.weight": torch.zeros((128, 256), dtype=torch.float16),
+            "layers.0.self_attn.q_proj.weight": torch.zeros((128, 128), dtype=torch.float16),
+            "layers.0.self_attn.o_proj.weight": torch.zeros((128, 128), dtype=torch.float16),
+            "layers.0.mlp.down_proj.weight": torch.zeros((128, 256), dtype=torch.float16),
+            "layers.0.attention_conv.kernel_projection.weight": torch.zeros((128, 128), dtype=torch.float16),
+            "layers.0.mlp_conv.kernel_projection.weight": torch.zeros((128, 128), dtype=torch.float16),
+            "hidden_norm.weight": torch.ones((128,), dtype=torch.float16),
+            "norm.weight": torch.ones((128,), dtype=torch.float16),
+        },
+        str(d_dir / "model.safetensors"),
+    )
+    fp_none = estimate_model_footprint(d_dir, target_bpw=4.0, topo=None)
+    assert fp_none["decoder_linear_count"] == 3
+    assert "fc" not in fp_none["tensor_numels"]
+
+    d_topo = ModelTopology(
+        arch="DFlash2DraftModel",
+        num_layers=1,
+        hidden_size=128,
+        intermediate_size=256,
+        vocab_size=1024,
+        head_dim=64,
+        num_q_heads=2,
+        num_kv_heads=2,
+        is_dflash_draft=True,
+        dflash_version=2,
+    )
+    fp_draft = estimate_model_footprint(d_dir, target_bpw=4.0, topo=d_topo)
+    assert fp_draft["decoder_linear_count"] == 7
+    assert "fc" in fp_draft["tensor_numels"]
+    assert "encoder.fc" in fp_draft["tensor_numels"]
+    assert "layers.0.attention_conv.kernel_projection" in fp_draft["tensor_numels"]
+    assert "layers.0.mlp_conv.kernel_projection" in fp_draft["tensor_numels"]
+
+    # Underscore CLI aliases + replay command -vb inclusion.
+    parser = build_parser()
+    parsed = parser.parse_args(
+        ["quant", "-i", "m", "-w", "w", "-o", "o", "-b", "4.25", "--vision_bits", "4", "--head_bits", "8"]
+    )
+    assert parsed.vision_bits == 4
+    assert parsed.head_bits == 8
+    replay = format_replay_command(
+        {"model": "m", "work_dir": "w", "out_dir": "o", "bits": 4.25, "head_bits": 8, "vision_bits": 4}
+    )
+    assert "-vb 4" in replay
+
+    # _load_cal_split_rows max_rows cap.
+    cal_path = tmp_path / "cal.safetensors"
+    save_file({"input_ids": torch.randint(0, 100, (50, 32), dtype=torch.long)}, str(cal_path))
+    tr_b, va_b = _load_cal_split_rows(cal_path, max_len=16, max_rows=20)
+    assert len(tr_b) + len(va_b) == 20
+
+    # _load_auto_cal_rows tokenizer_dir override.
+    import sys
+    from types import ModuleType
+
+    seen_dirs: list[str] = []
+    fake_exl3 = ModuleType("exllamav3")
+    fake_exl3.Config = SimpleNamespace(from_directory=lambda d: seen_dirs.append(d) or d)
+    fake_exl3.Tokenizer = SimpleNamespace(from_config=lambda c: c)
+    fake_conv = ModuleType("exllamav3.conversion")
+    fake_cal = ModuleType("exllamav3.conversion.calibration_data")
+    fake_cal.get_default_calibration = lambda opts, tok: [torch.ones((1, 4), dtype=torch.long)]
+    monkeypatch.setitem(sys.modules, "exllamav3", fake_exl3)
+    monkeypatch.setitem(sys.modules, "exllamav3.conversion", fake_conv)
+    monkeypatch.setitem(sys.modules, "exllamav3.conversion.calibration_data", fake_cal)
+    target_dir = tmp_path / "target"
+    target_dir.mkdir()
+    _load_auto_cal_rows(d_dir, None, tokenizer_dir=target_dir)
+    assert seen_dirs == [str(target_dir)]
+    _load_auto_cal_rows(d_dir, None)
+    assert seen_dirs[-1] == str(d_dir)
+
+    # plan_preflight detects cached prep/hout_diag alongside block_kl.json without _meta.json.
+    prep_dir = tmp_path / "work" / "prep"
+    hout_dir = prep_dir / "hout_diag"
+    hout_dir.mkdir(parents=True)
+    (prep_dir / "block_kl.json").write_text("{}", encoding="utf-8")
+    save_file({"hout_diag": torch.ones((16,), dtype=torch.float32)}, str(hout_dir / "layers.0.q_proj.safetensors"))
+    cfg = runner_mod.QuantJobConfig(
+        in_dir=d_dir,
+        work_dir=tmp_path / "work",
+        out_dir=tmp_path / "out",
+        target_bpw=4.0,
+        effort="max",
+    )
+    host = HostProfile(gpus=(), ram_gb=64.0, shm_free_gb=16.0, disk_free_gb=200.0, ram_available_gb=60.0)
+    plan = plan_preflight(cfg, d_topo, host, fp_draft)
+    assert "use cached" in plan["hout_action"]
+
+
+

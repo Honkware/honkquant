@@ -231,3 +231,108 @@ def test_inspect_checkpoint_cpu_and_sample_limit(tmp_path: Path) -> None:
 
     _, limited = inspect_checkpoint(tmp_path, sample_limit=2)
     assert len(limited) == 2
+
+
+def test_inspect_topology_dflash_draft_variants_and_target_distinction(tmp_path: Path) -> None:
+    for arch, exp_ver in (
+        ("DFlashDraftModel", 1),
+        ("DFlash2DraftModel", 2),
+        ("DFlashLagunaForCausalLM", 1),
+        ("MuseGlimmerAssistantModel", 1),
+    ):
+        topo = inspect_topology(
+            {
+                "architectures": [arch],
+                "model_type": "dflash",
+                "num_hidden_layers": 5,
+                "hidden_size": 256,
+                "intermediate_size": 512,
+                "vocab_size": 1024,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "target_layer_ids": [1, 2, 3],
+            }
+        )
+        assert topo.is_dflash_draft is True
+        assert topo.dflash_version == exp_ver
+        assert topo.has_dflash2 is False
+        assert bool(topo.traits & ArchTrait.SPECULATIVE_HEAD)
+
+    # Anonymous arch structural fallback: fc.weight + target_layer_ids.
+    t1 = inspect_topology(
+        {
+            "architectures": ["CustomDraft"],
+            "num_hidden_layers": 5,
+            "hidden_size": 256,
+            "vocab_size": 1024,
+            "target_layer_ids": [0, 2],
+        },
+        tensor_names=["fc.weight", "layers.0.self_attn.q_proj.weight"],
+    )
+    assert (t1.is_dflash_draft, t1.dflash_version, t1.has_dflash2) == (True, 1, False)
+
+    t2 = inspect_topology(
+        {
+            "architectures": ["CustomDraft"],
+            "num_hidden_layers": 5,
+            "hidden_size": 256,
+            "vocab_size": 1024,
+            "dflash_config": {"target_layer_ids": [0, 2], "selector_rank": 64},
+        },
+        tensor_names=[
+            "fc.weight",
+            "layers.0.attention_conv.kernel_projection.weight",
+        ],
+    )
+    assert (t2.is_dflash_draft, t2.dflash_version, t2.has_dflash2) == (True, 2, False)
+
+    # Target model with dflash_config + layer_rope_theta zeros stays target-side.
+    tgt = inspect_topology(
+        {
+            "architectures": ["GenericHybridTarget"],
+            "num_hidden_layers": 4,
+            "hidden_size": 256,
+            "vocab_size": 1024,
+            "dflash_config": {"num_layers": 5},
+            "layer_rope_theta": [500000.0, 500000.0, 500000.0, 0.0],
+        },
+        tensor_names=["model.layers.0.self_attn.q_proj.weight"],
+    )
+    assert (tgt.is_dflash_draft, tgt.dflash_version, tgt.has_dflash2) == (False, 0, True)
+    assert tgt.nope_layers == (3,)
+
+
+def test_geometry_dflash_fc_kernel_projection_and_bare_norms() -> None:
+    from pack_llama.geometry import _FORCE_BF16_NAME_RE
+
+    for fc_name in ("fc.weight", "encoder.fc.weight", "fc"):
+        role, idx = classify_tensor_role(fc_name)
+        assert (role, idx) == ("dflash_fc", -1)
+    g_fc = compute_tensor_geometry("fc.weight", torch.randn((256, 512)), "dflash_fc", -1)
+    assert g_fc.force_bf16 is False
+
+    for kp_name in (
+        "layers.0.attention_conv.kernel_projection.weight",
+        "layers.2.mlp_conv.kernel_projection.weight",
+        "dflash.conv.kernel_projection.weight",
+    ):
+        role, idx = classify_tensor_role(kp_name)
+        assert role == "dflash_selector"
+        assert _FORCE_BF16_NAME_RE.search(kp_name) is not None
+        g_kp = compute_tensor_geometry(kp_name, torch.randn((256, 256)), "linear", idx)
+        assert g_kp.force_bf16 is True
+
+    for norm_name in (
+        "hidden_norm.weight",
+        "norm.weight",
+        "aux_hidden_norms.0.weight",
+        "encoder.output_norm_enc.weight",
+    ):
+        role, _ = classify_tensor_role(norm_name)
+        assert role == "norm"
+        g_n = compute_tensor_geometry(norm_name, torch.ones((256,)), role, -1)
+        assert g_n.force_bf16 is True
+
+    assert classify_tensor_role("visual.blocks.0.mlp.fc1.weight") == ("vit_fc1", 0)
+    assert classify_tensor_role("visual.blocks.0.mlp.fc2.weight") == ("vit_fc2", 0)
+

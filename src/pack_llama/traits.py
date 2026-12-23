@@ -30,18 +30,60 @@ _VIT_TENSOR_RE = re.compile(
     r"(?:^|\.)(?:visual|vision_tower|vision_model|v\.blk|patch_embed)(?:\.|$)"
 )
 _SPEC_TENSOR_RE = re.compile(
-    r"(?:^|\.)(?:mtp|eh_proj|dflash|candidate_selector|conv\.kernel_projection)(?:\.|$)"
+    r"(?:^|\.)(?:mtp|eh_proj|dflash|candidate_selector|(?:attention_conv|mlp_conv|conv)\.kernel_projection)(?:\.|$)"
 )
 _ATTN_GATE_TENSOR_RE = re.compile(
     r"(?:^|\.)(?:self_attn|attn)\.(?:gate_proj|o_gate_proj|g_proj)(?:\.|$)"
 )
 _V_NORM_TENSOR_RE = re.compile(r"(?:^|\.)(?:v_norm|value_norm)(?:\.|$)")
 _DFLASH_TENSOR_RE = re.compile(
-    r"(?:^|\.)(?:dflash|candidate_selector|conv\.kernel_projection)(?:\.|$)"
+    r"(?:^|\.)(?:dflash|candidate_selector|(?:attention_conv|mlp_conv|conv)\.kernel_projection)(?:\.|$)"
 )
 _QSA_TENSOR_RE = re.compile(r"(?:^|\.)(?:index_qk_proj|indexer)(?:\.|$)")
 _MTP_TENSOR_RE = re.compile(r"(?:^|\.)(?:mtp|eh_proj)(?:\.|$)")
 _THINK_TOKEN_MARKERS = ("<think>", "</think>", "<thought>", "</thought>", "<|thought|>")
+_DFLASH_DRAFT_ARCH_VERSION: dict[str, int] = {
+    "DFlashDraftModel": 1,
+    "DFlash2DraftModel": 2,
+    "DFlashLagunaForCausalLM": 1,
+    "MuseGlimmerAssistantModel": 1,
+}
+
+
+def detect_dflash_draft(
+    raw: dict[str, Any],
+    cfg: dict[str, Any],
+    archs: Iterable[str],
+    names: Iterable[str],
+) -> tuple[bool, int]:
+    """Detect whether a checkpoint is a standalone DFlash draft model and its version (1 or 2)."""
+    for a in archs:
+        ver = _DFLASH_DRAFT_ARCH_VERSION.get(str(a))
+        if ver is not None:
+            return True, ver
+    name_list = list(names)
+    dflash_cfg = (
+        cfg.get("dflash_config")
+        if isinstance(cfg.get("dflash_config"), dict)
+        else (raw.get("dflash_config") if isinstance(raw.get("dflash_config"), dict) else {})
+    )
+    has_target_layer_ids = bool(
+        cfg.get("target_layer_ids")
+        or raw.get("target_layer_ids")
+        or dflash_cfg.get("target_layer_ids")
+    )
+    has_top_fc = any(n in ("fc.weight", "encoder.fc.weight") for n in name_list)
+    if has_top_fc and has_target_layer_ids:
+        is_v2 = bool(
+            dflash_cfg.get("selector_rank")
+            or cfg.get("selector_rank")
+            or raw.get("selector_rank")
+            or dflash_cfg.get("conv_kernel_size")
+            or cfg.get("conv_kernel_size")
+            or any("candidate_selector" in n or "kernel_projection" in n for n in name_list)
+        )
+        return True, (2 if is_v2 else 1)
+    return False, 0
 
 
 def read_safetensors_header(shard_path: Path | str) -> tuple[dict[str, Any], int]:
@@ -173,6 +215,20 @@ def _extract_nope_and_sliding_layers(
     if not nope_layers and full_layers and has_non_full:
         nope_layers = full_layers
 
+    # Hybrid layer_rope_theta containing 0/0.0 alongside positive floats marks NoPE global layers.
+    if not nope_layers:
+        raw_thetas = cfg.get("layer_rope_theta")
+        if (
+            isinstance(raw_thetas, list)
+            and len(raw_thetas) == num_layers
+            and num_layers > 0
+            and any(isinstance(t, (int, float)) and float(t) == 0.0 for t in raw_thetas)
+            and any(isinstance(t, (int, float)) and float(t) > 0.0 for t in raw_thetas)
+        ):
+            nope_layers = [
+                i for i, t in enumerate(raw_thetas) if isinstance(t, (int, float)) and float(t) == 0.0
+            ]
+
     if not nope_layers and cfg.get("nope") == "nope" and num_layers > 0:
         nope_layers = list(range(num_layers))
 
@@ -269,9 +325,12 @@ def detect_traits(
     if has_vit:
         traits |= ArchTrait.SPIKY_VIT
 
-    # SPECULATIVE_HEAD: MTP or DFlash-2 draft heads.
+    # SPECULATIVE_HEAD: MTP or DFlash-2 draft heads (or standalone DFlash draft models).
+    archs = config.get("architectures") or cfg.get("architectures") or []
+    is_dflash_draft, _ = detect_dflash_draft(config, cfg, archs, names)
     has_spec = (
-        int(cfg.get("num_nextn_predict_layers", 0) or 0) > 0
+        is_dflash_draft
+        or int(cfg.get("num_nextn_predict_layers", 0) or 0) > 0
         or int(cfg.get("mtp_num_hidden_layers", 0) or 0) > 0
         or bool(cfg.get("mtp") or cfg.get("has_mtp") or cfg.get("dflash_config") or config.get("dflash_config"))
         or any(_SPEC_TENSOR_RE.search(n) for n in names)
@@ -478,7 +537,8 @@ def inspect_topology(
     )
     has_headwise_gate = bool(cfg.get("headwise_gate") or cfg.get("headwise_attn_output_gate"))
     has_gdn = bool(traits & ArchTrait.RECURRENT_SSM)
-    has_dflash2 = bool(
+    is_dflash_draft, dflash_version = detect_dflash_draft(raw, cfg, archs, names)
+    has_dflash2 = (not is_dflash_draft) and bool(
         cfg.get("dflash_config")
         or raw.get("dflash_config")
         or any(_DFLASH_TENSOR_RE.search(n) for n in names)
@@ -538,6 +598,8 @@ def inspect_topology(
         q_lora_rank=q_lora,
         has_gdn_or_mamba=has_gdn,
         has_dflash2=has_dflash2,
+        is_dflash_draft=is_dflash_draft,
+        dflash_version=dflash_version,
         has_ple_or_attn_res=has_ple,
         has_mhc=has_mhc,
         has_qsa_indexer=has_qsa,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import warnings
+from pathlib import Path
 
 import pytest
 import torch
@@ -589,6 +590,79 @@ def test_active_expert_streaming_skips_zero_token_experts_and_matches_exact() ->
     assert torch.allclose(y_str, y_ref, atol=1e-6, rtol=1e-5)
     assert x_str.grad is not None and x_ref.grad is not None
     assert torch.allclose(x_str.grad, x_ref.grad, atol=1e-6, rtol=1e-5)
+
+
+def test_solve_diagonal_ridge_fp16_regularized_ulp_and_min_rel_gain() -> None:
+    from pack_llama.polish import solve_diagonal_ridge_fp16
+
+    torch.manual_seed(123)
+    yq = torch.randn((256, 32), dtype=torch.float32)
+    # Tiny perturbation (less than 1e-4 relative MSE improvement).
+    yr = yq * 1.00001
+    base = torch.ones((32,), dtype=torch.float16)
+    _, meta_strict = solve_diagonal_ridge_fp16(yq, yr, base_scale=base, min_rel_gain=1e-4)
+    assert meta_strict["accepted"] == 0.0
+
+    # Large uniform scale drift must pass both regularized ULP and min_rel_gain.
+    yr_big = yq * 1.04
+    new_s, meta_big = solve_diagonal_ridge_fp16(yq, yr_big, base_scale=base, min_rel_gain=1e-4)
+    assert meta_big["accepted"] == 1.0
+    assert new_s.dtype == torch.float16
+    assert float(new_s.float().mean().item()) > 1.02
+
+
+def test_run_exl3_block_ridge_polish_disables_and_restores_int8_prefill(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from safetensors.torch import save_file
+
+    from pack_llama.polish import run_exl3_block_ridge_polish
+
+    out_dir = tmp_path / "out"
+    ref_dir = tmp_path / "ref"
+    out_dir.mkdir()
+    ref_dir.mkdir()
+    save_file({"model.layers.0.mlp.down_proj.svh": torch.ones((16,), dtype=torch.float16)}, str(out_dir / "model.safetensors"))
+
+    fake_exl3_pkg = ModuleType("exllamav3")
+    fake_mods = ModuleType("exllamav3.modules")
+    fake_quant = ModuleType("exllamav3.modules.quant")
+    fake_exl3_q = ModuleType("exllamav3.modules.quant.exl3")
+    fake_exl3_q.int8_prefill_mode = 1
+    seen_modes: list[int] = []
+
+    class _FakeLinear:
+        pass
+
+    class _FakeModel:
+        def __init__(self) -> None:
+            self.fwd_modules = []
+
+        def prepare_inputs(self, r, p):
+            seen_modes.append(fake_exl3_q.int8_prefill_mode)
+            return r
+
+        def unload(self) -> None:
+            pass
+
+    fake_cfg_obj = SimpleNamespace(stc=SimpleNamespace(close=lambda: None))
+    fake_exl3_pkg.Config = SimpleNamespace(from_directory=lambda _d: fake_cfg_obj)
+    fake_exl3_pkg.Model = SimpleNamespace(from_config=lambda _c: _FakeModel())
+    fake_mods.Linear = _FakeLinear
+    monkeypatch.setitem(sys.modules, "exllamav3", fake_exl3_pkg)
+    monkeypatch.setitem(sys.modules, "exllamav3.modules", fake_mods)
+    monkeypatch.setitem(sys.modules, "exllamav3.modules.quant", fake_quant)
+    monkeypatch.setitem(sys.modules, "exllamav3.modules.quant.exl3", fake_exl3_q)
+
+    batches = [torch.ones((1, 4), dtype=torch.long), torch.ones((1, 4), dtype=torch.long)]
+    res = run_exl3_block_ridge_polish(out_dir, ref_dir, batches=batches, device="cpu")
+    assert res["total_blocks"] == 0
+    assert seen_modes and all(m == 0 for m in seen_modes)
+    assert fake_exl3_q.int8_prefill_mode == 1
+
 
 
 

@@ -28,9 +28,9 @@ _FORCE_BF16_ROLES: frozenset[str] = frozenset(
 _FORCE_BF16_NAME_RE = re.compile(
     r"(?:^|\.)(?:conv1d|A_log|dt_bias|D|layer_scalar|mhc|hyper_connection|"
     r"merger|mm_projector|multi_modal_projector|patch_embed|patch_embedding|"
-    r"conv\.kernel_projection|candidate_selector\.hidden_projection|"
+    r"(?:attention_conv|mlp_conv|conv)\.kernel_projection|candidate_selector\.hidden_projection|"
     r"input_layernorm|post_attention_layernorm|pre_feedforward_layernorm|"
-    r"post_feedforward_layernorm|final_layernorm|q_norm|k_norm|v_norm|norm|"
+    r"post_feedforward_layernorm|final_layernorm|q_norm|k_norm|v_norm|hidden_norm|aux_hidden_norms|output_norm_enc|norm|"
     r"mlp\.gate|block_sparse_moe\.gate|router)(?:\.|$)"
 )
 
@@ -51,8 +51,21 @@ def classify_tensor_role(name: str) -> tuple[str, int]:
         return "merger", layer_idx
     if any(k in low for k in ("conv1d", "a_log", "dt_bias")) or low.endswith(".d"):
         return "conv1d", layer_idx
-    if any(k in low for k in ("layernorm", "rmsnorm", "layer_scalar")) or low.endswith(
-        (".norm.weight", ".norm.bias", "q_norm.weight", "k_norm.weight", "v_norm.weight")
+    if (
+        any(k in low for k in ("layernorm", "rmsnorm", "layer_scalar", "aux_hidden_norms"))
+        or low in ("norm.weight", "norm.bias", "hidden_norm.weight", "hidden_norm.bias")
+        or low.endswith(
+            (
+                ".norm.weight",
+                ".norm.bias",
+                ".hidden_norm.weight",
+                ".hidden_norm.bias",
+                ".output_norm_enc.weight",
+                "q_norm.weight",
+                "k_norm.weight",
+                "v_norm.weight",
+            )
+        )
     ):
         return "norm", layer_idx
     if any(k in low for k in ("mlp.gate.weight", "block_sparse_moe.gate.weight", ".router.")):
@@ -61,6 +74,8 @@ def classify_tensor_role(name: str) -> tuple[str, int]:
         return "qsa_indexer", layer_idx
     if "eh_proj" in low or "fc_hidden" in low:
         return "mtp_eh", layer_idx
+    if low in ("fc", "fc.weight", "fc.bias", "encoder.fc", "encoder.fc.weight", "encoder.fc.bias"):
+        return "dflash_fc", -1
     if "lm_head" in low:
         return "lm_head", -1
     if any(k in low for k in ("embed_tokens", "word_embeddings", ".wte.")):

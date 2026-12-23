@@ -45,6 +45,8 @@ _DECODER_LINEAR_SUFFIXES = (
     ".w2.weight",
     ".w3.weight",
 )
+_DFLASH_DRAFT_TOP_LINEAR_KEYS = ("fc.weight", "encoder.fc.weight")
+_DFLASH_DRAFT_LAYER_LINEAR_SUFFIXES = (".kernel_projection.weight",)
 
 
 def _optional_import(module_name: str) -> Any | None:
@@ -722,7 +724,7 @@ def compile_recipe_from_sc_measure(
         allowed = (
             (4.0, 5.0, 6.0, 8.0)
             if is_head
-            else (1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 8.0)
+            else (1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0)
         )
         if pinned is not None:
             allowed = (pinned,)
@@ -929,6 +931,7 @@ def _load_auto_cal_rows(
     *,
     max_rows: int = 32,
     max_cols: int = 1024,
+    tokenizer_dir: Path | None = None,
 ) -> list[torch.Tensor]:
     """Load calibration rows from -cd safetensors (respecting optional lengths) or bundled exllamav3 corpus."""
     if cal_data is not None and Path(cal_data).is_file():
@@ -953,7 +956,8 @@ def _load_auto_cal_rows(
         get_default_calibration,
     )
 
-    cfg_obj = Config.from_directory(str(in_dir))
+    tok_dir = Path(tokenizer_dir) if tokenizer_dir is not None else Path(in_dir)
+    cfg_obj = Config.from_directory(str(tok_dir))
     tok = Tokenizer.from_config(cfg_obj)
     return get_default_calibration({"cal_rows": max_rows, "cal_cols": max_cols}, tok)
 
@@ -1029,7 +1033,7 @@ def _write_hout_meta(hout_dir: Path, cal_key: str, *, one_sided: bool) -> int:
     return count
 
 
-_LAYER_IDX_HDR_RE = re.compile(r"\.layers\.(\d+)\.")
+_LAYER_IDX_HDR_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 
 
 def estimate_model_footprint(
@@ -1038,6 +1042,7 @@ def estimate_model_footprint(
     target_bpw: float = 4.0,
     head_bits: float = 6.0,
     embed_bits: int = 16,
+    topo: ModelTopology | None = None,
 ) -> dict[str, Any]:
     """Estimate BF16 size, per-layer peak, and output EXL3 size from safetensors headers (0 VRAM)."""
     root = Path(model_dir)
@@ -1072,6 +1077,7 @@ def estimate_model_footprint(
     embed_bytes = 0
     tensor_numels: dict[str, int] = {}
     seen_keys: set[str] = set()
+    is_dflash_draft = bool(topo is not None and topo.is_dflash_draft)
 
     for shard in existing_shards:
         try:
@@ -1096,9 +1102,17 @@ def estimate_model_footprint(
                 embed_bytes += b_bf16
             if (
                 len(shape) == 2
-                and m is not None
-                and key.endswith(_DECODER_LINEAR_SUFFIXES)
                 and not any(s in key for s in ("vision_tower", "visual.", "multi_modal_projector"))
+                and (
+                    (m is not None and key.endswith(_DECODER_LINEAR_SUFFIXES))
+                    or (
+                        is_dflash_draft
+                        and (
+                            key in _DFLASH_DRAFT_TOP_LINEAR_KEYS
+                            or (m is not None and key.endswith(_DFLASH_DRAFT_LAYER_LINEAR_SUFFIXES))
+                        )
+                    )
+                )
             ):
                 tensor_numels[key[:-7]] = numel
 
@@ -1164,6 +1178,17 @@ def plan_preflight(
     bf16_fits = gpu_only_fits or stream_fits
     hout_mode = "resident" if gpu_only_fits else ("streamed" if stream_fits else "skip")
 
+    prep_root_pf = cfg.prep_dir or (cfg.work_dir / "prep" if effort == "max" else cfg.work_dir)
+    adj_hout_pf = prep_root_pf / "hout_diag"
+    has_cached_hout_pf = (
+        adj_hout_pf.is_dir()
+        and any(adj_hout_pf.glob("*.safetensors"))
+        and (
+            cfg.prep_dir is not None
+            or (prep_root_pf / "block_kl.json").is_file()
+            or (adj_hout_pf / "_meta.json").is_file()
+        )
+    )
     auto_degrades: list[str] = []
     if effort == "fast":
         hout_action = "skip (effort=fast)"
@@ -1171,6 +1196,8 @@ def plan_preflight(
             hout_action = f"use {cfg.hessians_dir}"
     elif cfg.hessians_dir is not None:
         hout_action = f"use {cfg.hessians_dir}"
+    elif has_cached_hout_pf:
+        hout_action = f"use cached {adj_hout_pf}"
     elif not cfg.enable_adjoint_alloc:
         hout_action = "disabled (--no-auto-hout)"
     elif not footprint.get("has_weights"):
@@ -1447,7 +1474,9 @@ def run_verify(
     }
 
 
-def _load_cal_split_rows(cal_path: Path, *, max_len: int = 1024) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+def _load_cal_split_rows(
+    cal_path: Path, *, max_len: int = 1024, max_rows: int | None = None
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     """Load calibration rows from safetensors respecting input_ids and optional lengths (zero pad leakage)."""
     from safetensors.torch import load_file as _st_load
 
@@ -1470,8 +1499,11 @@ def _load_cal_split_rows(cal_path: Path, *, max_len: int = 1024) -> tuple[list[t
     g_shuf = torch.Generator(device="cpu").manual_seed(2026)
     perm = torch.randperm(n_valid, generator=g_shuf).tolist()
     shuffled = [rows[idx] for idx in perm]
-    val_n = min(16, max(1, n_valid // 10))
-    train_n = max(1, n_valid - val_n)
+    if max_rows is not None and max_rows > 0 and len(shuffled) > max_rows:
+        shuffled = shuffled[:max_rows]
+    n_eff = len(shuffled)
+    val_n = min(16, max(1, n_eff // 10))
+    train_n = max(1, n_eff - val_n)
     return shuffled[:train_n], shuffled[train_n:]
 
 
@@ -1483,6 +1515,7 @@ def _build_two_level_from_cached_prep(
     head_bits: int,
     recipe_path: Path,
     probe_bpw: float,
+    topo: ModelTopology | None = None,
 ) -> bool:
     """Compile a two-level MILP recipe from cached block_kl.json + hout_diag."""
     block_kl_path = prep_root / "block_kl.json"
@@ -1493,7 +1526,7 @@ def _build_two_level_from_cached_prep(
 
     from safetensors import safe_open
 
-    from .allocate import VALID_EXL3_BITS, build_two_level_tensor_milp_recipe
+    from .allocate import build_two_level_tensor_milp_recipe, default_allowed_bits
 
     raw_bkl = json.loads(block_kl_path.read_text(encoding="utf-8"))
     bkl_map = raw_bkl.get("block_kl", raw_bkl)
@@ -1522,9 +1555,7 @@ def _build_two_level_from_cached_prep(
             hi_mean = max(float(hin_map[tname].float().abs().mean().item()), 1e-12)
         tensor_fisher_sens[tname] = max(ho_mean * hi_mean * float(numel), 1e-12)
 
-    lo = max(1.5, round((target_bpw - 1.0) * 2.0) / 2.0)
-    hi = min(6.0, round((target_bpw + 1.5) * 2.0) / 2.0)
-    allowed_bits = tuple(b for b in VALID_EXL3_BITS if lo <= b <= hi)
+    allowed_bits = default_allowed_bits(target_bpw)
     build_two_level_tensor_milp_recipe(
         block_kl,
         tensor_numels,
@@ -1533,6 +1564,7 @@ def _build_two_level_from_cached_prep(
         probe_bpw=float(probe_bpw),
         head_bits=int(head_bits),
         allowed_bits=allowed_bits,
+        topo=topo,
         out_path=recipe_path,
     )
     return recipe_path.is_file()
@@ -1565,6 +1597,7 @@ def run_quant_job(
         target_bpw=cfg.target_bpw,
         head_bits=eff_hb_val,
         embed_bits=cfg.embed_bits,
+        topo=topo,
     )
     has_base_weights = bool(footprint["has_weights"])
     host = probe_host(cfg.work_dir)
@@ -1603,7 +1636,9 @@ def run_quant_job(
     eff_hessians_dir = cfg.hessians_dir
     adj_hout_dir = prep_root / "hout_diag"
     user_provided_prep_hout = (
-        cfg.prep_dir is not None and adj_hout_dir.is_dir() and any(adj_hout_dir.glob("*.safetensors"))
+        (cfg.prep_dir is not None or (prep_root / "block_kl.json").is_file())
+        and adj_hout_dir.is_dir()
+        and any(adj_hout_dir.glob("*.safetensors"))
     )
     has_valid_cached_hout = user_provided_prep_hout or _hout_cache_valid(adj_hout_dir, cal_key)
     recipe_source = "user" if recipe_path is not None else "static_fallback"
@@ -1678,6 +1713,7 @@ def run_quant_job(
                         head_bits=int(round(eff_hb)),
                         recipe_path=recipe_path,
                         probe_bpw=cfg.probe_bpw,
+                        topo=topo,
                     ):
                         if eff_hessians_dir is None:
                             eff_hessians_dir = prep_root / "hout_diag"
@@ -1794,6 +1830,7 @@ def run_quant_job(
                         out_path=recipe_path,
                         device=primary_dev,
                         streaming=use_streamed_hout,
+                        topo=topo,
                     )
                     prep_root.mkdir(parents=True, exist_ok=True)
                     (prep_root / "block_kl.json").write_text(
@@ -1810,6 +1847,7 @@ def run_quant_job(
                             head_bits=int(round(eff_hb)),
                             recipe_path=recipe_path,
                             probe_bpw=cfg.probe_bpw,
+                            topo=topo,
                         )
                     built_recipe = True
                     recipe_source = "two_level_milp"
@@ -2053,10 +2091,13 @@ def run_quant_job(
         if encode_hook_status and encode_mod is not None and hasattr(encode_mod, "remove_exl3_hooks"):
             encode_mod.remove_exl3_hooks(target_module=resolved_quant_mod)
 
-    def _load_polish_split() -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    def _load_polish_split(
+        *, max_rows: int | None = None
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         if cfg.cal_data and Path(cfg.cal_data).is_file():
-            return _load_cal_split_rows(Path(cfg.cal_data))
-        rows = _load_auto_cal_rows(cfg.in_dir, None, max_rows=32, max_cols=1024)
+            return _load_cal_split_rows(Path(cfg.cal_data), max_rows=max_rows)
+        n_auto = 32 if max_rows is None else min(32, max_rows)
+        rows = _load_auto_cal_rows(cfg.in_dir, None, max_rows=n_auto, max_cols=1024)
         n_rows = len(rows)
         val_n = min(8, max(1, n_rows // 4))
         train_n = max(1, n_rows - val_n)
@@ -2106,7 +2147,7 @@ def run_quant_job(
                     "reason": "skipped_no_base_weights",
                 }
             try:
-                tr_b, va_b = _load_polish_split()
+                tr_b, va_b = _load_polish_split(max_rows=32)
                 res = polish_mod.run_exl3_block_ridge_polish(
                     cfg.out_dir,
                     cfg.in_dir,

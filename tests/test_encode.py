@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import types
+from pathlib import Path
 
 import torch
 
@@ -718,6 +719,110 @@ def test_refit_scales_batch_hook_per_tensor_meta_and_fallback() -> None:
     finally:
         remove_exl3_hooks(target_module=mock_mod)
         assert mock_mod.refit_scales_batch is _mock_refit_batch
+
+
+def test_block_vo_external_hin_hook_invariance_and_disk_immutability(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from safetensors.torch import save_file
+
+    from pack_llama.encode import install_block_vo_hooks, remove_block_vo_hooks
+
+    d_model = 128
+    n_q = 128
+    n_kv = 64
+    torch.manual_seed(11)
+    w_v = torch.randn((d_model, n_kv), dtype=torch.float32) * 0.25
+    w_o = torch.randn((n_q, d_model), dtype=torch.float32) * 0.25
+    # Create skewed H_o with packed upper triangle on disk.
+    a = torch.randn((n_q, n_q), dtype=torch.float32)
+    h_o = (a.T @ a) / float(n_q) + 0.1 * torch.eye(n_q)
+    scale_vec = torch.linspace(0.5, 4.0, n_q)
+    h_o = h_o * scale_vec.unsqueeze(0) * scale_vec.unsqueeze(1)
+    r_idx, c_idx = torch.triu_indices(n_q, n_q)
+    hin_packed = h_o[r_idx, c_idx].contiguous()
+    ho_diag = torch.linspace(0.5, 2.0, d_model)
+
+    o_key = "layers.0.self_attn.o_proj"
+    v_key = "layers.0.self_attn.v_proj"
+    st_path = tmp_path / f"{o_key}.safetensors"
+    save_file({"hin": hin_packed, "hout_diag": ho_diag}, str(st_path))
+    raw_bytes_before = st_path.read_bytes()
+
+    v_lin = SimpleNamespace(key=v_key, qmap="block.attn.input", inner=SimpleNamespace(weight=w_v.clone(), bias=None))
+    o_lin = SimpleNamespace(key=o_key, qmap="block.attn.o", in_features=n_q, inner=SimpleNamespace(weight=w_o.clone(), bias=None))
+    x_in = torch.randn((4, d_model), dtype=torch.float32)
+    v_ref = (x_in @ w_v).view(4, 1, n_kv).expand(4, 2, n_kv).reshape(4, n_q)
+    y_ref = v_ref @ w_o
+
+    seen_h: dict[str, torch.Tensor] = {}
+
+    def _orig_get_h_data(in_args, linear, capture_H, state):
+        return {"H": None, "count": 0}, None
+
+    def _orig_quantize_single(in_args, linears, config, strategy, idx, devices, ratios, capture_H):
+        hd, _ = convert_mod.get_H_data(in_args, o_lin, capture_H, None)
+        seen_h["o"] = hd["H"].clone()
+
+    def _orig_quantize_parallel(in_args, linears, config, strategy, idx, devices, ratios, capture_H):
+        return _orig_quantize_single(in_args, linears, config, strategy, idx, devices, ratios, capture_H)
+
+    convert_mod = SimpleNamespace(
+        get_H_data=_orig_get_h_data,
+        quantize_linears_single=_orig_quantize_single,
+        quantize_linears_parallel=_orig_quantize_parallel,
+    )
+    handle = install_block_vo_hooks(convert_mod, traits=ArchTrait.NONE)
+    try:
+        in_args = {"hessians": str(tmp_path)}
+        cfg = SimpleNamespace(head_dim=64)
+        convert_mod.quantize_linears_parallel(in_args, [v_lin, o_lin], cfg, {}, 0, [0], [1.0], None)
+        assert handle["stats"]["vo_applied"] == 1
+        assert handle["hin_overrides"] == {}
+        assert st_path.read_bytes() == raw_bytes_before
+
+        v_new = (x_in @ v_lin.inner.weight).view(4, 1, n_kv).expand(4, 2, n_kv).reshape(4, n_q)
+        y_new = v_new @ o_lin.inner.weight
+        assert torch.allclose(y_new, y_ref, atol=1e-4, rtol=1e-4)
+        assert "o" in seen_h and not torch.allclose(seen_h["o"], h_o)
+    finally:
+        remove_block_vo_hooks(convert_mod, handle)
+    assert convert_mod.get_H_data is _orig_get_h_data
+    assert convert_mod.quantize_linears_single is _orig_quantize_single
+    assert convert_mod.quantize_linears_parallel is _orig_quantize_parallel
+
+
+def test_block_vo_skips_v_proj_ctx_has_v_norm_and_missing_hin(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from pack_llama.encode import (
+        apply_block_vo_diagonal_transform,
+        install_block_vo_hooks,
+        remove_block_vo_hooks,
+    )
+
+    w_v = torch.randn((128, 64), dtype=torch.float32)
+    w_o = torch.randn((128, 128), dtype=torch.float32)
+    h_o = torch.eye(128, dtype=torch.float32) * 2.0
+    v_lin = SimpleNamespace(key="layers.0.self_attn.v_proj", qmap="block.attn.input", inner=SimpleNamespace(weight=w_v.clone(), bias=None))
+    v_ctx = SimpleNamespace(key="layers.0.self_attn.v_proj_ctx", qmap="block.attn.input", inner=SimpleNamespace(weight=w_v.clone(), bias=None))
+    o_lin = SimpleNamespace(key="layers.0.self_attn.o_proj", qmap="block.attn.o", in_features=128, inner=SimpleNamespace(weight=w_o.clone(), bias=None))
+
+    assert apply_block_vo_diagonal_transform([v_lin, v_ctx, o_lin], {"block.attn.o": {"H": h_o.clone()}}) is False
+    assert apply_block_vo_diagonal_transform([v_lin, o_lin], None, traits=ArchTrait.HAS_V_NORM, o_hin=h_o.clone()) is False
+    assert torch.equal(v_lin.inner.weight, w_v)
+
+    convert_mod = SimpleNamespace(
+        get_H_data=lambda *a: ({"H": None}, None),
+        quantize_linears_single=lambda *a, **kw: None,
+    )
+    handle = install_block_vo_hooks(convert_mod, traits=ArchTrait.NONE)
+    try:
+        convert_mod.quantize_linears_single({}, [v_lin, o_lin], SimpleNamespace(head_dim=64), {}, 0, [0], [1.0], None)
+        assert handle["stats"]["vo_applied"] == 0
+    finally:
+        remove_block_vo_hooks(convert_mod, handle)
+
 
 
 
