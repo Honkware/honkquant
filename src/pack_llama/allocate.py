@@ -3867,8 +3867,8 @@ def measure_shaped_noise_sensitivities(
         logit_idx = len(steps) - 1
 
     # Pass 1: clean reference forward (eval states + teacher logits + cap states for H_in).
-    cap_params = [{"attn_mode": "flash_attn"} for _ in cap_seqs]
-    eval_params = [{"attn_mode": "flash_attn"} for _ in eval_seqs]
+    cap_params = [{} for _ in cap_seqs]
+    eval_params = [{} for _ in eval_seqs]
     cap_cur: list[Any] = [s for s in cap_seqs]
     eval_cur: list[Any] = [s for s in eval_seqs]
     eval_inputs_by_step: dict[int, list[Any]] = {}
@@ -3897,7 +3897,7 @@ def measure_shaped_noise_sensitivities(
     # Helper to propagate a wave of perturbed branch states from step_idx+1..logit_idx -> mean KL.
     def _eval_wave_kls(start_step: int, branch_states: list[list[Any]], dev: torch.device) -> list[float]:
         cur = branch_states
-        b_params = [[{"attn_mode": "flash_attn"} for _ in eval_seqs] for _ in cur]
+        b_params = [[{} for _ in eval_seqs] for _ in cur]
         m_local = Model.from_config(Config.from_directory(str(ref_dir))) if dev != primary_dev else model
         m_steps = m_local.fwd_modules
         with torch.inference_mode():

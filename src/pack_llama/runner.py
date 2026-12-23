@@ -1244,6 +1244,11 @@ def estimate_model_footprint(
                         "multi_modal_projector",
                         "mtp_layers",
                         "mtp.",
+                        ".beta_proj.",
+                        ".decay_proj.",
+                        ".indexer_weights_proj.",
+                        ".indexer_wq_b.",
+                        ".indexer_wk.",
                     )
                 )
                 and (
