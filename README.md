@@ -51,6 +51,20 @@ See [GUIDE.md](GUIDE.md) for `--effort` profiles, hardware sizing, polishing exi
 pytest -q && ruff check src tests
 ```
 
+## Attribution
+
+If you publish quants built with `pack-llama`, feel free to add a badge to your model card:
+
+[![pack-llama](https://img.shields.io/badge/quantized_with-pack--llama-c63010?style=for-the-badge&labelColor=14120e)](https://github.com/Honkware/pack-llama) [![pack-llama](https://img.shields.io/badge/quantized_with-pack--llama-c63010?style=flat-square&labelColor=14120e)](https://github.com/Honkware/pack-llama)
+
+```markdown
+<!-- Header / full-size badge -->
+[![pack-llama](https://img.shields.io/badge/quantized_with-pack--llama-c63010?style=for-the-badge&labelColor=14120e)](https://github.com/Honkware/pack-llama)
+
+<!-- Compact badge -->
+[![pack-llama](https://img.shields.io/badge/quantized_with-pack--llama-c63010?style=flat-square&labelColor=14120e)](https://github.com/Honkware/pack-llama)
+```
+
 ## License
 
-MIT.
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

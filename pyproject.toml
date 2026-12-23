@@ -7,7 +7,7 @@ name = "pack-llama"
 version = "2.1.0"
 description = "Stock-compatible EXL3 quantization with Fisher MILP bit allocation, Kronecker refit, scale polish, and verification"
 readme = "README.md"
-license = { text = "MIT" }
+license = { text = "Apache-2.0" }
 requires-python = ">=3.12"
 dependencies = [
     "huggingface-hub>=0.32",
