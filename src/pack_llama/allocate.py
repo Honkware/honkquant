@@ -3854,6 +3854,11 @@ def measure_shaped_noise_sensitivities(
             err_sq += float((w[a:b].float() - saved[a:b].float()).square().sum().item())
         return saved, math.sqrt(err_sq / w_sq), math.sqrt(w_sq)
 
+    def _unpack_step(step: Any) -> tuple[Any, Any]:
+        if isinstance(step, tuple):
+            return step[0], step[1]
+        return step.module, step
+
     cfg = Config.from_directory(str(ref_dir))
     model = Model.from_config(cfg)
     steps = model.fwd_modules
@@ -3873,8 +3878,7 @@ def measure_shaped_noise_sensitivities(
 
     with torch.inference_mode():
         for step_idx in range(logit_idx + 1):
-            inst = steps[step_idx]
-            mod = inst.module
+            mod, inst = _unpack_step(steps[step_idx])
             tlist = _collect_shaped_targets(mod)
             if tlist:
                 eval_inputs_by_step[step_idx] = [_clone_state(x) for x in eval_cur]
@@ -3898,8 +3902,7 @@ def measure_shaped_noise_sensitivities(
         m_steps = m_local.fwd_modules
         with torch.inference_mode():
             for si in range(start_step, logit_idx + 1):
-                inst = m_steps[si]
-                mod = inst.module
+                mod, inst = _unpack_step(m_steps[si])
                 mod.load(dev)
                 try:
                     for bi in range(len(cur)):
@@ -3921,8 +3924,7 @@ def measure_shaped_noise_sensitivities(
     results: list[dict[str, Any]] = []
     idx_counter = 0
     for step_idx in sorted(targets_by_step.keys()):
-        inst = steps[step_idx]
-        mod = inst.module
+        mod, inst = _unpack_step(steps[step_idx])
         tlist = targets_by_step[step_idx]
         in_eval = eval_inputs_by_step[step_idx]
         in_cap = cap_inputs_by_step[step_idx]
