@@ -17,9 +17,12 @@ from .runner import (
     QuantJobConfig,
     _load_cal_split_rows,
     inspect_model,
+    parse_bits_spec,
     parse_primary_device,
     run_doctor,
+    run_quant_batch,
     run_quant_job,
+    run_sc_batch,
     run_sc_job,
     run_verify,
 )
@@ -83,6 +86,7 @@ def _build_quant_config_from_args(args: argparse.Namespace, *, require_bits_or_r
         "prep_dir": args.prep_dir,
         "devices": args.devices,
         "effort": args.effort,
+        "alloc_mode": args.alloc_mode,
         "polish_mode": args.polish,
         "moe_affinity_eps": args.moe_affinity_eps,
         "eptp_max_tensors": args.eptp_max_tensors,
@@ -123,11 +127,15 @@ def _build_quant_config_from_args(args: argparse.Namespace, *, require_bits_or_r
         return 2
 
     explicit_bits = bits_val is not None
-    target_bpw = (
-        float(bits_val)
-        if bits_val is not None
-        else _resolve_recipe_target_bpw(recipe_val, fallback=4.0)
-    )
+    if bits_val is not None:
+        try:
+            parsed_bits = parse_bits_spec(bits_val)
+        except ValueError as exc:
+            print(f"FAIL: {exc}", file=sys.stderr)
+            return 2
+        target_bpw = parsed_bits[0]
+    else:
+        target_bpw = _resolve_recipe_target_bpw(recipe_val, fallback=4.0)
 
     return QuantJobConfig(
         in_dir=Path(model_val),
@@ -174,6 +182,7 @@ def _build_quant_config_from_args(args: argparse.Namespace, *, require_bits_or_r
         polish_ulp_snap=bool(resolved["polish_ulp_snap"]),
         sigma_reg_out_floor=float(resolved["sigma_reg_out_floor"]),
         probe_bpw=float(resolved["probe_bpw"]),
+        alloc_mode=str(resolved["alloc_mode"]),
         dry_run=bool(args.dry_run),
         explicit_bits=explicit_bits,
         config_path=Path(args.config) if args.config else None,
@@ -185,6 +194,12 @@ def _cmd_quant(args: argparse.Namespace) -> int:
     cfg = _build_quant_config_from_args(args, require_bits_or_recipe=True)
     if isinstance(cfg, int):
         return cfg
+    if args.bits is not None:
+        rates = parse_bits_spec(args.bits)
+        if len(rates) > 1:
+            summary = run_quant_batch(cfg, rates)
+            print(json.dumps(summary, indent=2))
+            return 0
     summary = run_quant_job(cfg)
     print(json.dumps(summary, indent=2))
     return 0
@@ -195,14 +210,26 @@ def _cmd_sc(args: argparse.Namespace) -> int:
     cfg = _build_quant_config_from_args(args, require_bits_or_recipe=False)
     if isinstance(cfg, int):
         return cfg
-    summary = run_sc_job(
-        cfg,
-        sc_dir=Path(args.sc_dir) if args.sc_dir else None,
-        trace_model=Path(args.trace_model) if args.trace_model else None,
-        rfn_probe=Path(args.rfn_probe) if args.rfn_probe else None,
-        exllamav3_dir=Path(args.exllamav3_dir) if args.exllamav3_dir else None,
-        remeasure=bool(args.remeasure),
-    )
+    rates = parse_bits_spec(args.bits) if args.bits is not None else [cfg.target_bpw]
+    if len(rates) > 1:
+        summary = run_sc_batch(
+            cfg,
+            rates,
+            sc_dir=Path(args.sc_dir) if args.sc_dir else None,
+            trace_model=Path(args.trace_model) if args.trace_model else None,
+            rfn_probe=Path(args.rfn_probe) if args.rfn_probe else None,
+            exllamav3_dir=Path(args.exllamav3_dir) if args.exllamav3_dir else None,
+            remeasure=bool(args.remeasure),
+        )
+    else:
+        summary = run_sc_job(
+            cfg,
+            sc_dir=Path(args.sc_dir) if args.sc_dir else None,
+            trace_model=Path(args.trace_model) if args.trace_model else None,
+            rfn_probe=Path(args.rfn_probe) if args.rfn_probe else None,
+            exllamav3_dir=Path(args.exllamav3_dir) if args.exllamav3_dir else None,
+            remeasure=bool(args.remeasure),
+        )
     print(json.dumps(summary, indent=2))
     return 0
 
@@ -325,7 +352,8 @@ def _add_shared_quant_args(p: argparse.ArgumentParser, *, include_recipe: bool) 
     p.add_argument("-o", "--out-dir", dest="out_dir", default=None, help="Output EXL3 checkpoint directory")
     p.add_argument("--config", default=None, help="Optional YAML preset/run config (CLI flags override)")
     p.add_argument("--prep-dir", default=None, help="Optional shared prep directory (block_kl.json + hout_diag/)")
-    p.add_argument("-b", "--bits", dest="bits", type=float, default=None, help="Target bitrate in bpw")
+    p.add_argument("-b", "--bits", dest="bits", type=str, default=None, help="Target bitrate in bpw, or comma-separated batch list (e.g. 2.5,3.0,3.5,4.0)")
+    p.add_argument("--alloc-mode", choices=("auto", "shaped", "probe"), default=None, help="Max-effort allocation mode: auto (probe-free shaped), shaped, or probe")
     p.add_argument("-hb", "--head-bits", "--head_bits", dest="head_bits", type=float, default=None, help="lm_head bitrate (default: keep recipe, else 6)")
     p.add_argument("-vb", "--vision-bits", "--vision_bits", dest="vision_bits", type=int, default=None, help="Vision tower bitrate (default: 6)")
     p.add_argument("-mb", "--mtp-bits", "--mtp_bits", dest="mtp_bits", type=float, default=None, help="MTP head bitrate (default: 3.0)")

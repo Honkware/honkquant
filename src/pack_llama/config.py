@@ -72,7 +72,7 @@ ALLOWED_TOP_KEYS: frozenset[str] = frozenset(
 
 ALLOWED_SECTION_KEYS: dict[str, frozenset[str]] = {
     "cal": frozenset({"rows", "cols", "data", "stock_cal"}),
-    "alloc": frozenset({"recipe", "hessians_dir", "one_sided_hout", "auto_hout", "probe_bpw"}),
+    "alloc": frozenset({"recipe", "hessians_dir", "one_sided_hout", "auto_hout", "probe_bpw", "mode"}),
     "encode": frozenset(
         {
             "salience_suh",
@@ -118,6 +118,7 @@ BUILT_IN_DEFAULTS: dict[str, Any] = {
     "one_sided_hout": True,
     "auto_hout": True,
     "probe_bpw": 2.5,
+    "alloc_mode": "auto",
     "salience_suh": True,
     "sinkhorn_fisher": True,
     "slab_out_scales": True,
@@ -152,6 +153,7 @@ _SECTION_TO_FLAT: dict[tuple[str, str], str] = {
     ("alloc", "one_sided_hout"): "one_sided_hout",
     ("alloc", "auto_hout"): "auto_hout",
     ("alloc", "probe_bpw"): "probe_bpw",
+    ("alloc", "mode"): "alloc_mode",
     ("encode", "salience_suh"): "salience_suh",
     ("encode", "sinkhorn_fisher"): "sinkhorn_fisher",
     ("encode", "slab_out_scales"): "slab_out_scales",
@@ -234,6 +236,12 @@ def validate_and_flatten_config(raw: Any, *, source: str = "<config>") -> dict[s
             raise ValueError(f"{source}: invalid polish.mode={flat['polish_mode']!r}")
         flat["polish_mode"] = pm
 
+    if "alloc_mode" in flat and flat["alloc_mode"] is not None:
+        am = str(flat["alloc_mode"]).strip().lower()
+        if am not in ("auto", "shaped", "probe"):
+            raise ValueError(f"{source}: invalid alloc.mode={flat['alloc_mode']!r}")
+        flat["alloc_mode"] = am
+
     return flat
 
 
@@ -314,6 +322,7 @@ def flat_to_nested_config(resolved: dict[str, Any]) -> dict[str, Any]:
             "one_sided_hout": bool(resolved.get("one_sided_hout", True)),
             "auto_hout": bool(resolved.get("auto_hout", True)),
             "probe_bpw": float(resolved.get("probe_bpw", 2.5)),
+            "mode": str(resolved.get("alloc_mode", "auto")),
         },
         "encode": {
             "salience_suh": bool(resolved.get("salience_suh", True)),
@@ -370,6 +379,8 @@ def format_replay_command(resolved: dict[str, Any]) -> str:
         parts.extend(["--prep-dir", str(resolved["prep_dir"])])
     if resolved.get("effort") and resolved["effort"] != "standard":
         parts.extend(["--effort", str(resolved["effort"])])
+    if resolved.get("alloc_mode") and str(resolved["alloc_mode"]) != "auto":
+        parts.extend(["--alloc-mode", str(resolved["alloc_mode"])])
     if resolved.get("polish_mode") and resolved["polish_mode"] != "auto":
         parts.extend(["--polish", str(resolved["polish_mode"])])
     if not resolved.get("auto_hout", True):

@@ -3609,4 +3609,479 @@ def build_moe_hybrid_recipe(
     return recipe, eff_bpw, info
 
 
+def shrink_per_tensor_alpha(
+    raw_alpha: float | None,
+    median_alpha: float,
+    *,
+    shrinkage: float = 0.5,
+    lo: float = 1.2,
+    hi: float = 2.6,
+) -> float:
+    """Empirical-Bayes / James-Stein shrink a 2-point per-tensor R-D slope toward the global median."""
+    base = max(lo, min(hi, float(median_alpha)))
+    if raw_alpha is None or not math.isfinite(float(raw_alpha)):
+        return base
+    w = max(0.0, min(1.0, float(shrinkage)))
+    blended = (1.0 - w) * float(raw_alpha) + w * base
+    return max(lo, min(hi, blended))
+
+
+def _estimate_scalar_rfn_anchor(
+    weight: Any,
+    *,
+    su: Any | None = None,
+    had_k: int = 128,
+    base_rfn: float = 0.25,
+    min_mult: float = 0.5,
+    max_mult: float = 2.5,
+) -> float:
+    """Lightweight outlier-aware Hadamard scalar RFN anchor capturing heavy-tailed weights (~5 ms/tensor)."""
+    import torch
+
+    w = weight.detach().to(torch.float32)
+    if w.ndim != 2 or w.shape[0] == 0 or w.shape[1] == 0:
+        return float(base_rfn)
+    k, n = w.shape
+    # Sample up to 64 columns for fast kurtosis/crest estimation without allocating full copies.
+    step = max(1, n // 64)
+    ws = w[:, ::step]
+    if su is not None and su.numel() == k:
+        ws = ws * su.detach().to(device=ws.device, dtype=torch.float32).view(k, 1)
+    if k >= had_k and k % had_k == 0:
+        blk = ws.view(k // had_k, had_k, -1)
+        rms = blk.square().mean(dim=1).clamp(min=1e-12).sqrt()
+        peak = blk.abs().amax(dim=1)
+        crest = float((peak / rms).mean().item())
+    else:
+        rms_v = float(ws.square().mean().clamp(min=1e-12).sqrt().item())
+        crest = float(ws.abs().amax().item()) / rms_v
+    # Typical Gaussian Hadamard-rotated block-128 crest factor is ~2.8; super-weights push it higher.
+    ratio = crest / 2.8
+    mult = max(float(min_mult), min(float(max_mult), ratio))
+    return float(base_rfn) * mult
+
+
+def _collect_shaped_targets(mod: Any) -> list[tuple[str, list[Any], str]]:
+    """Collect kernel-aligned quantization target groups under one exllamav3 module."""
+    from exllamav3.modules import Linear  # type: ignore[import-not-found]
+
+    try:
+        from exllamav3.modules import Attention, SlidingAttention  # type: ignore[import-not-found]
+    except Exception:
+        Attention = SlidingAttention = ()  # type: ignore[assignment,misc]
+    try:
+        from exllamav3.modules import GatedDeltaNet  # type: ignore[import-not-found]
+    except Exception:
+        GatedDeltaNet = ()  # type: ignore[assignment,misc]
+    try:
+        from exllamav3.modules import BlockSparseMLP, GatedMLP  # type: ignore[import-not-found]
+    except Exception:
+        BlockSparseMLP = GatedMLP = ()  # type: ignore[assignment,misc]
+
+    targets: list[tuple[str, list[Any], str]] = []
+    grouped_ids: set[int] = set()
+
+    def _add_group(m: Any, name: str, linears: Sequence[Any]) -> None:
+        valid = [
+            lin
+            for lin in linears
+            if lin is not None and getattr(lin, "qmap", None) is not None and id(lin) not in grouped_ids
+        ]
+        if len(valid) > 1:
+            qbk = str(getattr(valid[0], "qbits_key", "bits"))
+            targets.append((f"{m.key}.{name}", valid, qbk))
+            grouped_ids.update(id(lin) for lin in valid)
+
+    def _walk(m: Any) -> None:
+        if Attention and isinstance(m, (Attention, SlidingAttention)):
+            qkv = [getattr(m, "q_proj", None), getattr(m, "k_proj", None)]
+            if not getattr(m, "use_k_as_v", False):
+                qkv.append(getattr(m, "v_proj", None))
+            if (
+                getattr(m, "g_proj", None) is not None
+                and getattr(m, "full_gate", False)
+                and not getattr(m, "interleaved_gate", False)
+            ):
+                qkv.append(m.g_proj)
+            _add_group(m, "qkv", qkv)
+        elif GatedDeltaNet and isinstance(m, GatedDeltaNet):
+            _add_group(m, "qkvz", [getattr(m, "qkv_proj", None), getattr(m, "z_proj", None)])
+        if BlockSparseMLP and isinstance(m, BlockSparseMLP):
+            experts = [
+                lin
+                for lin in (
+                    list(getattr(m, "gates", []))
+                    + list(getattr(m, "ups", []))
+                    + list(getattr(m, "downs", []))
+                )
+                if lin is not None and getattr(lin, "qmap", None) is not None
+            ]
+            if experts:
+                qbk = str(getattr(experts[0], "qbits_key", "bits"))
+                targets.append((f"{m.key}.experts", experts, qbk))
+                grouped_ids.update(id(lin) for lin in experts)
+        elif GatedMLP and isinstance(m, GatedMLP):
+            gates = list(getattr(m, "gates", []))
+            ups = list(getattr(m, "ups", []))
+            _add_group(m, "gate_up", gates + ups)
+        if isinstance(m, Linear) and getattr(m, "qmap", None) is not None and id(m) not in grouped_ids:
+            targets.append((str(m.key), [m], str(getattr(m, "qbits_key", "bits"))))
+        for ch in getattr(m, "modules", []):
+            _walk(ch)
+
+    _walk(mod)
+    return targets
+
+
+def measure_shaped_noise_sensitivities(
+    ref_dir: Path | str,
+    eval_batches: Sequence[Any],
+    *,
+    cal_batches: Sequence[Any] | None = None,
+    out_path: Path | str | None = None,
+    devices: str = "0",
+    rfn_hi: float = 0.25,
+    rfn_lo: float | None = None,
+    had_k: int = 128,
+    max_wave_gb: float = 6.0,
+) -> dict[str, Any]:
+    """Measure probe-free 2-point per-tensor-group LDLQ-shaped noise KL sensitivities.
+
+    Uses exllamav3's layer-streamed forward engine (<8 GB VRAM, 0 GB probe disk) with exact
+    L^{-T} shaping and lightweight Hadamard scalar RFN anchoring. Outputs sc_measure-compatible
+    JSON consumable directly by `runner.compile_recipe_from_sc_measure`.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    import torch
+    from exllamav3 import Config, Model  # type: ignore[import-not-found]
+    from exllamav3.modules.quant.exl3_lib.quantize import (  # type: ignore[import-not-found]
+        finalize_capture_H,
+        get_hadamard_dt,
+    )
+
+    from .polish import _chunked_kl_per_token
+
+    if not eval_batches:
+        raise ValueError("eval_batches must be non-empty")
+
+    hi_val = float(rfn_hi)
+    lo_val = float(rfn_lo if rfn_lo is not None else 0.5 * hi_val)
+    dev_idxs = [int(p.strip()) for p in str(devices).split(",") if p.strip().isdigit()] or [0]
+    primary_dev = torch.device(f"cuda:{dev_idxs[0]}" if torch.cuda.is_available() else "cpu")
+
+    def _norm_seqs(batches: Sequence[Any]) -> list[torch.Tensor]:
+        out: list[torch.Tensor] = []
+        for b in batches:
+            t = (b if torch.is_tensor(b) else torch.as_tensor(b, dtype=torch.long)).detach().to(
+                dtype=torch.long, device="cpu"
+            )
+            out.append(t if t.ndim == 2 else t.unsqueeze(0))
+        return out
+
+    eval_seqs = _norm_seqs(eval_batches)
+    cap_seqs = _norm_seqs(cal_batches) if cal_batches else eval_seqs
+
+    def _clone_state(st: Any) -> Any:
+        return st.detach().to("cpu").clone() if torch.is_tensor(st) else _move_tensor_tree(st, "cpu", clone=True)
+
+    def _run_rows(mod: Any, inst: Any, states: list[Any], params_rows: list[dict[str, Any]], seqs: Sequence[Any]) -> list[Any]:
+        out_states: list[Any] = []
+        for r in range(len(states)):
+            params = params_rows[r]
+            params.setdefault("input_ids", seqs[r])
+            params["layer_instance"] = inst
+            x_in = mod.prepare_for_device(_clone_state(states[r]), params)
+            y_out = mod.forward(x_in, params)
+            out_states.append(_clone_state(y_out))
+            del x_in
+        return out_states
+
+    @torch.inference_mode()
+    def _perturb_linear_shaped(lin: Any, rfn: float, seed: int, L: Any, su: Any) -> tuple[Any, float, float]:
+        w = lin.inner.weight
+        k, n = w.shape
+        Lt = L.mT
+        had = get_hadamard_dt(had_k, w.device, torch.float32, 1.0 / math.sqrt(had_k))
+        had_t = had.T.contiguous()
+        su_col = su.view(k, 1).to(w.device, dtype=torch.float32)
+
+        col_sq = torch.zeros(n, dtype=torch.float32, device=w.device)
+        rows_per_chunk = max(1, (1 << 24) // max(n, 1))
+        for a in range(0, k, rows_per_chunk):
+            col_sq += w[a : a + rows_per_chunk].float().square().sum(dim=0)
+        w_sq = max(float(col_sq.sum().item()), 1e-20)
+        col_scale = col_sq.sqrt()
+        col_scale /= col_scale.square().mean().sqrt().clamp(min=1e-20)
+        col_scale.clamp_(min=1e-4)
+
+        cols_per_chunk = max(had_k, (1 << 26) // max(k, 1))
+
+        def _noise_pass(apply_factor: float | None) -> float:
+            gen = torch.Generator(device=w.device)
+            gen.manual_seed(seed)
+            total_sq = 0.0
+            for a in range(0, n, cols_per_chunk):
+                b = min(a + cols_per_chunk, n)
+                eta = torch.randn((k, b - a), generator=gen, device=w.device, dtype=torch.float32)
+                x = torch.linalg.solve_triangular(Lt, eta, upper=True, unitriangular=True)
+                del eta
+                x = (had_t @ x.view(k // had_k, had_k, b - a)).view(k, b - a)
+                x *= su_col
+                x *= col_scale[a:b].unsqueeze(0)
+                if apply_factor is None:
+                    total_sq += float(x.square().sum().item())
+                else:
+                    w[:, a:b] = (w[:, a:b].float() + x * apply_factor).to(w.dtype)
+                del x
+            return total_sq
+
+        dw_sq = max(_noise_pass(None), 1e-20)
+        factor = float(rfn) * math.sqrt(w_sq / dw_sq)
+        saved = w.detach().clone()
+        _noise_pass(factor)
+        err_sq = 0.0
+        for a in range(0, k, rows_per_chunk):
+            b = min(a + rows_per_chunk, k)
+            err_sq += float((w[a:b].float() - saved[a:b].float()).square().sum().item())
+        return saved, math.sqrt(err_sq / w_sq), math.sqrt(w_sq)
+
+    cfg = Config.from_directory(str(ref_dir))
+    model = Model.from_config(cfg)
+    steps = model.fwd_modules
+    logit_idx = int(getattr(model, "logit_layer_idx", len(steps) - 1))
+    if logit_idx <= 0 or logit_idx >= len(steps):
+        logit_idx = len(steps) - 1
+
+    # Pass 1: clean reference forward (eval states + teacher logits + cap states for H_in).
+    cap_params = [{"attn_mode": "flash_attn"} for _ in cap_seqs]
+    eval_params = [{"attn_mode": "flash_attn"} for _ in eval_seqs]
+    cap_cur: list[Any] = [s for s in cap_seqs]
+    eval_cur: list[Any] = [s for s in eval_seqs]
+    eval_inputs_by_step: dict[int, list[Any]] = {}
+    cap_inputs_by_step: dict[int, list[Any]] = {}
+    targets_by_step: dict[int, list[tuple[str, list[Any], str]]] = {}
+    teacher_logits: list[Any] = []
+
+    with torch.inference_mode():
+        for step_idx in range(logit_idx + 1):
+            inst = steps[step_idx]
+            mod = inst.module
+            tlist = _collect_shaped_targets(mod)
+            if tlist:
+                eval_inputs_by_step[step_idx] = [_clone_state(x) for x in eval_cur]
+                cap_inputs_by_step[step_idx] = [_clone_state(x) for x in cap_cur]
+                targets_by_step[step_idx] = tlist
+            mod.load(primary_dev)
+            try:
+                eval_cur = _run_rows(mod, inst, eval_cur, eval_params, eval_seqs)
+                if step_idx < logit_idx:
+                    cap_cur = _run_rows(mod, inst, cap_cur, cap_params, cap_seqs)
+                if step_idx == logit_idx:
+                    teacher_logits = eval_cur
+            finally:
+                mod.unload()
+
+    # Helper to propagate a wave of perturbed branch states from step_idx+1..logit_idx -> mean KL.
+    def _eval_wave_kls(start_step: int, branch_states: list[list[Any]], dev: torch.device) -> list[float]:
+        cur = branch_states
+        b_params = [[{"attn_mode": "flash_attn"} for _ in eval_seqs] for _ in cur]
+        m_local = Model.from_config(Config.from_directory(str(ref_dir))) if dev != primary_dev else model
+        m_steps = m_local.fwd_modules
+        with torch.inference_mode():
+            for si in range(start_step, logit_idx + 1):
+                inst = m_steps[si]
+                mod = inst.module
+                mod.load(dev)
+                try:
+                    for bi in range(len(cur)):
+                        cur[bi] = _run_rows(mod, inst, cur[bi], b_params[bi], eval_seqs)
+                finally:
+                    mod.unload()
+        kls: list[float] = []
+        for bi in range(len(cur)):
+            tot_kl = 0.0
+            tot_tok = 0
+            for r in range(len(eval_seqs)):
+                kl_t = _chunked_kl_per_token(cur[bi][r], teacher_logits[r])
+                tot_kl += float(kl_t.sum().item())
+                tot_tok += int(kl_t.numel())
+            kls.append(tot_kl / max(tot_tok, 1))
+        return kls
+
+    # Pass 2: per-step H_in capture, 2-pt LDLQ-shaped perturbation, and wave-split KL replay.
+    results: list[dict[str, Any]] = []
+    idx_counter = 0
+    for step_idx in sorted(targets_by_step.keys()):
+        inst = steps[step_idx]
+        mod = inst.module
+        tlist = targets_by_step[step_idx]
+        in_eval = eval_inputs_by_step[step_idx]
+        in_cap = cap_inputs_by_step[step_idx]
+        mod.load(primary_dev)
+        branch_meta: list[dict[str, Any]] = []
+        branch_states: list[list[Any]] = []
+        try:
+            # Capture H_in on cap_seqs
+            uniq_linears = []
+            seen_ids: set[int] = set()
+            for _, lins, _ in tlist:
+                for lin in lins:
+                    if id(lin) not in seen_ids:
+                        uniq_linears.append(lin)
+                        seen_ids.add(id(lin))
+            cap_h_store: dict[str, Any] = {}
+            with torch.inference_mode():
+                for r in range(len(cap_seqs)):
+                    p_r = dict(cap_params[r])
+                    p_r.setdefault("input_ids", cap_seqs[r])
+                    p_r["layer_instance"] = inst
+                    p_r["capture"] = cap_h_store
+                    x_c = mod.prepare_for_device(_clone_state(in_cap[r]), p_r)
+                    _ = mod.forward(x_c, p_r)
+                    del x_c
+
+            # Factor H_in -> (L, su) per qmap via exllamav3 finalize_capture_H (matching sc_measure.py)
+            quant_args = {"sigma_reg": 0.025}
+            factors_by_qmap: dict[str, tuple[Any, Any]] = {}
+            for qmap in list(cap_h_store):
+                h_data = cap_h_store.pop(qmap)
+                try:
+                    q_fallback, _H, L_mat, su_vec, _H_diag = finalize_capture_H(
+                        h_data, quant_args, False
+                    )
+                    if not q_fallback and L_mat is not None and su_vec is not None:
+                        factors_by_qmap[str(qmap)] = (L_mat, su_vec)
+                    del _H, _H_diag, h_data
+                except Exception:
+                    continue
+            factors: dict[int, tuple[Any, Any]] = {}
+            for lin in uniq_linears:
+                k_dim = int(lin.inner.weight.shape[0])
+                qmap_val = getattr(lin, "qmap", None)
+                if qmap_val is not None and k_dim % had_k == 0 and str(qmap_val) in factors_by_qmap:
+                    L_mat, su_vec = factors_by_qmap[str(qmap_val)]
+                    factors[id(lin)] = (
+                        L_mat.to(lin.inner.weight.device),
+                        su_vec.to(lin.inner.weight.device),
+                    )
+            del cap_h_store, factors_by_qmap
+
+            # Perturb each target at 2 octaves anchored to its scalar crest RFN
+            with torch.inference_mode():
+                for tkey, lins, qbk in tlist:
+                    idx_counter += 1
+                    numel = sum(int(lin.inner.weight.numel()) for lin in lins)
+                    anchors = [
+                        _estimate_scalar_rfn_anchor(
+                            lin.inner.weight,
+                            su=factors[id(lin)][1] if id(lin) in factors else None,
+                            had_k=had_k,
+                            base_rfn=hi_val,
+                        )
+                        for lin in lins
+                    ]
+                    t_rfn_hi = float(sum(anchors) / max(len(anchors), 1))
+                    t_rfn_lo = t_rfn_hi * (lo_val / max(hi_val, 1e-12))
+                    t_levels: list[dict[str, Any]] = []
+                    for li, rfn_lvl in enumerate((t_rfn_hi, t_rfn_lo)):
+                        saved_ws: list[tuple[Any, Any]] = []
+                        err_sq = 0.0
+                        w_sq = 0.0
+                        shaped_ok = True
+                        for mi, lin in enumerate(lins):
+                            fid = id(lin)
+                            seed = (idx_counter * 1009 + li * 97 + mi * 17) & 0x7FFFFFFF
+                            if fid in factors:
+                                L_mat, su_vec = factors[fid]
+                                sw, r_act, wn = _perturb_linear_shaped(lin, rfn_lvl, seed, L_mat, su_vec)
+                            else:
+                                shaped_ok = False
+                                sw = lin.inner.weight.detach().clone()
+                                r_act = float(rfn_lvl)
+                                wn = float(sw.float().norm().item())
+                                noise = torch.randn_like(sw.float())
+                                scale = rfn_lvl * (wn / max(float(noise.norm().item()), 1e-20))
+                                lin.inner.weight.copy_((sw.float() + noise * scale).to(sw.dtype))
+                            saved_ws.append((lin, sw))
+                            err_sq += (r_act * wn) ** 2
+                            w_sq += wn**2
+                        p_eval_rows = [{"attn_mode": "flash_attn"} for _ in eval_seqs]
+                        out_b = _run_rows(mod, inst, in_eval, p_eval_rows, eval_seqs)
+                        for lin, sw in saved_ws:
+                            lin.inner.weight.copy_(sw)
+                            del sw
+                        branch_states.append(out_b)
+                        t_levels.append(
+                            {
+                                "rfn": float(rfn_lvl),
+                                "rfn_actual": math.sqrt(err_sq / max(w_sq, 1e-20)),
+                                "draw": 0,
+                                "kld": 0.0,
+                                "shaped": shaped_ok,
+                            }
+                        )
+                    entry: dict[str, Any] = {
+                        "idx": idx_counter,
+                        "key": tkey,
+                        "qbits_key": qbk,
+                        "numel": numel,
+                        "shaped": all(lv["shaped"] for lv in t_levels),
+                        "levels": t_levels,
+                    }
+                    if len(lins) > 1:
+                        entry["members"] = [str(lin.key) for lin in lins]
+                    results.append(entry)
+                    branch_meta.append(entry)
+            del factors
+        finally:
+            mod.unload()
+
+        # Replay perturbed states (split across up to 2 GPUs when available)
+        if step_idx == logit_idx:
+            for bi, states in enumerate(branch_states):
+                tot_kl = 0.0
+                tot_tok = 0
+                for r in range(len(eval_seqs)):
+                    kl_t = _chunked_kl_per_token(states[r], teacher_logits[r])
+                    tot_kl += float(kl_t.sum().item())
+                    tot_tok += int(kl_t.numel())
+                ei = bi // 2
+                li = bi % 2
+                branch_meta[ei]["levels"][li]["kld"] = tot_kl / max(tot_tok, 1)
+        else:
+            if len(dev_idxs) >= 2 and len(branch_states) >= 2 and torch.cuda.is_available():
+                mid = len(branch_states) // 2
+                d0 = torch.device(f"cuda:{dev_idxs[0]}")
+                d1 = torch.device(f"cuda:{dev_idxs[1]}")
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f0 = pool.submit(_eval_wave_kls, step_idx + 1, branch_states[:mid], d0)
+                    f1 = pool.submit(_eval_wave_kls, step_idx + 1, branch_states[mid:], d1)
+                    kls = f0.result() + f1.result()
+            else:
+                kls = _eval_wave_kls(step_idx + 1, branch_states, primary_dev)
+            for bi, kl_val in enumerate(kls):
+                ei = bi // 2
+                li = bi % 2
+                branch_meta[ei]["levels"][li]["kld"] = float(kl_val)
+        del branch_states
+
+    payload: dict[str, Any] = {
+        "model": str(ref_dir),
+        "rows": len(eval_seqs),
+        "length": int(eval_seqs[0].shape[1]) if eval_seqs else 0,
+        "draws": 1,
+        "mode": "shaped",
+        "rfn_hi": hi_val,
+        "rfn_lo": lo_val,
+        "results": results,
+    }
+    if out_path is not None:
+        op = Path(out_path)
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return payload
+
+
+
 

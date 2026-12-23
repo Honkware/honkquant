@@ -673,7 +673,7 @@ def test_dropin_cli_aliases_and_recipe_target_bpw(tmp_path: Path, monkeypatch) -
     assert args.model == "in_m"
     assert args.work_dir == "work_m"
     assert args.out_dir == "out_m"
-    assert args.bits == 3.5
+    assert args.bits == "3.5"
     assert args.head_bits == 5.0
     assert args.recipe == "sc.yaml"
     assert args.cal_data == "trace.safetensors"
@@ -996,4 +996,194 @@ def test_two_level_cached_prep_uses_fisher_sens_and_couples_moe(tmp_path: Path) 
     assert mb["model.layers.0.mlp.experts.0.w1"] == mb["model.layers.0.mlp.experts.1.w1"]
     assert mb["model.layers.0.mlp.experts.0.w2"] == mb["model.layers.0.mlp.experts.1.w2"]
     assert sol.total_bits / sum(moe_numels.values()) <= 3.0 + 1e-6
+
+
+def test_compile_recipe_sc_measure_eb_alpha_nope_and_members_expansion(tmp_path: Path) -> None:
+    import yaml
+
+    from pack_llama.allocate import _estimate_scalar_rfn_anchor, shrink_per_tensor_alpha
+    from pack_llama.specs import ModelTopology
+
+    # Empirical-Bayes shrinkage clamps and blends toward median.
+    assert shrink_per_tensor_alpha(5.0, 2.0, shrinkage=0.5, lo=1.2, hi=2.6) == 2.6
+    assert shrink_per_tensor_alpha(1.0, 2.0, shrinkage=0.5, lo=1.2, hi=2.6) == 1.5
+    assert shrink_per_tensor_alpha(None, 1.8, shrinkage=0.5, lo=1.2, hi=2.6) == 1.8
+
+    # Scalar RFN anchor reacts to heavy-tailed outlier weights.
+    w_gauss = torch.randn((256, 256))
+    w_spike = w_gauss.clone()
+    w_spike[0, :] *= 25.0
+    assert _estimate_scalar_rfn_anchor(w_spike) > _estimate_scalar_rfn_anchor(w_gauss)
+
+    # Hybrid model with NoPE full-attention layer 3 and grouped qkv + experts members.
+    topo = ModelTopology(
+        arch="MuseGlimmerForConditionalGeneration",
+        num_layers=4,
+        hidden_size=256,
+        intermediate_size=512,
+        vocab_size=1024,
+        head_dim=64,
+        num_q_heads=4,
+        num_kv_heads=2,
+        nope_layers=(3,),
+    )
+    sc_json = tmp_path / "shaped_sens.json"
+    sc_json.write_text(
+        json.dumps(
+            {
+                "results": [
+                    {
+                        "key": "model.layers.3.self_attn.qkv",
+                        "members": [
+                            "model.layers.3.self_attn.q_proj",
+                            "model.layers.3.self_attn.k_proj",
+                            "model.layers.3.self_attn.v_proj",
+                        ],
+                        "qbits_key": "bits",
+                        "numel": 3 * 256 * 256,
+                        "levels": [
+                            {"rfn_actual": 0.25, "kld": 0.005},
+                            {"rfn_actual": 0.125, "kld": 0.002},
+                        ],
+                    },
+                    {
+                        "key": "model.layers.0.mlp.experts",
+                        "members": [
+                            "model.layers.0.mlp.experts.0.w1",
+                            "model.layers.0.mlp.experts.0.w3",
+                            "model.layers.0.mlp.experts.0.w2",
+                        ],
+                        "qbits_key": "bits",
+                        "numel": 3 * 512 * 512,
+                        "levels": [
+                            {"rfn_actual": 0.25, "kld": 0.02},
+                            {"rfn_actual": 0.125, "kld": 0.005},
+                        ],
+                    },
+                    {
+                        "key": "lm_head",
+                        "qbits_key": "head_bits",
+                        "numel": 256 * 1024,
+                        "levels": [
+                            {"rfn_actual": 0.25, "kld": 0.01},
+                            {"rfn_actual": 0.125, "kld": 0.0025},
+                        ],
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    yaml_text, bits_map = compile_recipe_from_sc_measure(
+        sc_json, 4.0, topo, default_head_bits=6
+    )
+    parsed = yaml.safe_load(yaml_text)
+    ov = parsed["tensors"]
+    # Grouped members expanded into individual overrides.
+    assert "model.layers.3.self_attn.k_proj" in ov
+    assert "model.layers.3.self_attn.v_proj" in ov
+    assert "model.layers.0.mlp.experts.0.w1" in ov
+    assert "model.layers.3.self_attn.qkv" not in ov
+    # Hybrid NoPE k/v member floor (>= target + 1.0 = 5.0) propagated to the group.
+    assert ov["model.layers.3.self_attn.k_proj"] >= 5
+    assert ov["model.layers.3.self_attn.v_proj"] >= 5
+    assert bits_map["model.layers.3.self_attn.q_proj"] >= 5.0
+    assert "med_alpha=" in yaml_text
+
+
+def test_sc_measure_cmd_batch_helpers_and_shaped_preflight(tmp_path: Path) -> None:
+    from pack_llama.runner import (
+        _build_sc_measure_cmd,
+        parse_bits_spec,
+        partition_gpu_pairs,
+        plan_preflight,
+        run_quant_batch,
+        run_sc_batch,
+    )
+    from pack_llama.specs import GpuInfo, HostProfile, ModelTopology
+
+    cmd = _build_sc_measure_cmd(
+        tmp_path,
+        tmp_path / "m",
+        tmp_path / "t.safetensors",
+        tmp_path / "out.json",
+        "0,1",
+        streaming=True,
+        max_sys_gb=24,
+    )
+    d_idx = cmd.index("-d")
+    assert cmd[d_idx + 1] == "0"
+    assert "--load-mode" in cmd and "streaming" in cmd
+    assert "-ms" in cmd and "24" in cmd
+
+    assert parse_bits_spec("4.0") == [4.0]
+    assert parse_bits_spec("2.5, 3.0,3.5,4.0") == [2.5, 3.0, 3.5, 4.0]
+    assert partition_gpu_pairs("0,1") == ["0,1"]
+    assert partition_gpu_pairs("0,1,2,3") == ["0,1", "2,3"]
+
+    cfg_base = QuantJobConfig(
+        in_dir=tmp_path / "model",
+        work_dir=tmp_path / "work",
+        out_dir=tmp_path / "out",
+        target_bpw=3.0,
+        effort="max",
+        devices="0,1,2,3",
+        dry_run=True,
+    )
+    b_q = run_quant_batch(
+        cfg_base,
+        [2.5, 3.5],
+        job_fn=lambda c: {"out": str(c.out_dir), "bpw": c.target_bpw, "dev": c.devices},
+    )
+    assert b_q["mode"] == "batch_quant"
+    assert b_q["gpu_groups"] == ["0,1", "2,3"]
+    assert b_q["jobs"][0]["dev"] == "0,1"
+    assert b_q["jobs"][1]["dev"] == "2,3"
+    assert b_q["jobs"][0]["out"].endswith("2.5bpw")
+
+    b_sc = run_sc_batch(
+        cfg_base,
+        [3.0, 4.0],
+        sc_fn=lambda c, **kw: {"out": str(c.out_dir), "bpw": c.target_bpw, "dev": c.devices},
+    )
+    assert b_sc["mode"] == "batch_sc"
+    assert b_sc["jobs"][1]["out"].endswith("sc-4bpw")
+
+    # Preflight shows probe-free shaped MILP when alloc_mode=auto/shaped and cache hit when file exists.
+    host = HostProfile(
+        gpus=(GpuInfo(index=0, name="RTX 4090", vram_gb=24.0, vram_free_gb=23.5, compute_cap="8.9"),),
+        ram_gb=64.0,
+        ram_available_gb=58.0,
+        shm_free_gb=32.0,
+        disk_free_gb=200.0,
+        has_xet=True,
+    )
+    topo = ModelTopology(
+        arch="LlamaForCausalLM",
+        num_layers=32,
+        hidden_size=4096,
+        intermediate_size=11008,
+        vocab_size=32000,
+        head_dim=128,
+        num_q_heads=32,
+        num_kv_heads=8,
+    )
+    fp = {"has_weights": True, "bf16_gb": 55.0, "est_exl3_gb": 16.0, "max_layer_bf16_gb": 1.8, "head_bf16_gb": 1.6, "embed_bf16_gb": 1.6}
+    plan_shaped = plan_preflight(replace_cfg := QuantJobConfig(in_dir=tmp_path, work_dir=tmp_path / "w", out_dir=tmp_path / "o", target_bpw=4.0, effort="max", alloc_mode="auto"), topo, host, fp)
+    assert "probe-free" in plan_shaped["recipe_action"]
+
+    prep = tmp_path / "w" / "prep"
+    prep.mkdir(parents=True)
+    (prep / "shaped_sens.json").write_text("{}", encoding="utf-8")
+    plan_cached = plan_preflight(replace_cfg, topo, host, fp)
+    assert "cached" in plan_cached["recipe_action"] and "shaped_sens.json" in plan_cached["recipe_action"]
+
+    plan_probe = plan_preflight(
+        QuantJobConfig(in_dir=tmp_path, work_dir=tmp_path / "w2", out_dir=tmp_path / "o", target_bpw=4.0, effort="max", alloc_mode="probe"),
+        topo,
+        host,
+        fp,
+    )
+    assert "probe_2.5bpw" in plan_probe["recipe_action"]
+
 

@@ -15,13 +15,19 @@ import threading
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import torch
 
-from .allocate import TensorGroupSens, solve_joint_milp
+from .allocate import (
+    TensorGroupSens,
+    _apply_hybrid_full_attn_floor,
+    default_allowed_bits,
+    shrink_per_tensor_alpha,
+    solve_joint_milp,
+)
 from .config import EFFORT_PRESETS, normalize_effort, write_run_config
 from .contract import (
     CODEBOOK_LOCK,
@@ -107,12 +113,51 @@ class QuantJobConfig:
     polish_ulp_snap: bool = True
     sigma_reg_out_floor: float = 0.05
     probe_bpw: float = 2.5
+    alloc_mode: str = "auto"
     dry_run: bool = False
     explicit_bits: bool = True
     config_path: Path | None = None
 
 
 ConvertConfig = QuantJobConfig
+
+
+def parse_bits_spec(raw: str | float | int | Sequence[float]) -> list[float]:
+    """Parse a single bitrate (e.g. '4.0') or comma-separated batch list (e.g. '2.5,3.0,3.5,4.0')."""
+    if isinstance(raw, (int, float)):
+        return [float(raw)]
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        vals = [float(v) for v in raw]
+        if not vals:
+            raise ValueError("bits list must not be empty")
+        return vals
+    parts = [p.strip() for p in str(raw).split(",") if p.strip()]
+    if not parts:
+        raise ValueError(f"invalid --bits value: {raw!r}")
+    out: list[float] = []
+    for p in parts:
+        v = float(p)
+        if not math.isfinite(v) or v <= 0.0:
+            raise ValueError(f"invalid bitrate {p!r} in {raw!r}")
+        out.append(v)
+    return out
+
+
+def partition_gpu_pairs(devices: str, *, pair_size: int = 2) -> list[str]:
+    """Partition a CUDA device string into non-overlapping GPU groups (pairs for >= 4 GPUs)."""
+    idxs = parse_device_indices(devices)
+    if len(idxs) < pair_size * 2:
+        return [",".join(str(i) for i in idxs)]
+    groups: list[str] = []
+    for i in range(0, len(idxs), pair_size):
+        chunk = idxs[i : i + pair_size]
+        if len(chunk) == pair_size:
+            groups.append(",".join(str(g) for g in chunk))
+        elif groups:
+            groups[-1] += "," + ",".join(str(g) for g in chunk)
+        else:
+            groups.append(",".join(str(g) for g in chunk))
+    return groups
 
 
 def _clamp_slab_scales(scales: torch.Tensor, slab_size: int = 128) -> torch.Tensor:
@@ -681,37 +726,60 @@ def compile_recipe_from_sc_measure(
     mtp_bits: float | None = None,
     vision_bits: int | None = None,
     bit_ratio: float = 0.5,
+    alpha_shrinkage: float = 0.5,
 ) -> tuple[str, dict[str, float]]:
-    """Compile stock exllamav3 YAML recipe from sc_measure JSON via pack-llama HiGHS MILP.
+    """Compile stock exllamav3 YAML recipe from sc_measure/shaped_sens JSON via pack-llama HiGHS MILP.
 
-    Enforces QSA/DSA index_qk_proj pinned to K=8 and MultiLinear gate/up lockstep (K_gate == K_up)
-    while allowing asymmetric K_down != K_gate_up.
+    Enforces QSA/DSA index_qk_proj pinned to K=8, hybrid global NoPE full-attention floors,
+    MultiLinear gate/up lockstep (K_gate == K_up), uniform MoE expert coupling, Empirical-Bayes
+    shrunk per-tensor R-D slopes alpha_t, and grouped `members` expansion into per-tensor overrides.
     """
     raw = json.loads(Path(sc_measure_path).read_text(encoding="utf-8"))
     results = raw.get("results", [])
     if not results:
         raise ValueError(f"no measurement results found in {sc_measure_path}")
 
-    alphas: list[float] = []
+    per_tensor_raw_alpha: list[float | None] = []
+    valid_alphas: list[float] = []
     for r in results:
         lvls = r.get("levels", [])
+        raw_a: float | None = None
         if len(lvls) >= 2:
             l0, l1 = lvls[0], lvls[-1]
-            if l0["kld"] > 0 and l1["kld"] > 0 and l0["rfn_actual"] != l1["rfn_actual"]:
-                alphas.append(
-                    math.log(l0["kld"] / l1["kld"]) / math.log(l0["rfn_actual"] / l1["rfn_actual"])
+            if (
+                l0.get("kld", 0.0) > 0
+                and l1.get("kld", 0.0) > 0
+                and l0.get("rfn_actual", 0.0) > 0
+                and l1.get("rfn_actual", 0.0) > 0
+                and l0["rfn_actual"] != l1["rfn_actual"]
+            ):
+                raw_a = math.log(l0["kld"] / l1["kld"]) / math.log(
+                    l0["rfn_actual"] / l1["rfn_actual"]
                 )
-    alpha = sorted(alphas)[len(alphas) // 2] if alphas else 2.0
+                if math.isfinite(raw_a):
+                    valid_alphas.append(raw_a)
+        per_tensor_raw_alpha.append(raw_a)
+    median_alpha = sorted(valid_alphas)[len(valid_alphas) // 2] if valid_alphas else 2.0
+    median_alpha = max(1.2, min(2.6, median_alpha))
+    base_allowed = default_allowed_bits(target_bpw)
 
     groups: list[TensorGroupSens] = []
-    for r in results:
+    members_by_key: dict[str, list[str]] = {}
+    for r, raw_a in zip(results, per_tensor_raw_alpha, strict=True):
         key = str(r["key"])
         numel = int(r["numel"])
         lvls = r.get("levels", [])
+        members = [str(m) for m in r.get("members", [])] if r.get("members") else []
+        if members:
+            members_by_key[key] = members
+
+        alpha_t = shrink_per_tensor_alpha(
+            raw_a, median_alpha, shrinkage=alpha_shrinkage, lo=1.2, hi=2.6
+        )
         log_s = [
-            math.log(lv["kld"] / (lv["rfn_actual"] ** alpha))
+            math.log(lv["kld"] / (lv["rfn_actual"] ** alpha_t))
             for lv in lvls
-            if lv["kld"] > 0 and lv["rfn_actual"] > 0
+            if lv.get("kld", 0.0) > 0 and lv.get("rfn_actual", 0.0) > 0
         ]
         sens = math.exp(sum(log_s) / len(log_s)) if log_s else 1e-9
         ref_k = float(r.get("anchor_k", 3.0))
@@ -721,14 +789,20 @@ def compile_recipe_from_sc_measure(
         is_idx = "index_qk_proj" in key or "indexer" in key
         pinned = 8.0 if (topo.has_qsa_indexer and is_idx) else None
 
-        allowed = (
-            (4.0, 5.0, 6.0, 8.0)
-            if is_head
-            else (1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0)
-        )
         if pinned is not None:
             allowed = (pinned,)
-        kl_map = {b: sens * ((ref_rfn * (bit_ratio ** (b - ref_k))) ** alpha) for b in allowed}
+        elif is_head:
+            allowed = (4.0, 5.0, 6.0, 8.0)
+        else:
+            allowed = _apply_hybrid_full_attn_floor(key, base_allowed, float(target_bpw), topo)
+            for mname in members:
+                m_allowed = _apply_hybrid_full_attn_floor(
+                    mname, base_allowed, float(target_bpw), topo
+                )
+                if m_allowed and (not allowed or min(m_allowed) > min(allowed)):
+                    allowed = m_allowed
+
+        kl_map = {b: sens * ((ref_rfn * (bit_ratio ** (b - ref_k))) ** alpha_t) for b in allowed}
 
         coupled: str | None = None
         if ".experts" in key and (key.endswith(".gate_proj") or key.endswith(".up_proj")):
@@ -751,17 +825,30 @@ def compile_recipe_from_sc_measure(
         )
 
     sol = solve_joint_milp(groups, target_bpw, default_head_bits=default_head_bits)
-    entries = [(g.name, sol.bits_by_group[g.name]) for g in groups if not g.is_head]
+    entries: list[tuple[str, float]] = []
+    bits_expanded: dict[str, float] = dict(sol.bits_by_group)
+    for g in groups:
+        if g.is_head:
+            continue
+        b_val = sol.bits_by_group[g.name]
+        if g.name in members_by_key:
+            for mname in members_by_key[g.name]:
+                entries.append((mname, b_val))
+                bits_expanded[mname] = b_val
+        else:
+            entries.append((g.name, b_val))
+
     yaml_text = _format_yaml_recipe(
         entries,
         head_bits=float(sol.head_bits),
         mtp_bits=mtp_bits,
         vision_bits=vision_bits,
         comment_header=(
-            f"pack-llama v2 HiGHS MILP recipe ({topo.arch}, target={target_bpw:g} bpw, alpha={alpha:.3f})"
+            f"pack-llama v2 HiGHS MILP recipe ({topo.arch}, target={target_bpw:g} bpw, "
+            f"med_alpha={median_alpha:.3f}, shrink={alpha_shrinkage:.2f})"
         ),
     )
-    return yaml_text, sol.bits_by_group
+    return yaml_text, bits_expanded
 
 
 def _snap_valid_exl3_bit(bits: float) -> int | float:
@@ -1219,8 +1306,22 @@ def plan_preflight(
         recipe_action = f"user recipe ({cfg.recipe_path})"
     elif effort == "max":
         prep_root = cfg.prep_dir or (cfg.work_dir / "prep")
-        if (prep_root / "block_kl.json").is_file() and (prep_root / "hout_diag").is_dir():
+        alloc_mode = str(getattr(cfg, "alloc_mode", "auto")).lower()
+        shaped_json = prep_root / "shaped_sens.json"
+        if shaped_json.is_file():
+            recipe_action = f"2-pt LDLQ-shaped MILP (cached {shaped_json})"
+        elif (prep_root / "block_kl.json").is_file() and (prep_root / "hout_diag").is_dir():
             recipe_action = f"two-level Block-KL MILP (cached {prep_root})"
+        elif (
+            alloc_mode in ("auto", "shaped")
+            and cfg.enable_adjoint_alloc
+            and bf16_fits
+            and footprint.get("has_weights")
+            and (alloc_mode == "shaped" or not (prep_root / f"probe_{cfg.probe_bpw:g}bpw").is_dir())
+        ):
+            recipe_action = (
+                f"2-pt LDLQ-shaped MILP{stream_tag} (probe-free, 0 GB disk -> {shaped_json})"
+            )
         elif (prep_root / f"probe_{cfg.probe_bpw:g}bpw").is_dir() and bf16_fits:
             recipe_action = f"two-level Block-KL MILP{stream_tag} (probe={prep_root / f'probe_{cfg.probe_bpw:g}bpw'})"
         elif cfg.enable_adjoint_alloc and bf16_fits and footprint.get("has_weights"):
@@ -1718,7 +1819,28 @@ def run_quant_job(
         built_recipe = False
 
         if effort == "max":
-            if (prep_root / "block_kl.json").is_file() and (prep_root / "hout_diag").is_dir():
+            alloc_mode = str(getattr(cfg, "alloc_mode", "auto")).lower()
+            shaped_json = prep_root / "shaped_sens.json"
+            if shaped_json.is_file():
+                try:
+                    yaml_text, _ = compile_recipe_from_sc_measure(
+                        shaped_json,
+                        cfg.target_bpw,
+                        topo,
+                        default_head_bits=int(round(eff_hb)),
+                        mtp_bits=cfg.mtp_bits if topo.has_mtp else None,
+                        vision_bits=cfg.vision_bits if topo.has_vision else None,
+                    )
+                    recipe_path.parent.mkdir(parents=True, exist_ok=True)
+                    recipe_path.write_text(yaml_text, encoding="utf-8")
+                    if eff_hessians_dir is None and has_valid_cached_hout:
+                        eff_hessians_dir = adj_hout_dir
+                    built_recipe = True
+                    recipe_source = "shaped_milp"
+                except Exception as exc:
+                    _warn(f"cached shaped_sens MILP failed: {exc}")
+
+            if not built_recipe and (prep_root / "block_kl.json").is_file() and (prep_root / "hout_diag").is_dir():
                 try:
                     if _build_two_level_from_cached_prep(
                         prep_root,
@@ -1735,7 +1857,111 @@ def run_quant_job(
                         recipe_source = "two_level_milp"
                 except Exception as exc:
                     _warn(f"cached two-level MILP failed: {exc}")
-            elif allow_auto_hout and has_base_weights:
+
+            if (
+                not built_recipe
+                and allow_auto_hout
+                and has_base_weights
+                and alloc_mode in ("auto", "shaped")
+                and (alloc_mode == "shaped" or not (prep_root / f"probe_{cfg.probe_bpw:g}bpw").is_dir())
+            ):
+                try:
+                    from .allocate import measure_shaped_noise_sensitivities
+
+                    eval_batches_s = _load_auto_cal_rows(
+                        cfg.in_dir, cfg.cal_data, max_rows=6, max_cols=1024
+                    )
+                    dev_list = parse_device_indices(cfg.devices)
+                    need_hout = eff_hessians_dir is None and not has_valid_cached_hout
+
+                    def _run_hout_task() -> None:
+                        hf_m_local: Any = None
+                        try:
+                            h_batches_local = _load_auto_cal_rows(
+                                cfg.in_dir, cfg.cal_data, max_rows=4, max_cols=512
+                            )
+                            hout_dev = (
+                                torch.device(f"cuda:{dev_list[1]}")
+                                if len(dev_list) >= 2 and torch.cuda.is_available()
+                                else primary_dev
+                            )
+                            if use_streamed_hout:
+                                from .allocate import measure_adjoint_sensitivities_streamed
+
+                                measure_adjoint_sensitivities_streamed(
+                                    cfg.in_dir,
+                                    h_batches_local,
+                                    hout_dir=adj_hout_dir,
+                                    export_full_hout=not cfg.hessians_one_sided,
+                                    device=hout_dev,
+                                )
+                            else:
+                                from .allocate import (
+                                    _load_hf_model_resident,
+                                    measure_adjoint_sensitivities,
+                                )
+
+                                hf_m_local = _load_hf_model_resident(
+                                    cfg.in_dir,
+                                    dtype=torch.bfloat16,
+                                    device_map={"": str(hout_dev)} if torch.cuda.is_available() else hf_device_map,
+                                    trust_remote_code=True,
+                                )
+                                if hasattr(hf_m_local, "gradient_checkpointing_enable"):
+                                    hf_m_local.gradient_checkpointing_enable()
+                                measure_adjoint_sensitivities(
+                                    hf_m_local,
+                                    h_batches_local,
+                                    hout_dir=adj_hout_dir,
+                                    export_full_hout=not cfg.hessians_one_sided,
+                                )
+                            _write_hout_meta(adj_hout_dir, cal_key, one_sided=cfg.hessians_one_sided)
+                        finally:
+                            if hf_m_local is not None:
+                                del hf_m_local
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
+
+                    def _run_shaped_task() -> None:
+                        s_devs = str(dev_list[0]) if (need_hout and len(dev_list) >= 2) else str(cfg.devices)
+                        measure_shaped_noise_sensitivities(
+                            cfg.in_dir,
+                            eval_batches_s,
+                            out_path=shaped_json,
+                            devices=s_devs,
+                        )
+
+                    if need_hout and len(dev_list) >= 2:
+                        with ThreadPoolExecutor(max_workers=2) as pool:
+                            f_h = pool.submit(_run_hout_task)
+                            f_s = pool.submit(_run_shaped_task)
+                            f_s.result()
+                            f_h.result()
+                        has_valid_cached_hout = True
+                        eff_hessians_dir = adj_hout_dir
+                    else:
+                        if need_hout:
+                            _run_hout_task()
+                            has_valid_cached_hout = True
+                            eff_hessians_dir = adj_hout_dir
+                        _run_shaped_task()
+
+                    yaml_text, _ = compile_recipe_from_sc_measure(
+                        shaped_json,
+                        cfg.target_bpw,
+                        topo,
+                        default_head_bits=int(round(eff_hb)),
+                        mtp_bits=cfg.mtp_bits if topo.has_mtp else None,
+                        vision_bits=cfg.vision_bits if topo.has_vision else None,
+                    )
+                    recipe_path.parent.mkdir(parents=True, exist_ok=True)
+                    recipe_path.write_text(yaml_text, encoding="utf-8")
+                    built_recipe = True
+                    recipe_source = "shaped_milp"
+                except Exception as exc:
+                    _warn(f"probe-free shaped sensitivity pass failed (falling back to probe/Fisher): {exc}")
+
+            if not built_recipe and allow_auto_hout and has_base_weights:
                 try:
                     from .allocate import measure_exact_block_kl_recipe
 
@@ -2397,6 +2623,41 @@ def _discover_exllamav3_root(explicit_dir: Path | str | None = None) -> Path | N
     return None
 
 
+def _build_sc_measure_cmd(
+    exl3_root: Path,
+    in_dir: Path,
+    trace_st: Path,
+    meas_json: Path,
+    devices: str,
+    *,
+    streaming: bool,
+    max_sys_gb: int | None = None,
+    rfn_probe: Path | None = None,
+) -> list[str]:
+    """Build sc_measure.py argv using a single integer GPU index and optional streaming mode."""
+    primary_idx = str(parse_device_indices(devices)[0])
+    cmd = [
+        sys.executable,
+        str(exl3_root / "sc_measure.py"),
+        "-m",
+        str(in_dir),
+        "-d",
+        primary_idx,
+        "--shaped",
+        "-tr",
+        str(trace_st),
+        "-o",
+        str(meas_json),
+    ]
+    if streaming:
+        cmd.extend(["--load-mode", "streaming"])
+        if max_sys_gb is not None:
+            cmd.extend(["-ms", str(int(max_sys_gb))])
+    if rfn_probe is not None:
+        cmd.extend(["-rr", str(rfn_probe), "-rs", "1.0,0.5"])
+    return cmd
+
+
 def run_sc_job(
     cfg: QuantJobConfig,
     *,
@@ -2408,6 +2669,9 @@ def run_sc_job(
 ) -> dict[str, Any]:
     """Orchestrate exllamav3 SC (trace -> measure -> optimize) with caching, then run pack-llama quant."""
     topo = inspect_model_topology(cfg.in_dir)
+    effort = normalize_effort(cfg.effort)
+    host = probe_host(cfg.work_dir)
+    footprint = estimate_model_footprint(cfg.in_dir, target_bpw=cfg.target_bpw, topo=topo)
     cache_dir = (sc_dir or (cfg.work_dir / "sc")).resolve()
     trace_json = cache_dir / "cal_trace.json"
     trace_st = Path(cfg.cal_data).resolve() if cfg.cal_data else (cache_dir / "cal_trace.safetensors")
@@ -2417,13 +2681,31 @@ def run_sc_job(
     hb_opt = 6 if cfg.head_bits is None else int(round(cfg.head_bits))
     trace_cc = max(int(cfg.cal_cols), min_cal_seqlen(topo))
 
+    dev_idxs = parse_device_indices(cfg.devices)
+    primary_idx = dev_idxs[0]
+    gpu_by_idx = {g.index: g for g in host.gpus}
+    primary_gpu = gpu_by_idx.get(primary_idx)
+    primary_vram_gb = (
+        (primary_gpu.vram_free_gb if primary_gpu.vram_free_gb > 0.0 else primary_gpu.vram_gb)
+        if primary_gpu is not None
+        else 0.0
+    )
+    bf16_gb = float(footprint.get("bf16_gb", 0.0))
+    use_streaming = bf16_gb > 0.0 and primary_vram_gb > 0.0 and primary_vram_gb < (1.15 * bf16_gb + 4.0)
+
     trace_cached = bool(cfg.cal_data and Path(cfg.cal_data).is_file()) or trace_st.is_file()
     meas_cached = meas_json.is_file() and not remeasure
+    stream_lbl = " --load-mode streaming" if use_streaming else ""
+    opt_lbl = (
+        f"pack-llama HiGHS MILP (EB alpha_t, NoPE floors) -> {recipe_yaml}"
+        if (effort == "max" and rfn_probe is None)
+        else f"sc_optimize.py -b {cfg.target_bpw:g} -hb {hb_opt} -al 2.0 -ks 0.5 -> {recipe_yaml}"
+    )
 
     steps = [
         f"[1/4] trace    : {'[cached] ' + str(trace_st) if trace_cached else f'sc_trace.py -cc {trace_cc} -> {trace_st}'}",
-        f"[2/4] measure  : {'[cached] ' + str(meas_json) if meas_cached else f'sc_measure.py --shaped -> {meas_json}'}",
-        f"[3/4] optimize : sc_optimize.py -b {cfg.target_bpw:g} -hb {hb_opt} -al 2.0 -ks 0.5 -> {recipe_yaml}",
+        f"[2/4] measure  : {'[cached] ' + str(meas_json) if meas_cached else f'sc_measure.py -d {primary_idx} --shaped{stream_lbl} -> {meas_json}'}",
+        f"[3/4] optimize : {opt_lbl}",
         f"[4/4] quant    : pack-llama quant -rcp {recipe_yaml} -cd {trace_st} -> {cfg.out_dir}",
     ]
     print(f"[pack-llama] SC pipeline ({topo.arch}, cache={cache_dir}):", file=sys.stderr)
@@ -2440,6 +2722,8 @@ def run_sc_job(
             "measurement_path": str(meas_json),
             "recipe_path": str(recipe_yaml),
             "exllamav3_root": str(exl3_root) if exl3_root else None,
+            "sc_measure_device": primary_idx,
+            "sc_measure_streaming": use_streaming,
             "steps": steps,
         }
 
@@ -2455,122 +2739,293 @@ def run_sc_job(
         prev_pp = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = f"{exl3_root}:{prev_pp}" if prev_pp else str(exl3_root)
 
-    if not trace_cached:
-        assert exl3_root is not None
-        cmd_trace = [
-            sys.executable,
-            str(exl3_root / "sc_trace.py"),
-            "-m",
-            str(trace_model or cfg.in_dir),
-            "-o",
-            str(trace_json),
-            "-co",
-            str(trace_st),
-            "-cr",
-            str(cfg.cal_rows),
-            "-cc",
-            str(trace_cc),
-        ]
-        subprocess.run(cmd_trace, check=True, env=env, cwd=str(exl3_root))
+    # Overlap independent hout_diag on GPU 1 while GPU 0 runs sc_trace + sc_measure.
+    prep_root_sc = cfg.prep_dir or (cfg.work_dir / "prep" if effort == "max" else cfg.work_dir)
+    adj_hout_sc = prep_root_sc / "hout_diag"
+    need_overlap_hout = (
+        len(dev_idxs) >= 2
+        and cfg.hessians_dir is None
+        and cfg.enable_adjoint_alloc
+        and effort != "fast"
+        and (not trace_cached or not meas_cached)
+        and not (adj_hout_sc.is_dir() and any(adj_hout_sc.glob("*.safetensors")))
+        and bool(footprint.get("has_weights"))
+    )
 
-    if not meas_cached:
+    def _run_trace_and_measure() -> None:
+        env_m = dict(env)
+        if need_overlap_hout:
+            env_m["CUDA_VISIBLE_DEVICES"] = str(primary_idx)
+        meas_dev_arg = "0" if need_overlap_hout else cfg.devices
+        if not trace_cached:
+            assert exl3_root is not None
+            cmd_trace = [
+                sys.executable,
+                str(exl3_root / "sc_trace.py"),
+                "-m",
+                str(trace_model or cfg.in_dir),
+                "-o",
+                str(trace_json),
+                "-co",
+                str(trace_st),
+                "-cr",
+                str(cfg.cal_rows),
+                "-cc",
+                str(trace_cc),
+            ]
+            subprocess.run(cmd_trace, check=True, env=env_m, cwd=str(exl3_root))
+
+        if not meas_cached:
+            assert exl3_root is not None
+            cmd_meas = _build_sc_measure_cmd(
+                exl3_root,
+                cfg.in_dir,
+                trace_st,
+                meas_json,
+                meas_dev_arg,
+                streaming=use_streaming,
+                max_sys_gb=24 if need_overlap_hout else None,
+                rfn_probe=rfn_probe,
+            )
+            subprocess.run(cmd_meas, check=True, env=env_m, cwd=str(exl3_root))
+
+    sc_warnings: list[str] = []
+
+    def _warn(msg: str) -> None:
+        sc_warnings.append(msg)
+        print(f"[pack-llama] warn: {msg}", file=sys.stderr)
+
+    def _run_sc_hout_bg() -> None:
+        try:
+            from .allocate import measure_adjoint_sensitivities_streamed
+
+            h_batches = _load_auto_cal_rows(
+                cfg.in_dir,
+                trace_st if trace_st.is_file() else cfg.cal_data,
+                max_rows=4,
+                max_cols=512,
+            )
+            measure_adjoint_sensitivities_streamed(
+                cfg.in_dir,
+                h_batches,
+                hout_dir=adj_hout_sc,
+                export_full_hout=not cfg.hessians_one_sided,
+                device=torch.device(f"cuda:{dev_idxs[1]}"),
+            )
+            cal_k = _cal_cache_key(trace_st if trace_st.is_file() else cfg.cal_data)
+            _write_hout_meta(adj_hout_sc, cal_k, one_sided=cfg.hessians_one_sided)
+        except Exception as exc:
+            _warn(f"overlapped SC hout_diag skipped: {exc}")
+
+    if need_overlap_hout:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_tm = pool.submit(_run_trace_and_measure)
+            f_h = pool.submit(_run_sc_hout_bg)
+            f_tm.result()
+            f_h.result()
+    else:
+        _run_trace_and_measure()
+
+    compiled_with_pl = False
+    if effort == "max" and rfn_probe is None:
+        try:
+            yaml_text, _ = compile_recipe_from_sc_measure(
+                meas_json,
+                cfg.target_bpw,
+                topo,
+                default_head_bits=hb_opt,
+                mtp_bits=cfg.mtp_bits if topo.has_mtp else None,
+                vision_bits=cfg.vision_bits if topo.has_vision else None,
+            )
+            recipe_yaml.write_text(yaml_text, encoding="utf-8")
+            compiled_with_pl = True
+        except Exception as exc:
+            _warn(f"pack-llama SC MILP compile failed (falling back to sc_optimize.py): {exc}")
+
+    if not compiled_with_pl:
         assert exl3_root is not None
-        cmd_meas = [
+        cmd_opt = [
             sys.executable,
-            str(exl3_root / "sc_measure.py"),
+            str(exl3_root / "sc_optimize.py"),
             "-m",
-            str(cfg.in_dir),
-            "-d",
-            str(cfg.devices),
-            "--shaped",
-            "-tr",
-            str(trace_st),
-            "-o",
             str(meas_json),
+            "-b",
+            f"{cfg.target_bpw:g}",
+            "-hb",
+            str(hb_opt),
+            "-al",
+            "2.0",
+            "-ks",
+            "0.5",
+            "-o",
+            str(recipe_yaml),
         ]
         if rfn_probe is not None:
-            cmd_meas.extend(["-rr", str(rfn_probe), "-rs", "1.0,0.5"])
-        subprocess.run(cmd_meas, check=True, env=env, cwd=str(exl3_root))
+            cmd_opt.extend(["-rr", str(rfn_probe)])
+        subprocess.run(cmd_opt, check=True, env=env, cwd=str(exl3_root))
 
-    assert exl3_root is not None
-    cmd_opt = [
-        sys.executable,
-        str(exl3_root / "sc_optimize.py"),
-        "-m",
-        str(meas_json),
-        "-b",
-        f"{cfg.target_bpw:g}",
-        "-hb",
-        str(hb_opt),
-        "-al",
-        "2.0",
-        "-ks",
-        "0.5",
-        "-o",
-        str(recipe_yaml),
-    ]
-    if rfn_probe is not None:
-        cmd_opt.extend(["-rr", str(rfn_probe)])
-    subprocess.run(cmd_opt, check=True, env=env, cwd=str(exl3_root))
-
-    quant_cfg = QuantJobConfig(
-        in_dir=cfg.in_dir,
-        work_dir=cfg.work_dir,
-        out_dir=cfg.out_dir,
-        target_bpw=cfg.target_bpw,
-        head_bits=cfg.head_bits,
-        vision_bits=cfg.vision_bits,
-        mtp_bits=cfg.mtp_bits,
-        ngram_bits=cfg.ngram_bits,
-        ngram_file=cfg.ngram_file,
-        embed_bits=cfg.embed_bits,
-        cal_rows=cfg.cal_rows,
+    quant_cfg = replace(
+        cfg,
         cal_cols=trace_cc,
         cal_data=trace_st,
-        stock_cal=cfg.stock_cal,
-        hessians_dir=cfg.hessians_dir,
-        hessians_one_sided=cfg.hessians_one_sided,
         recipe_path=recipe_yaml,
-        prep_dir=cfg.prep_dir,
-        devices=cfg.devices,
-        shard_size_mb=cfg.shard_size_mb,
-        moe_affinity_eps=cfg.moe_affinity_eps,
-        moe_affinity_rows=cfg.moe_affinity_rows,
-        no_swap=cfg.no_swap,
-        resume=cfg.resume,
-        effort=cfg.effort,
-        polish_mode=cfg.polish_mode,
-        enable_salience_suh=cfg.enable_salience_suh,
-        enable_slab_out_scales=cfg.enable_slab_out_scales,
-        enable_quadratic_moe_h=cfg.enable_quadratic_moe_h,
-        enable_hot_first=cfg.enable_hot_first,
-        enable_two_sided_refit=cfg.enable_two_sided_refit,
-        enable_fp16_gauge_balance=cfg.enable_fp16_gauge_balance,
-        enable_viterbi_v2=cfg.enable_viterbi_v2,
-        enable_ungated_moe_affinity=cfg.enable_ungated_moe_affinity,
-        enable_adjoint_alloc=cfg.enable_adjoint_alloc,
-        enable_sinkhorn_fisher=cfg.enable_sinkhorn_fisher,
-        enable_sign_search=cfg.enable_sign_search,
-        sign_search_trials=cfg.sign_search_trials,
-        kron_refit_rounds=cfg.kron_refit_rounds,
-        enable_cholesky_cache=cfg.enable_cholesky_cache,
-        enable_eptp=cfg.enable_eptp,
-        eptp_max_tensors=cfg.eptp_max_tensors,
-        polish_norms=cfg.polish_norms,
-        polish_huber_delta=cfg.polish_huber_delta,
-        polish_conf_gamma=cfg.polish_conf_gamma,
-        polish_ulp_snap=cfg.polish_ulp_snap,
-        sigma_reg_out_floor=cfg.sigma_reg_out_floor,
-        probe_bpw=cfg.probe_bpw,
         dry_run=False,
         explicit_bits=False,
-        config_path=cfg.config_path,
     )
     res = run_quant_job(quant_cfg)
     res["sc_dir"] = str(cache_dir)
     res["trace_path"] = str(trace_st)
     res["measurement_path"] = str(meas_json)
+    res["recipe_optimizer"] = "pack_llama_milp" if compiled_with_pl else "sc_optimize"
     return res
+
+
+def run_quant_batch(
+    cfg: QuantJobConfig,
+    bitrates: Sequence[float],
+    *,
+    job_fn: Callable[[QuantJobConfig], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Run multiple target bitrates sharing one cached prep directory.
+
+    When >= 4 GPUs are passed, splits them into non-overlapping pairs and executes bitrates
+    in parallel across GPU pairs; otherwise runs sequentially reusing cached prep.
+    """
+    rates = [float(b) for b in bitrates]
+    if not rates:
+        raise ValueError("bitrates must be non-empty")
+    run_one = job_fn or run_quant_job
+    prep_root = cfg.prep_dir or (cfg.work_dir / "prep" if normalize_effort(cfg.effort) == "max" else cfg.work_dir)
+    gpu_groups = partition_gpu_pairs(cfg.devices, pair_size=2)
+    jobs: list[QuantJobConfig] = [
+        replace(
+            cfg,
+            target_bpw=b,
+            out_dir=cfg.out_dir / f"{b:g}bpw",
+            prep_dir=prep_root,
+            devices=gpu_groups[idx % len(gpu_groups)] if len(gpu_groups) > 1 else cfg.devices,
+        )
+        for idx, b in enumerate(rates)
+    ]
+
+    if cfg.dry_run:
+        return {
+            "dry_run": True,
+            "mode": "batch_quant",
+            "bitrates": rates,
+            "prep_dir": str(prep_root),
+            "gpu_groups": gpu_groups,
+            "jobs": [run_one(j) for j in jobs],
+        }
+
+    # Prime shared prep on the first bitrate so subsequent parallel workers hit cache cleanly.
+    results: list[dict[str, Any]] = [run_one(replace(jobs[0], devices=cfg.devices))]
+    rest = jobs[1:]
+    if not rest:
+        return {"mode": "batch_quant", "bitrates": rates, "gpu_groups": gpu_groups, "results": results}
+
+    if len(gpu_groups) > 1:
+        with ThreadPoolExecutor(max_workers=min(len(gpu_groups), len(rest))) as pool:
+            futs = [pool.submit(run_one, j) for j in rest]
+            results.extend(f.result() for f in futs)
+    else:
+        for j in rest:
+            results.append(run_one(j))
+    return {"mode": "batch_quant", "bitrates": rates, "gpu_groups": gpu_groups, "results": results}
+
+
+def run_sc_batch(
+    cfg: QuantJobConfig,
+    bitrates: Sequence[float],
+    *,
+    sc_dir: Path | None = None,
+    trace_model: Path | None = None,
+    rfn_probe: Path | None = None,
+    exllamav3_dir: Path | None = None,
+    remeasure: bool = False,
+    sc_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Run multiple SC target bitrates sharing one cached trace + measurement directory."""
+    rates = [float(b) for b in bitrates]
+    if not rates:
+        raise ValueError("bitrates must be non-empty")
+    cache_dir = (sc_dir or (cfg.work_dir / "sc")).resolve()
+    prep_root = cfg.prep_dir or (cfg.work_dir / "prep" if normalize_effort(cfg.effort) == "max" else cfg.work_dir)
+    gpu_groups = partition_gpu_pairs(cfg.devices, pair_size=2)
+    run_one = sc_fn or run_sc_job
+    jobs: list[QuantJobConfig] = [
+        replace(
+            cfg,
+            target_bpw=b,
+            out_dir=cfg.out_dir / f"sc-{b:g}bpw",
+            prep_dir=prep_root,
+            devices=gpu_groups[idx % len(gpu_groups)] if len(gpu_groups) > 1 else cfg.devices,
+        )
+        for idx, b in enumerate(rates)
+    ]
+
+    if cfg.dry_run:
+        return {
+            "dry_run": True,
+            "mode": "batch_sc",
+            "bitrates": rates,
+            "sc_dir": str(cache_dir),
+            "gpu_groups": gpu_groups,
+            "jobs": [
+                run_one(
+                    j,
+                    sc_dir=cache_dir,
+                    trace_model=trace_model,
+                    rfn_probe=rfn_probe,
+                    exllamav3_dir=exllamav3_dir,
+                    remeasure=remeasure,
+                )
+                for j in jobs
+            ],
+        }
+
+    first = run_one(
+        replace(jobs[0], devices=cfg.devices),
+        sc_dir=cache_dir,
+        trace_model=trace_model,
+        rfn_probe=rfn_probe,
+        exllamav3_dir=exllamav3_dir,
+        remeasure=remeasure,
+    )
+    results: list[dict[str, Any]] = [first]
+    rest = jobs[1:]
+    if not rest:
+        return {"mode": "batch_sc", "bitrates": rates, "gpu_groups": gpu_groups, "results": results}
+
+    if len(gpu_groups) > 1:
+        with ThreadPoolExecutor(max_workers=min(len(gpu_groups), len(rest))) as pool:
+            futs = [
+                pool.submit(
+                    run_one,
+                    j,
+                    sc_dir=cache_dir,
+                    trace_model=trace_model,
+                    rfn_probe=rfn_probe,
+                    exllamav3_dir=exllamav3_dir,
+                    remeasure=False,
+                )
+                for j in rest
+            ]
+            results.extend(f.result() for f in futs)
+    else:
+        for j in rest:
+            results.append(
+                run_one(
+                    j,
+                    sc_dir=cache_dir,
+                    trace_model=trace_model,
+                    rfn_probe=rfn_probe,
+                    exllamav3_dir=exllamav3_dir,
+                    remeasure=False,
+                )
+            )
+    return {"mode": "batch_sc", "bitrates": rates, "gpu_groups": gpu_groups, "results": results}
+
 
 
 def pack_upper_triangle(mat: torch.Tensor) -> torch.Tensor:

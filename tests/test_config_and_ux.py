@@ -473,7 +473,12 @@ def test_effort_max_auto_builds_and_reuses_probe_cache(tmp_path: Path, monkeypat
     )
     plan = plan_preflight(
         QuantJobConfig(
-            in_dir=in_dir, work_dir=work_dir, out_dir=out_40, target_bpw=4.0, effort="max"
+            in_dir=in_dir,
+            work_dir=work_dir,
+            out_dir=out_40,
+            target_bpw=4.0,
+            effort="max",
+            alloc_mode="probe",
         ),
         topo,
         host,
