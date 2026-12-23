@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import json
 import math
 import re
 from collections import OrderedDict
@@ -1307,6 +1308,11 @@ def measure_adjoint_sensitivities(
         else:
             raw_sens[name] = max(float((w32 * w32).sum().item()) / 12.0, 1e-18)
 
+    if hout_root is not None and raw_sens:
+        (hout_root / "_fisher_sens.json").write_text(
+            json.dumps(raw_sens, indent=2) + "\n", encoding="utf-8"
+        )
+
     # Normalize + square-root damp raw 1-pass Fisher variance so MILP never starves wide MLPs.
     med_sens = float(np.median(list(raw_sens.values()))) if raw_sens else 1.0
     for name, mod in linears.items():
@@ -2251,6 +2257,11 @@ def measure_adjoint_sensitivities_streamed(
     finally:
         fallback_reader.close()
 
+    if hout_root is not None and raw_sens:
+        (hout_root / "_fisher_sens.json").write_text(
+            json.dumps(raw_sens, indent=2) + "\n", encoding="utf-8"
+        )
+
     model = None
     gc.collect()
     if torch.cuda.is_available():
@@ -2473,11 +2484,16 @@ def build_two_level_tensor_milp_recipe(
                 float(b): l_base * (_EMPIRICAL_EXL3_RD.get(float(b), 4.0 ** (-(float(b) - 2.5))) / probe_scale)
                 for b in valid_bits
             }
-        coupled = None
-        if "gate_proj" in name and ".self_attn." not in name:
-            coupled = name.replace("gate_proj", "mlp_swiglu")
-        elif "up_proj" in name:
-            coupled = name.replace("up_proj", "mlp_swiglu")
+        coupled: str | None = None
+        norm_name = _EXPERT_IDX_RE.sub(".experts.*.", name)
+        if "gate_proj" in norm_name and ".self_attn." not in norm_name:
+            coupled = norm_name.replace("gate_proj", "mlp_swiglu")
+        elif "up_proj" in norm_name:
+            coupled = norm_name.replace("up_proj", "mlp_swiglu")
+        elif norm_name.endswith((".w1", ".w3")):
+            coupled = norm_name[:-3] + ".mlp_swiglu"
+        elif _EXPERT_IDX_RE.search(name):
+            coupled = norm_name
         groups.append(
             TensorGroupSens(
                 name=name,

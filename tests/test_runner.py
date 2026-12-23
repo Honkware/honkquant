@@ -900,3 +900,86 @@ def test_run_quant_job_receipt_and_user_recipe_provenance(tmp_path: Path, capsys
     captured_io = capsys.readouterr()
     assert captured_io.out == ""
     assert "[pack-llama] receipt: recipe=user hout_diag=0" in captured_io.err
+
+
+def test_two_level_cached_prep_uses_fisher_sens_and_couples_moe(tmp_path: Path) -> None:
+    import yaml
+
+    from pack_llama.allocate import build_two_level_tensor_milp_recipe
+    from pack_llama.runner import _build_two_level_from_cached_prep
+
+    prep_root = tmp_path / "prep"
+    hout_dir = prep_root / "hout_diag"
+    hout_dir.mkdir(parents=True)
+
+    # Identical hout_diag means and numels, but _fisher_sens.json gives q_proj 1e4x weight.
+    t_names = [
+        "model.layers.0.self_attn.q_proj",
+        "model.layers.0.self_attn.k_proj",
+        "model.layers.0.self_attn.v_proj",
+        "model.layers.0.self_attn.o_proj",
+    ]
+    for tn in t_names:
+        save_file({"hout_diag": torch.ones((128,), dtype=torch.float32)}, str(hout_dir / f"{tn}.safetensors"))
+    (prep_root / "block_kl.json").write_text(
+        json.dumps({"probe_bpw": 2.5, "block_kl": {"0.self_attn": 1.0}}),
+        encoding="utf-8",
+    )
+    footprint = {"tensor_numels": {tn: 128 * 128 for tn in t_names}}
+
+    rcp_legacy = tmp_path / "legacy.yaml"
+    assert _build_two_level_from_cached_prep(prep_root, footprint, 3.0, 6, rcp_legacy, 2.5)
+    legacy_bits = yaml.safe_load(rcp_legacy.read_text(encoding="utf-8"))["overrides"]
+
+    (hout_dir / "_fisher_sens.json").write_text(
+        json.dumps(
+            {
+                t_names[0]: 1e6,
+                t_names[1]: 1e-2,
+                t_names[2]: 1e-2,
+                t_names[3]: 1e-2,
+            }
+        ),
+        encoding="utf-8",
+    )
+    rcp_fisher = tmp_path / "fisher.yaml"
+    assert _build_two_level_from_cached_prep(prep_root, footprint, 3.0, 6, rcp_fisher, 2.5)
+    fisher_bits = yaml.safe_load(rcp_fisher.read_text(encoding="utf-8"))["overrides"]
+
+    # With true Fisher, q_proj must strictly outrank the other projections (unlike uniform legacy).
+    assert fisher_bits[t_names[0]] > fisher_bits[t_names[1]]
+    assert fisher_bits[t_names[0]] >= legacy_bits[t_names[0]]
+
+    # MoE coupling in build_two_level_tensor_milp_recipe keeps expert roles and w1/w3 locked.
+    moe_numels = {
+        "model.layers.0.mlp.experts.0.w1": 128 * 128,
+        "model.layers.0.mlp.experts.0.w3": 128 * 128,
+        "model.layers.0.mlp.experts.0.w2": 128 * 128,
+        "model.layers.0.mlp.experts.1.w1": 128 * 128,
+        "model.layers.0.mlp.experts.1.w3": 128 * 128,
+        "model.layers.0.mlp.experts.1.w2": 128 * 128,
+    }
+    moe_sens = {
+        "model.layers.0.mlp.experts.0.w1": 100.0,
+        "model.layers.0.mlp.experts.0.w3": 1.0,
+        "model.layers.0.mlp.experts.0.w2": 50.0,
+        "model.layers.0.mlp.experts.1.w1": 1.0,
+        "model.layers.0.mlp.experts.1.w3": 1.0,
+        "model.layers.0.mlp.experts.1.w2": 1.0,
+    }
+    moe_rcp = tmp_path / "moe.yaml"
+    _, sol = build_two_level_tensor_milp_recipe(
+        {"0.mlp": 0.5},
+        moe_numels,
+        moe_sens,
+        target_bpw=3.0,
+        probe_bpw=2.5,
+        head_bits=6,
+        out_path=moe_rcp,
+    )
+    mb = sol.bits_by_group
+    assert mb["model.layers.0.mlp.experts.0.w1"] == mb["model.layers.0.mlp.experts.0.w3"]
+    assert mb["model.layers.0.mlp.experts.0.w1"] == mb["model.layers.0.mlp.experts.1.w1"]
+    assert mb["model.layers.0.mlp.experts.0.w2"] == mb["model.layers.0.mlp.experts.1.w2"]
+    assert sol.achieved_bpw <= 3.0 + 1e-6
+

@@ -1531,18 +1531,32 @@ def _build_two_level_from_cached_prep(
     raw_bkl = json.loads(block_kl_path.read_text(encoding="utf-8"))
     bkl_map = raw_bkl.get("block_kl", raw_bkl)
     block_kl = {str(k): float(v) for k, v in bkl_map.items()}
+    fisher_map: dict[str, float] = {}
+    for fisher_cand in (hout_dir / "_fisher_sens.json", prep_root / "fisher_sens.json"):
+        if fisher_cand.is_file():
+            try:
+                loaded_f = json.loads(fisher_cand.read_text(encoding="utf-8"))
+                if isinstance(loaded_f, dict):
+                    fisher_map = {str(k): float(v) for k, v in loaded_f.items()}
+                    break
+            except Exception:
+                continue
     hin_map: dict[str, torch.Tensor] = {}
-    for hin_cand in sorted(prep_root.glob("hin_diag*.pt")):
-        try:
-            loaded = torch.load(str(hin_cand), map_location="cpu", weights_only=True)
-            if isinstance(loaded, dict):
-                hin_map = {str(k): v for k, v in loaded.items() if isinstance(v, torch.Tensor)}
-                break
-        except Exception:
-            continue
+    if not fisher_map:
+        for hin_cand in sorted(prep_root.glob("hin_diag*.pt")):
+            try:
+                loaded = torch.load(str(hin_cand), map_location="cpu", weights_only=True)
+                if isinstance(loaded, dict):
+                    hin_map = {str(k): v for k, v in loaded.items() if isinstance(v, torch.Tensor)}
+                    break
+            except Exception:
+                continue
 
     tensor_fisher_sens: dict[str, float] = {}
     for tname, numel in tensor_numels.items():
+        if tname in fisher_map:
+            tensor_fisher_sens[tname] = max(float(fisher_map[tname]), 1e-18)
+            continue
         ho_mean = 1.0
         ho_path = hout_dir / f"{tname}.safetensors"
         if ho_path.is_file():
