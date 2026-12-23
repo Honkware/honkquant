@@ -60,15 +60,15 @@ def _estimate_spectral_bounds(
 
     # Power iteration for lambda_max without O(p^3) eigendecomposition.
     v = torch.ones((dim,), dtype=torch.float32, device=mat.device) / math.sqrt(float(dim))
-    lam_max = 0.0
+    converged = True
     for _ in range(max(1, int(n_iter))):
         mv = mat @ v
         norm = float(mv.norm().item())
         if norm <= 1e-30:
-            lam_max = 0.0
+            converged = False
             break
         v = mv / norm
-        lam_max = float(torch.dot(v, mat @ v).item())
+    lam_max = float(torch.dot(v, mat @ v).item()) if converged else 0.0
     # Conservative diagonal lower bound for lambda_min on large PSD matrices.
     diag_min = float(torch.diagonal(mat).min().item())
     return max(lam_max, 0.0), max(min(diag_min, lam_max), 0.0)
@@ -169,7 +169,6 @@ def optimal_shrink_hessian(
     ratio = n / max(p, 1.0)
     beta = float(max(0.0, min(1.0, target_diag_weight)))
     target_diag = beta * diag + (1.0 - beta) * mean_diag
-    target = torch.diag(target_diag)
 
     # Exact O(p^2) trace statistics in float64 to avoid catastrophic cancellation.
     diag64 = diag.to(torch.float64)
@@ -218,13 +217,16 @@ def optimal_shrink_hessian(
     else:
         alpha = sample_floor
 
-    shrunk = (1.0 - alpha) * m + alpha * target
+    # In-place shrinkage on freshly symmetrized m avoids a dense torch.diag() allocation;
+    # diagonal additions preserve exact symmetry so no second symmetrization copy is needed.
+    m.mul_(1.0 - alpha)
+    m.diagonal().add_(alpha * target_diag)
+    shrunk = m
 
     # Effective-rank adaptive ridge: stronger when empirical rank is much smaller than dim.
     rank_deficit = max(0.0, 1.0 - eff_rank / max(p, 1.0))
     adaptive_ridge = float(base_ridge) * (1.0 + 9.0 * rank_deficit * max(0.0, 1.0 - ratio / max(min_full_rank_ratio, 1e-6)))
     shrunk.diagonal().add_(adaptive_ridge * mean_diag)
-    shrunk = 0.5 * (shrunk + shrunk.T)
 
     lam_max, lam_min = _estimate_spectral_bounds(shrunk)
     # If condition number still exceeds max_cond, add minimal isotropic shift to guarantee safe Cholesky/LDL.

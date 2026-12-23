@@ -477,3 +477,40 @@ def test_draft_cli_parses_new_flags(tmp_path: Path) -> None:
     assert parsed.out_scales == "yaqa"
     assert parsed.h1 is True
     assert parsed.hreg == pytest.approx(0.05)
+
+
+def test_zero_loss_speed_ram_optimizations_parity() -> None:
+    from pack_llama.draft_opt import _estimate_spectral_bounds
+    from pack_llama.hessian import pack_upper_tri
+    from pack_llama.runner import pack_upper_triangle
+
+    torch.manual_seed(23)
+    raw = torch.randn((37, 37), dtype=torch.float32)
+    assert torch.equal(pack_upper_tri(raw), pack_upper_triangle(raw))
+
+    # In-place OAS shrinkage must NOT mutate the caller's matrix and must match dense formula.
+    sym = raw @ raw.T
+    sym_orig = sym.clone()
+    shrunk, info = optimal_shrink_hessian(sym, 64, method="oas")
+    assert torch.equal(sym, sym_orig)
+    assert torch.allclose(shrunk, shrunk.T, atol=1e-6)
+    assert info["condition_number"] >= 1.0
+
+    # Power-iteration path (dim > 256) matches per-iteration dot exactly with 13 instead of 24 matvecs.
+    a = torch.randn((300, 32), dtype=torch.float32)
+    psd = (a @ a.T) / 32.0 + 0.1 * torch.eye(300)
+    lam_max, lam_min = _estimate_spectral_bounds(psd, n_iter=12, exact_max_dim=256)
+    v_ref = torch.ones((300,), dtype=torch.float32) / (300.0 ** 0.5)
+    for _ in range(12):
+        mv_ref = psd @ v_ref
+        v_ref = mv_ref / mv_ref.norm()
+        ref_max = float(torch.dot(v_ref, psd @ v_ref).item())
+    assert lam_max == pytest.approx(ref_max, rel=1e-6)
+    true_max = float(torch.linalg.eigvalsh(psd.double())[-1].item())
+    assert 0.8 * true_max < lam_max <= true_max * (1.0 + 1e-5)
+    assert lam_min >= 0.0
+
+    # Zero matrix handles converged=False cleanly.
+    z_max, z_min = _estimate_spectral_bounds(torch.zeros((300, 300)), exact_max_dim=256)
+    assert z_max == 0.0 and z_min == 0.0
+

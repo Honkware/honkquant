@@ -783,7 +783,7 @@ def capture_draft_hessians_prefill(
     from exllamav3.modules import Linear
     from safetensors.torch import save_file
 
-    from .runner import pack_upper_triangle
+    from .hessian import pack_upper_tri
 
     h_root = Path(hess_dir)
     h_root.mkdir(parents=True, exist_ok=True)
@@ -795,6 +795,25 @@ def capture_draft_hessians_prefill(
         raise ValueError(f"no target_layer_ids resolved for {draft_dir}")
     tap_set = {tid + resolved_shift for tid in tids}
     dev = torch.device(device if torch.cuda.is_available() else "cpu")
+
+    def _extract_linear_weight_oi(lin_mod: Any, *, dtype: torch.dtype = torch.float16, device_out: Any = "cpu") -> torch.Tensor | None:
+        inner = getattr(lin_mod, "inner", None)
+        if inner is not None and hasattr(inner, "get_weight_tensor"):
+            w = inner.get_weight_tensor()
+            if torch.is_tensor(w):
+                # exllamav3 Linear inner weights are stored [in_features, out_features].
+                in_f = getattr(lin_mod, "in_features", None)
+                out_f = getattr(lin_mod, "out_features", None)
+                if in_f is not None and out_f is not None and tuple(w.shape) == (int(in_f), int(out_f)):
+                    w = w.T
+                return w.detach().to(device=device_out, dtype=dtype).contiguous()
+        if hasattr(lin_mod, "weight") and torch.is_tensor(lin_mod.weight):
+            return lin_mod.weight.detach().to(device=device_out, dtype=dtype).contiguous()
+        if hasattr(lin_mod, "get_tensors"):
+            for tk, tv in lin_mod.get_tensors().items():
+                if (tk.endswith(".weight") or tk == "weight") and torch.is_tensor(tv):
+                    return tv.detach().to(device=device_out, dtype=dtype).contiguous()
+        return None
 
     # Pass 1: batched prefill through target model to collect exact aux_hidden_states on CPU.
     t_cfg = Config.from_directory(str(target_dir))
@@ -808,16 +827,9 @@ def capture_draft_hessians_prefill(
     try:
         if compute_hout and getattr(t_model, "logit_layer_idx", None) is not None:
             lm_mod = t_model.modules[t_model.logit_layer_idx]
-            lm_tensors = lm_mod.get_tensors() if hasattr(lm_mod, "get_tensors") else {}
-            if hasattr(lm_mod, "weight") and torch.is_tensor(lm_mod.weight):
-                lm_head_weight = lm_mod.weight.detach().to(torch.float16).cpu()
-            elif lm_tensors:
-                for tk, tv in lm_tensors.items():
-                    if tk.endswith(".weight") or tk == "weight":
-                        lm_head_weight = tv.detach().to(torch.float16).cpu()
-                        break
+            lm_head_weight = _extract_linear_weight_oi(lm_mod, dtype=torch.float16, device_out="cpu")
 
-        with torch.inference_mode():
+        with torch.no_grad():
             for row in token_rows:
                 ids = row.reshape(1, -1).to(dtype=torch.long, device="cpu")
                 params: dict[str, Any] = {"input_ids": ids}
@@ -831,7 +843,8 @@ def capture_draft_hessians_prefill(
                     x = mod.forward(x, params)
                     if step_i == 0 and torch.is_tensor(x):
                         embeds_by_row.append(x.detach().to(torch.float16).cpu())
-                    layer_id = int(getattr(mod, "layer_idx", step_i - 1))
+                    raw_lid = getattr(mod, "layer_idx", None)
+                    layer_id = int(raw_lid) if raw_lid is not None else (step_i - 1)
                     if step_i > 0 and layer_id in tap_set and torch.is_tensor(x):
                         row_taps[layer_id] = x.detach().to(torch.float16).cpu()
                     if len(row_taps) == len(tap_set) or (step_i > 0 and layer_id >= max_tap and len(row_taps) > 0):
@@ -861,6 +874,9 @@ def capture_draft_hessians_prefill(
         stack.extend(getattr(m, "modules", []))
 
     h_acc: dict[str, torch.Tensor] = {}
+    cpu_bufs: dict[str, list[torch.Tensor]] = {}
+    cpu_buf_rows: dict[str, int] = {}
+    cpu_flush_rows = 1024
     w_counts: dict[str, float] = {}
     t_counts: dict[str, int] = {}
     hout_acc: dict[str, torch.Tensor] = {}
@@ -869,10 +885,22 @@ def capture_draft_hessians_prefill(
     current_row_w: list[torch.Tensor | None] = [None]
     captured_out_refs: dict[str, torch.Tensor] = {}
 
+    def _flush_cpu_buf(k_name: str) -> None:
+        chunks = cpu_bufs.get(k_name)
+        if not chunks:
+            return
+        buf = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
+        h_acc[k_name].addmm_(buf.T, buf)
+        chunks.clear()
+        cpu_buf_rows[k_name] = 0
+
     for k, lin in sorted(linears.items()):
         in_f = int(lin.in_features)
         acc_dev = "cpu" if in_f > 8192 else str(dev)
         h_acc[k] = torch.zeros((in_f, in_f), dtype=torch.float32, device=acc_dev)
+        if acc_dev == "cpu":
+            cpu_bufs[k] = []
+            cpu_buf_rows[k] = 0
         w_counts[k] = 0.0
         t_counts[k] = 0
         orig_fwds[k] = lin.forward
@@ -892,8 +920,10 @@ def capture_draft_hessians_prefill(
                             xs = xf
                             w_sum = float(n_rows)
                         if a_dev == "cpu":
-                            xc = xs.cpu()
-                            h_acc[k_name].addmm_(xc.T, xc)
+                            cpu_bufs[k_name].append(xs.cpu())
+                            cpu_buf_rows[k_name] += n_rows
+                            if cpu_buf_rows[k_name] >= cpu_flush_rows:
+                                _flush_cpu_buf(k_name)
                         else:
                             h_acc[k_name].addmm_(xs.T, xs)
                         w_counts[k_name] += w_sum
@@ -915,9 +945,7 @@ def capture_draft_hessians_prefill(
     sel_mod = getattr(d_model, "selector", None)
     sel_proj_w: torch.Tensor | None = None
     if sel_mod is not None and hasattr(sel_mod, "hidden_proj"):
-        hp = sel_mod.hidden_proj
-        if hasattr(hp, "weight") and torch.is_tensor(hp.weight):
-            sel_proj_w = hp.weight.detach().to(device=dev, dtype=torch.float32)
+        sel_proj_w = _extract_linear_weight_oi(sel_mod.hidden_proj, dtype=torch.float32, device_out=dev)
 
     input_layer = getattr(d_model, "input_layer", None)
     emb_scale = float(getattr(input_layer, "input_embedding_scale", 1.0)) if input_layer is not None else 1.0
@@ -944,7 +972,7 @@ def capture_draft_hessians_prefill(
             b_len = int(q_in.shape[1])
             stride = max(1, int(block_size))
 
-            with torch.inference_mode():
+            with torch.no_grad():
                 if input_layer is not None:
                     proj_h = input_layer.proj.forward(ctx_h, {}, out_dtype=torch.half)
                     norm_h = input_layer.norm.forward(proj_h, {}, out_dtype=torch.half)
@@ -1039,6 +1067,8 @@ def capture_draft_hessians_prefill(
                             hout_acc[dk].add_(dv)
                             hout_counts[dk] += 1
                     captured_out_refs.clear()
+        for k_name in list(cpu_bufs):
+            _flush_cpu_buf(k_name)
     finally:
         for k, fn in orig_fwds.items():
             linears[k].forward = fn
@@ -1061,7 +1091,7 @@ def capture_draft_hessians_prefill(
             min_full_rank_ratio=min_full_rank_ratio,
             method=shrink_method,
         )
-        payload: dict[str, torch.Tensor] = {"hin": pack_upper_triangle(shrunk)}
+        payload: dict[str, torch.Tensor] = {"hin": pack_upper_tri(shrunk)}
         has_hout = False
         if k in hout_acc and hout_counts.get(k, 0) > 0:
             payload["hout_diag"] = (hout_acc[k] / float(hout_counts[k])).contiguous().cpu()
@@ -1551,30 +1581,27 @@ def run_draft_weighted_ridge_polish(
         dev = torch.device(device if torch.cuda.is_available() else "cpu")
         r_cfg = Config.from_directory(str(ref_dir))
         q_cfg = Config.from_directory(str(out_dir))
-        r_model = Model.from_config(r_cfg)
-        q_model = Model.from_config(q_cfg)
-        r_model.load()
-        q_model.load()
-
-        # Load frozen candidate_selector.hidden_projection and final RMSNorm weight from BF16 ref.
-        sel_proj_w: torch.Tensor | None = None
-        sel_mod = getattr(r_model, "selector", None)
-        if sel_mod is not None and hasattr(sel_mod, "hidden_proj"):
-            hp = sel_mod.hidden_proj
-            if hasattr(hp, "weight") and torch.is_tensor(hp.weight):
-                sel_proj_w = hp.weight.detach().to(torch.float32).cpu()
-        final_norm = next(
-            (m for m in reversed(getattr(r_model, "modules", [])) if getattr(m, "key", "") == "norm"),
-            None,
-        )
-        final_norm_w: torch.Tensor | None = None
-        if final_norm is not None:
-            fw = getattr(final_norm, "weight", None)
-            if torch.is_tensor(fw):
-                final_norm_w = fw.detach().to(torch.float32).cpu()
         norm_eps = float(getattr(r_cfg, "rms_norm_eps", 1e-6))
 
-        # Load shared target lm_head weight for exact top-K unary Fisher metric.
+        def _extract_lin_w(lin_mod: Any, *, dtype: torch.dtype = torch.float32, device_out: Any = "cpu") -> torch.Tensor | None:
+            inner = getattr(lin_mod, "inner", None)
+            if inner is not None and hasattr(inner, "get_weight_tensor"):
+                w = inner.get_weight_tensor()
+                if torch.is_tensor(w):
+                    in_f = getattr(lin_mod, "in_features", None)
+                    out_f = getattr(lin_mod, "out_features", None)
+                    if in_f is not None and out_f is not None and tuple(w.shape) == (int(in_f), int(out_f)):
+                        w = w.T
+                    return w.detach().to(device=device_out, dtype=dtype).contiguous()
+            if hasattr(lin_mod, "weight") and torch.is_tensor(lin_mod.weight):
+                return lin_mod.weight.detach().to(device=device_out, dtype=dtype).contiguous()
+            if hasattr(lin_mod, "get_tensors"):
+                for tk, tv in lin_mod.get_tensors().items():
+                    if (tk.endswith(".weight") or tk == "weight") and torch.is_tensor(tv):
+                        return tv.detach().to(device=device_out, dtype=dtype).contiguous()
+            return None
+
+        # Load shared target lm_head weight on CPU first (moved once to dev after capture).
         lm_head_w: torch.Tensor | None = None
         t_src = Path(target_cache.target_source)
         if t_src.is_dir():
@@ -1583,18 +1610,14 @@ def run_draft_weighted_ridge_polish(
             try:
                 if getattr(t_model, "logit_layer_idx", None) is not None:
                     lm_mod = t_model.modules[t_model.logit_layer_idx]
-                    lm_mod.load(device=torch.device("cpu"))
-                    if hasattr(lm_mod, "weight") and torch.is_tensor(lm_mod.weight):
-                        lm_head_w = lm_mod.weight.detach().to(torch.float32).cpu()
-                    elif hasattr(lm_mod, "get_tensors"):
-                        for tk, tv in lm_mod.get_tensors().items():
-                            if tk.endswith(".weight") or tk == "weight":
-                                lm_head_w = tv.detach().to(torch.float32).cpu()
-                                break
+                    lm_mod.load(device=dev)
+                    lm_head_w = _extract_lin_w(lm_mod, dtype=torch.float32, device_out="cpu")
                     if hasattr(lm_mod, "unload"):
                         lm_mod.unload()
             finally:
                 del t_model
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
         def _collect_linears(model: Any) -> dict[str, Any]:
             found: dict[str, Any] = {}
@@ -1608,18 +1631,13 @@ def run_draft_weighted_ridge_polish(
                 stk.extend(getattr(mod, "modules", []))
             return found
 
-        r_linears = _collect_linears(r_model)
-        q_linears = _collect_linears(q_model)
-
-        # Capture paired outputs for target keys across cached rows (bounded to max_polish_tokens).
-        mod_keys = [k[:-4] for k in target_keys if k[:-4] in r_linears and k[:-4] in q_linears]
-        r_outs: dict[str, list[torch.Tensor]] = {k: [] for k in mod_keys}
-        q_outs: dict[str, list[torch.Tensor]] = {k: [] for k in mod_keys}
-        r_saved: dict[str, Any] = {}
-        q_saved: dict[str, Any] = {}
-
-        def _install_cap(lin_map: dict[str, Any], sink: dict[str, list[torch.Tensor]], saved: dict[str, Any]) -> None:
-            for mk in mod_keys:
+        def _install_cap(
+            lin_map: dict[str, Any],
+            keys: list[str],
+            sink: dict[str, list[torch.Tensor]],
+            saved: dict[str, Any],
+        ) -> None:
+            for mk in keys:
                 lin = lin_map[mk]
                 saved[mk] = lin.forward
 
@@ -1633,9 +1651,6 @@ def run_draft_weighted_ridge_polish(
                     return _wrapped
 
                 lin.forward = _make(saved[mk], mk)
-
-        _install_cap(r_linears, r_outs, r_saved)
-        _install_cap(q_linears, q_outs, q_saved)
 
         def _run_model_capture(mdl: Any, cfg_obj: Any) -> None:
             blocks = [m for m in getattr(mdl, "modules", []) if hasattr(m, "attn") and hasattr(m, "mlp")]
@@ -1689,22 +1704,68 @@ def run_draft_weighted_ridge_polish(
                         xp = torch.cat(chunks, dim=1)
                     seen += take
 
+        # Pass 1 (ref only): load -> capture -> unload to cut peak VRAM ~40%.
+        sel_proj_w: torch.Tensor | None = None
+        final_norm_w: torch.Tensor | None = None
+        r_outs: dict[str, list[torch.Tensor]] = {}
+        r_keys: list[str] = []
+        r_model = Model.from_config(r_cfg)
+        r_model.load()
+        r_linears = _collect_linears(r_model)
+        r_keys = [k[:-4] for k in target_keys if k[:-4] in r_linears]
+        r_outs = {k: [] for k in r_keys}
+        r_saved: dict[str, Any] = {}
         try:
+            sel_mod = getattr(r_model, "selector", None)
+            if sel_mod is not None and hasattr(sel_mod, "hidden_proj"):
+                sel_proj_w = _extract_lin_w(sel_mod.hidden_proj, dtype=torch.float32, device_out="cpu")
+            final_norm = next(
+                (m for m in reversed(getattr(r_model, "modules", [])) if getattr(m, "key", "") == "norm"),
+                None,
+            )
+            if final_norm is not None:
+                fw = getattr(final_norm, "weight", None)
+                if torch.is_tensor(fw):
+                    final_norm_w = fw.detach().to(torch.float32).cpu()
+            _install_cap(r_linears, r_keys, r_outs, r_saved)
             _run_model_capture(r_model, r_cfg)
-            _run_model_capture(q_model, q_cfg)
         finally:
             for mk, fn in r_saved.items():
                 r_linears[mk].forward = fn
-            for mk, fn in q_saved.items():
-                q_linears[mk].forward = fn
             r_model.unload()
-            q_model.unload()
-            del r_model, q_model
+            del r_model, r_linears, r_saved
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-        # Solve closed-form subspace ridge per tensor and patch ONLY accepted .svh tensors in place.
+        # Pass 2 (quant only): load -> capture -> unload.
+        q_outs: dict[str, list[torch.Tensor]] = {}
+        mod_keys: list[str] = []
+        q_model = Model.from_config(q_cfg)
+        q_model.load()
+        q_linears = _collect_linears(q_model)
+        mod_keys = [mk for mk in r_keys if mk in q_linears]
+        q_outs = {k: [] for k in mod_keys}
+        q_saved: dict[str, Any] = {}
+        try:
+            _install_cap(q_linears, mod_keys, q_outs, q_saved)
+            _run_model_capture(q_model, q_cfg)
+        finally:
+            for mk, fn in q_saved.items():
+                q_linears[mk].forward = fn
+            q_model.unload()
+            del q_model, q_linears, q_saved
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        # Stage shared metric matrices on dev ONCE after models are unloaded.
+        lm_head_dev = lm_head_w.to(device=dev, dtype=torch.float32) if lm_head_w is not None else None
+        sel_proj_dev = sel_proj_w.to(device=dev, dtype=torch.float32) if sel_proj_w is not None else None
+        final_norm_dev = final_norm_w.to(device=dev, dtype=torch.float32) if final_norm_w is not None else None
+        del lm_head_w, sel_proj_w, final_norm_w
+
+        # Solve closed-form subspace ridge per tensor on dev and patch ONLY accepted .svh tensors in place.
         num_layers = int(getattr(r_cfg, "num_hidden_layers", 1))
         final_layer_prefix = f"layers.{max(0, num_layers - 1)}."
         out_mult = float(getattr(r_cfg, "output_multiplier", 1.0))
@@ -1717,71 +1778,79 @@ def run_draft_weighted_ridge_polish(
         checked = 0
         header_cache: dict[Path, tuple[dict[str, Any], int]] = {}
 
-        for mk in mod_keys:
-            svh_key = f"{mk}.svh"
-            if not r_outs[mk] or not q_outs[mk]:
-                continue
-            hr = torch.cat(r_outs[mk], dim=0)
-            hq = torch.cat(q_outs[mk], dim=0)
-            n_min = min(int(hr.shape[0]), int(hq.shape[0]), int(weights.numel()))
-            if n_min < 8:
-                continue
-            hr = hr[:n_min]
-            hq = hq[:n_min]
-            wt = weights[:n_min]
-            checked += 1
+        try:
+            for mk in mod_keys:
+                svh_key = f"{mk}.svh"
+                if not r_outs.get(mk) or not q_outs.get(mk):
+                    continue
+                hr = torch.cat(r_outs[mk], dim=0)
+                hq = torch.cat(q_outs[mk], dim=0)
+                n_min = min(int(hr.shape[0]), int(hq.shape[0]), int(weights.numel()))
+                if n_min < 8:
+                    continue
+                hr_d = hr[:n_min].to(device=dev, dtype=torch.float32)
+                hq_d = hq[:n_min].to(device=dev, dtype=torch.float32)
+                wt_d = weights[:n_min].to(device=dev, dtype=torch.float32)
+                checked += 1
 
-            shard_p = svh_map[svh_key]
-            with safe_open(str(shard_p), framework="pt", device="cpu") as f:
-                base_svh = f.get_tensor(svh_key).clone()
+                shard_p = svh_map[svh_key]
+                with safe_open(str(shard_p), framework="pt", device="cpu") as f:
+                    base_svh = f.get_tensor(svh_key).clone()
+                base_d = base_svh.to(device=dev)
 
-            is_final_resid = mk.startswith(final_layer_prefix) and mk.endswith((".o_proj", ".down_proj"))
-            if lm_head_w is not None and hr.shape[-1] == lm_head_w.shape[-1]:
-                new_svh, info = solve_subspace_draft_ridge(
-                    hq,
-                    hr,
-                    lm_head_w,
-                    wt,
-                    selector_hidden_proj=sel_proj_w,
-                    base_scale=base_svh,
-                    top_k=top_k,
-                    selector_eta=selector_eta,
-                    output_multiplier=out_mult,
-                    final_logit_softcapping=softcap,
-                    ridge_lambda=ridge_lambda,
-                    max_rel_step=max_rel_step,
-                    min_rel_gain=min_rel_gain,
-                    val_fraction=val_fraction,
-                    apply_post_rmsnorm=is_final_resid,
-                    norm_weight=final_norm_w if is_final_resid else None,
-                    norm_eps=norm_eps,
-                )
-                rel_gain = float(info["rel_gain"])
-                acc = bool(info["accepted"])
-            else:
-                # For projected dims (e.g. GQA k_proj/v_proj != hidden_size), run weighted diagonal ridge.
-                sw = torch.sqrt(wt.clamp(min=1e-8)).unsqueeze(-1)
-                val_n = max(1, int(round(n_min * float(val_fraction))))
-                tr_n = n_min - val_n
-                new_svh, r_info = solve_diagonal_ridge_fp16(
-                    hq[:tr_n] * sw[:tr_n],
-                    hr[:tr_n] * sw[:tr_n],
-                    base_scale=base_svh,
-                    ridge_lambda=ridge_lambda,
-                    max_rel_step=max_rel_step,
-                    min_rel_gain=min_rel_gain,
-                    eval_y_quant=hq[tr_n:] * sw[tr_n:],
-                    eval_y_ref=hr[tr_n:] * sw[tr_n:],
-                )
-                acc = bool(r_info.get("accepted", False))
-                vb = float(r_info.get("val_before", 0.0) or 0.0)
-                va = float(r_info.get("val_after", vb) or vb)
-                rel_gain = (vb - va) / max(vb, 1e-18)
+                is_final_resid = mk.startswith(final_layer_prefix) and mk.endswith((".o_proj", ".down_proj"))
+                if lm_head_dev is not None and hr_d.shape[-1] == lm_head_dev.shape[-1]:
+                    new_svh_d, info = solve_subspace_draft_ridge(
+                        hq_d,
+                        hr_d,
+                        lm_head_dev,
+                        wt_d,
+                        selector_hidden_proj=sel_proj_dev,
+                        base_scale=base_d,
+                        top_k=top_k,
+                        selector_eta=selector_eta,
+                        output_multiplier=out_mult,
+                        final_logit_softcapping=softcap,
+                        ridge_lambda=ridge_lambda,
+                        max_rel_step=max_rel_step,
+                        min_rel_gain=min_rel_gain,
+                        val_fraction=val_fraction,
+                        apply_post_rmsnorm=is_final_resid,
+                        norm_weight=final_norm_dev if is_final_resid else None,
+                        norm_eps=norm_eps,
+                    )
+                    rel_gain = float(info["rel_gain"])
+                    acc = bool(info["accepted"])
+                else:
+                    # For projected dims (e.g. GQA k_proj/v_proj != hidden_size), run weighted diagonal ridge.
+                    sw = torch.sqrt(wt_d.clamp(min=1e-8)).unsqueeze(-1)
+                    val_n = max(1, int(round(n_min * float(val_fraction))))
+                    tr_n = n_min - val_n
+                    new_svh_d, r_info = solve_diagonal_ridge_fp16(
+                        hq_d[:tr_n] * sw[:tr_n],
+                        hr_d[:tr_n] * sw[:tr_n],
+                        base_scale=base_d,
+                        ridge_lambda=ridge_lambda,
+                        max_rel_step=max_rel_step,
+                        min_rel_gain=min_rel_gain,
+                        eval_y_quant=hq_d[tr_n:] * sw[tr_n:],
+                        eval_y_ref=hr_d[tr_n:] * sw[tr_n:],
+                    )
+                    acc = bool(r_info.get("accepted", False))
+                    vb = float(r_info.get("before_mse", 0.0) or 0.0)
+                    va = float(r_info.get("after_mse", vb) or vb)
+                    rel_gain = (vb - va) / max(vb, 1e-18)
 
-            if acc and not torch.equal(new_svh, base_svh):
-                updates_by_shard.setdefault(shard_p, {})[svh_key] = new_svh
-                accepted_keys.append(svh_key)
-                gains.append(rel_gain)
+                new_svh = new_svh_d.detach().cpu()
+                del hr_d, hq_d, wt_d, base_d, new_svh_d
+                if acc and not torch.equal(new_svh, base_svh):
+                    updates_by_shard.setdefault(shard_p, {})[svh_key] = new_svh
+                    accepted_keys.append(svh_key)
+                    gains.append(rel_gain)
+        finally:
+            del lm_head_dev, sel_proj_dev, final_norm_dev
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
         patched_total = 0
         for shard_p, upd in updates_by_shard.items():
