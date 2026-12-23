@@ -792,7 +792,8 @@ def compile_recipe_from_sc_measure(
         if pinned is not None:
             allowed = (pinned,)
         elif is_head:
-            allowed = (4.0, 5.0, 6.0, 8.0)
+            pinned = float(default_head_bits)
+            allowed = (pinned,)
         else:
             allowed = _apply_hybrid_full_attn_floor(key, base_allowed, float(target_bpw), topo)
             for mname in members:
@@ -841,6 +842,7 @@ def compile_recipe_from_sc_measure(
     yaml_text = _format_yaml_recipe(
         entries,
         head_bits=float(sol.head_bits),
+        target_bpw=float(target_bpw),
         mtp_bits=mtp_bits,
         vision_bits=vision_bits,
         comment_header=(

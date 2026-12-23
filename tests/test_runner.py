@@ -1065,8 +1065,8 @@ def test_compile_recipe_sc_measure_eb_alpha_nope_and_members_expansion(tmp_path:
                         "qbits_key": "head_bits",
                         "numel": 256 * 1024,
                         "levels": [
-                            {"rfn_actual": 0.25, "kld": 0.01},
-                            {"rfn_actual": 0.125, "kld": 0.0025},
+                            {"rfn_actual": 0.25, "kld": 1e-5},
+                            {"rfn_actual": 0.125, "kld": 2.5e-6},
                         ],
                     },
                 ]
@@ -1078,6 +1078,8 @@ def test_compile_recipe_sc_measure_eb_alpha_nope_and_members_expansion(tmp_path:
         sc_json, 4.0, topo, default_head_bits=6
     )
     parsed = yaml.safe_load(yaml_text)
+    assert parsed["target_bpw"] == 4
+    assert parsed["head_bits"] == 6
     ov = parsed["tensors"]
     # Grouped members expanded into individual overrides.
     assert "model.layers.3.self_attn.k_proj" in ov
