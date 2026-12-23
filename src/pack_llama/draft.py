@@ -620,6 +620,143 @@ def _apply_rms_weight(x: torch.Tensor, norm_mod: Any, eps: float = 1e-6) -> torc
     return y
 
 
+def _build_masked_draft_block(
+    anchor_embed: torch.Tensor,
+    mask_embed: torch.Tensor,
+    block_len: int,
+) -> torch.Tensor:
+    """Build exact DFlash-2 runtime block input ``[anchor, mask_token_id x (block_len - 1)]``.
+
+    At runtime, ``block_size - 1`` of ``block_size`` input positions (15/16 = 93.75%) are
+    ``mask_token_id`` embeddings rather than real text tokens.
+    """
+    b_len = max(1, int(block_len))
+    anchor = anchor_embed[:, :1, :]
+    if b_len == 1:
+        return anchor
+    bsz = int(anchor.shape[0])
+    m_vec = mask_embed.to(device=anchor.device, dtype=anchor.dtype).reshape(1, 1, -1)
+    return torch.cat([anchor, m_vec.expand(bsz, b_len - 1, -1)], dim=1)
+
+
+def _extract_linear_weight_oi(
+    lin_mod: Any,
+    *,
+    dtype: torch.dtype = torch.float16,
+    device_out: Any = "cpu",
+) -> torch.Tensor | None:
+    """Extract linear weight in ``[out_features, in_features]`` layout across FP16/EXL3 modules."""
+    inner = getattr(lin_mod, "inner", None)
+    if inner is not None and hasattr(inner, "get_weight_tensor"):
+        w = inner.get_weight_tensor()
+        if torch.is_tensor(w):
+            in_f = getattr(lin_mod, "in_features", None)
+            out_f = getattr(lin_mod, "out_features", None)
+            if in_f is not None and out_f is not None and tuple(w.shape) == (int(in_f), int(out_f)):
+                w = w.T
+            return w.detach().to(device=device_out, dtype=dtype).contiguous()
+    if hasattr(lin_mod, "weight") and torch.is_tensor(lin_mod.weight):
+        return lin_mod.weight.detach().to(device=device_out, dtype=dtype).contiguous()
+    if hasattr(lin_mod, "get_tensors"):
+        for tk, tv in lin_mod.get_tensors().items():
+            if (tk.endswith(".weight") or tk == "weight") and torch.is_tensor(tv):
+                return tv.detach().to(device=device_out, dtype=dtype).contiguous()
+    return None
+
+
+def _grouped_dynamic_convolve_torch(
+    hidden: torch.Tensor,
+    dynamic: torch.Tensor,
+    base: torch.Tensor,
+    group_size: int,
+    residual: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Differentiable pure-PyTorch grouped dynamic causal conv matching exllamav3 arch_specific/dflash2.py."""
+    batch, length, hidden_size = hidden.shape
+    groups = hidden_size // group_size
+    blocks = hidden.float().view(batch, length, groups, group_size)
+    dyn = dynamic.float().view(batch, length, base.shape[0], groups, 1)
+    out = torch.zeros_like(blocks)
+    for offset in range(min(int(base.shape[0]), int(length))):
+        values = blocks[:, : length - offset]
+        kernel = base[offset].float().to(hidden.device).view(1, 1, groups, group_size)
+        weights = kernel + dyn[:, offset:, offset]
+        pad_out = out[:, offset:] + weights * values
+        out = pad_out if offset == 0 else torch.cat([out[:, :offset], pad_out], dim=1)
+    out = out.view(batch, length, hidden_size)
+    if residual is not None:
+        return residual.float() + out
+    return out
+
+
+def _apply_rope_torch(
+    q: torch.Tensor | None,
+    k: torch.Tensor | None,
+    rope: Any,
+    *,
+    position_offset: int = 0,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Exact differentiable pure-PyTorch RoPE matching exllamav3 NeoX/GPT-J conventions."""
+    if rope is None:
+        return q, k
+    inv_freq = getattr(rope, "inv_freq", None)
+    if inv_freq is None or not torch.is_tensor(inv_freq):
+        return q, k
+    ref = q if q is not None else k
+    if ref is None:
+        return q, k
+    seq_len = int(ref.shape[1])
+    inv_f = inv_freq.to(device=ref.device, dtype=torch.float32)
+    rot_dim = int(inv_f.numel()) * 2
+    attn_factor = float(getattr(rope, "attn_factor", 1.0))
+    rope_cfg = getattr(rope, "rope_settings", None)
+    style_val = int(getattr(rope_cfg, "rope_style", 2))
+
+    pos = torch.arange(position_offset, position_offset + seq_len, device=ref.device, dtype=torch.float32)
+    freqs = torch.outer(pos, inv_f)
+    cos = (torch.cos(freqs) * attn_factor).view(1, seq_len, 1, -1)
+    sin = (torch.sin(freqs) * attn_factor).view(1, seq_len, 1, -1)
+
+    def _rot(t: torch.Tensor | None) -> torch.Tensor | None:
+        if t is None:
+            return None
+        tf = t.float()
+        head_dim = int(tf.shape[-1])
+        x_rot = tf[..., :rot_dim]
+        if style_val == 1:
+            # GPT-J interleaved pairs
+            x1 = x_rot[..., 0::2]
+            x2 = x_rot[..., 1::2]
+            r1 = x1 * cos - x2 * sin
+            r2 = x2 * cos + x1 * sin
+            y_rot = torch.stack((r1, r2), dim=-1).flatten(-2)
+        else:
+            # NeoX split-half rotation (default for DFlash / DFlash-2)
+            half = rot_dim // 2
+            x1 = x_rot[..., :half]
+            x2 = x_rot[..., half:]
+            y_rot = torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1)
+        out = torch.cat((y_rot, tf[..., rot_dim:]), dim=-1) if rot_dim < head_dim else y_rot
+        return out.to(t.dtype) if not torch.is_grad_enabled() else out
+
+    return _rot(q), _rot(k)
+
+
+def _apply_k_rope_ctx(attn: Any, ck: torch.Tensor, *, position_offset: int = 0) -> torch.Tensor:
+    """Apply k_norm + RoPE at ``position_offset`` to context keys (matching dflash.py:195-206)."""
+    norm_eps = float(getattr(attn, "norm_eps", 1e-6))
+    k_norm = getattr(attn, "k_norm", None)
+    k_norm_t = getattr(attn, "k_norm_tensor", None)
+    if k_norm is not None:
+        ck = _apply_rms_weight(ck, k_norm, norm_eps)
+    elif k_norm_t is not None:
+        ck_f = ck.float()
+        ck = ck_f * torch.rsqrt(ck_f.square().mean(dim=-1, keepdim=True) + norm_eps) * k_norm_t.to(device=ck.device, dtype=torch.float32)
+    rope = getattr(attn, "rope", None)
+    _, ck_r = _apply_rope_torch(None, ck, rope, position_offset=position_offset)
+    return ck_r if ck_r is not None else ck
+
+
 def _dflash2_block_attention_forward(
     blk: Any,
     q_in: torch.Tensor,
@@ -631,7 +768,7 @@ def _dflash2_block_attention_forward(
 ) -> torch.Tensor:
     """Exact block self+cross attention for DFlash2Block matching exllamav3 semantics.
 
-    Runs attn_norm -> attn_conv.prepare -> q_proj / q_norm / k_norm / RoPE (if present) ->
+    Runs attn_norm -> attn_conv.prepare -> q_proj / q_norm / k_norm / RoPE ->
     scaled dot-product attention over ``[ctx_k, q_k]`` / ``[ctx_v, q_v]`` -> o_proj ->
     attn_conv.finish(residual=x), so ``o_proj`` inputs and downstream post-attention
     residuals feeding ``mlp_norm -> mlp_conv -> mlp`` are exact across every layer.
@@ -670,10 +807,15 @@ def _dflash2_block_attention_forward(
         qk = (qk * k_norm_t.to(device=qk.device, dtype=torch.float32)).to(qk.dtype)
 
     rope = getattr(attn, "rope", None)
-    if rope is not None and hasattr(rope, "apply"):
-        pos_t = torch.full((bsz,), int(position_offset), dtype=torch.int32, device=q.device)
-        with contextlib.suppress(Exception):
-            q, qk = rope.apply(q, qk, 0, pos_t, None, True, None, None, norm_eps, 0.0, None)
+    if rope is not None:
+        if not torch.is_grad_enabled() and hasattr(rope, "apply"):
+            pos_t = torch.full((bsz,), int(position_offset), dtype=torch.int32, device=q.device)
+            with contextlib.suppress(Exception):
+                q, qk = rope.apply(q, qk, 0, pos_t, None, False, None, None, norm_eps, 0.0, None)
+        else:
+            q_r, qk_r = _apply_rope_torch(q, qk, rope, position_offset=position_offset)
+            q = q_r if q_r is not None else q
+            qk = qk_r if qk_r is not None else qk
 
     if ctx_k is not None and ctx_v is not None and ctx_k.shape[1] > 0:
         k_all = torch.cat([ctx_k.to(device=qk.device, dtype=qk.dtype), qk], dim=1)
@@ -711,6 +853,123 @@ def _dflash2_block_attention_forward(
     y_mlp_conv, m_dyn = blk.mlp_conv.prepare(y_mlp_in, {})
     m_out = blk.mlp.forward(y_mlp_conv, {})
     x = blk.mlp_conv.finish(m_out, m_dyn, residual=x)
+    return x
+
+
+def _dflash2_block_autograd_forward(
+    blk: Any,
+    q_in: torch.Tensor,
+    ctx_k: torch.Tensor | None,
+    ctx_v: torch.Tensor | None,
+    weights_oi: dict[str, torch.Tensor],
+    captured_out_refs: dict[str, torch.Tensor],
+    *,
+    position_offset: int = 0,
+    is_causal: bool = True,
+) -> torch.Tensor:
+    """Pure-PyTorch differentiable DFlash2Block forward for exact ``hout_diag`` autograd.
+
+    Avoids non-autograd exllamav3 CUDA extensions (LinearFP16, ext.rope, ext.dflash2_dynconv,
+    ext.rms_norm) so every draft Linear output carries live ``requires_grad=True``.
+    """
+
+    def _lin(mod: Any, inp: torch.Tensor) -> torch.Tensor:
+        key = str(getattr(mod, "key", ""))
+        w = weights_oi.get(key)
+        if w is None:
+            w = _extract_linear_weight_oi(mod, dtype=torch.float32, device_out=inp.device)
+        if w is None:
+            raise RuntimeError(f"missing linear weight for autograd key {key!r}")
+        out = F.linear(inp.to(w.dtype), w).float()
+        if key and out.requires_grad:
+            captured_out_refs[key] = out
+        return out
+
+    def _conv_prepare(conv: Any, inp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        proj_mod = getattr(conv, "proj", conv)
+        dyn = _lin(proj_mod, inp)
+        k_sz = int(getattr(conv, "kernel_size", 2))
+        groups = int(getattr(conv, "groups", 1))
+        g_sz = int(getattr(conv, "group_size", inp.shape[-1] // max(1, groups)))
+        dyn = dyn.view(*inp.shape[:-1], 2, k_sz, groups)
+        y = _grouped_dynamic_convolve_torch(inp, dyn[..., 0, :, :], conv.base_kernel[0], g_sz)
+        return y, dyn[..., 1, :, :]
+
+    def _conv_finish(conv: Any, inp: torch.Tensor, dyn: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
+        groups = int(getattr(conv, "groups", 1))
+        g_sz = int(getattr(conv, "group_size", inp.shape[-1] // max(1, groups)))
+        return _grouped_dynamic_convolve_torch(inp, dyn, conv.base_kernel[1], g_sz, residual=residual)
+
+    attn = blk.attn
+    x = q_in.float()
+    bsz, q_len, hidden = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
+    norm_eps = float(getattr(attn, "norm_eps", 1e-6))
+
+    y_norm = _apply_rms_weight(x, blk.attn_norm, norm_eps)
+    y_conv, k_dyn = _conv_prepare(blk.attn_conv, y_norm)
+
+    num_q = int(getattr(attn, "num_q_heads", 1))
+    num_kv = int(getattr(attn, "num_kv_heads", num_q))
+    head_dim = int(getattr(attn, "head_dim", hidden // max(1, num_q)))
+
+    q = _lin(attn.q_proj, y_conv).view(bsz, q_len, num_q, head_dim)
+    qk = _lin(attn.k_proj, y_conv).view(bsz, q_len, num_kv, head_dim)
+    qv = _lin(attn.v_proj, y_conv).view(bsz, q_len, num_kv, head_dim)
+
+    q_norm = getattr(attn, "q_norm", None)
+    k_norm = getattr(attn, "k_norm", None)
+    q_norm_t = getattr(attn, "q_norm_tensor", None)
+    k_norm_t = getattr(attn, "k_norm_tensor", None)
+    if q_norm is not None:
+        q = _apply_rms_weight(q, q_norm, norm_eps)
+    elif q_norm_t is not None:
+        q = q * torch.rsqrt(q.square().mean(dim=-1, keepdim=True) + norm_eps) * q_norm_t.to(device=q.device, dtype=torch.float32)
+    if k_norm is not None:
+        qk = _apply_rms_weight(qk, k_norm, norm_eps)
+    elif k_norm_t is not None:
+        qk = qk * torch.rsqrt(qk.square().mean(dim=-1, keepdim=True) + norm_eps) * k_norm_t.to(device=qk.device, dtype=torch.float32)
+
+    q_r, qk_r = _apply_rope_torch(q, qk, getattr(attn, "rope", None), position_offset=position_offset)
+    q = q_r if q_r is not None else q
+    qk = qk_r if qk_r is not None else qk
+
+    if ctx_k is not None and ctx_v is not None and ctx_k.shape[1] > 0:
+        k_all = torch.cat([ctx_k.float().to(qk.device), qk], dim=1)
+        v_all = torch.cat([ctx_v.float().to(qv.device), qv], dim=1)
+        ctx_len = int(ctx_k.shape[1])
+    else:
+        k_all, v_all, ctx_len = qk, qv, 0
+
+    if num_kv != num_q:
+        rep = num_q // max(1, num_kv)
+        k_all = k_all.repeat_interleave(rep, dim=2)
+        v_all = v_all.repeat_interleave(rep, dim=2)
+
+    q_t = q.transpose(1, 2)
+    k_t = k_all.transpose(1, 2)
+    v_t = v_all.transpose(1, 2)
+
+    attn_mask = None
+    if is_causal and q_len > 1:
+        tot_len = ctx_len + q_len
+        qi = torch.arange(q_len, device=q_t.device).unsqueeze(1)
+        ki = torch.arange(tot_len, device=q_t.device).unsqueeze(0)
+        allowed = ki <= (ctx_len + qi)
+        attn_mask = torch.zeros((q_len, tot_len), dtype=q_t.dtype, device=q_t.device)
+        attn_mask.masked_fill_(~allowed, float("-inf"))
+
+    attn_out = F.scaled_dot_product_attention(q_t, k_t, v_t, attn_mask=attn_mask)
+    attn_out = attn_out.transpose(1, 2).reshape(bsz, q_len, num_q * head_dim)
+    o_out = _lin(attn.o_proj, attn_out)
+    x = _conv_finish(blk.attn_conv, o_out, k_dyn, x)
+
+    y_mlp_in = _apply_rms_weight(x, blk.mlp_norm, norm_eps)
+    y_mlp_conv, m_dyn = _conv_prepare(blk.mlp_conv, y_mlp_in)
+    gate_out = _lin(blk.mlp.gate_proj, y_mlp_conv)
+    up_out = _lin(blk.mlp.up_proj, y_mlp_conv)
+    act_out = F.silu(gate_out) * up_out
+    m_out = _lin(blk.mlp.down_proj, act_out)
+    x = _conv_finish(blk.mlp_conv, m_out, m_dyn, x)
     return x
 
 
@@ -796,26 +1055,7 @@ def capture_draft_hessians_prefill(
     tap_set = {tid + resolved_shift for tid in tids}
     dev = torch.device(device if torch.cuda.is_available() else "cpu")
 
-    def _extract_linear_weight_oi(lin_mod: Any, *, dtype: torch.dtype = torch.float16, device_out: Any = "cpu") -> torch.Tensor | None:
-        inner = getattr(lin_mod, "inner", None)
-        if inner is not None and hasattr(inner, "get_weight_tensor"):
-            w = inner.get_weight_tensor()
-            if torch.is_tensor(w):
-                # exllamav3 Linear inner weights are stored [in_features, out_features].
-                in_f = getattr(lin_mod, "in_features", None)
-                out_f = getattr(lin_mod, "out_features", None)
-                if in_f is not None and out_f is not None and tuple(w.shape) == (int(in_f), int(out_f)):
-                    w = w.T
-                return w.detach().to(device=device_out, dtype=dtype).contiguous()
-        if hasattr(lin_mod, "weight") and torch.is_tensor(lin_mod.weight):
-            return lin_mod.weight.detach().to(device=device_out, dtype=dtype).contiguous()
-        if hasattr(lin_mod, "get_tensors"):
-            for tk, tv in lin_mod.get_tensors().items():
-                if (tk.endswith(".weight") or tk == "weight") and torch.is_tensor(tv):
-                    return tv.detach().to(device=device_out, dtype=dtype).contiguous()
-        return None
-
-    # Pass 1: batched prefill through target model to collect exact aux_hidden_states on CPU.
+    # Pass 1: batched prefill through target model to collect exact aux_hidden_states + mask embed on CPU.
     t_cfg = Config.from_directory(str(target_dir))
     t_model = Model.from_config(t_cfg)
     max_seq = max(int(r.shape[-1]) for r in token_rows)
@@ -824,12 +1064,29 @@ def capture_draft_hessians_prefill(
     taps_by_row: list[torch.Tensor] = []
     embeds_by_row: list[torch.Tensor] = []
     lm_head_weight: torch.Tensor | None = None
+    mask_embed_cpu: torch.Tensor | None = None
+    mask_token_id = int(getattr(d_cfg, "mask_token_id", 0))
+    embed_modules = 1
+    if len(getattr(t_model, "modules", ())) > 1:
+        second_key = str(getattr(t_model.modules[1], "key", ""))
+        if second_key.endswith("embed_norm"):
+            embed_modules = 2
     try:
         if compute_hout and getattr(t_model, "logit_layer_idx", None) is not None:
             lm_mod = t_model.modules[t_model.logit_layer_idx]
             lm_head_weight = _extract_linear_weight_oi(lm_mod, dtype=torch.float16, device_out="cpu")
 
         with torch.no_grad():
+            # Compute exact target mask_token_id embedding for [anchor, mask x (block_size-1)] blocks.
+            m_ids = torch.tensor([[mask_token_id]], dtype=torch.long, device="cpu")
+            m_x: Any = m_ids
+            m_params: dict[str, Any] = {"input_ids": m_ids}
+            for e_mod in t_model.modules[:embed_modules]:
+                m_x = e_mod.prepare_for_device(m_x, m_params)
+                m_x = e_mod.forward(m_x, m_params)
+            if torch.is_tensor(m_x):
+                mask_embed_cpu = m_x.detach().to(torch.float16).cpu()
+
             for row in token_rows:
                 ids = row.reshape(1, -1).to(dtype=torch.long, device="cpu")
                 params: dict[str, Any] = {"input_ids": ids}
@@ -841,7 +1098,7 @@ def capture_draft_hessians_prefill(
                     params["layer_instance"] = inst
                     x = mod.prepare_for_device(x, params)
                     x = mod.forward(x, params)
-                    if step_i == 0 and torch.is_tensor(x):
+                    if step_i == (embed_modules - 1) and torch.is_tensor(x):
                         embeds_by_row.append(x.detach().to(torch.float16).cpu())
                     raw_lid = getattr(mod, "layer_idx", None)
                     layer_id = int(raw_lid) if raw_lid is not None else (step_i - 1)
@@ -860,15 +1117,18 @@ def capture_draft_hessians_prefill(
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    # Pass 2: batched forward through BF16 drafter using exact real target states and block attention.
+    # Pass 2: batched forward through BF16 drafter using exact masked blocks and context RoPE.
     d_model = Model.from_config(d_cfg)
     d_model.load()
+    all_linears: dict[str, Any] = {}
     linears: dict[str, Any] = {}
     stack = list(d_model.modules)
     while stack:
         m = stack.pop()
         if isinstance(m, Linear):
             k = str(getattr(m, "key", ""))
+            if k:
+                all_linears[k] = m
             if k and "kernel_projection" not in k and "candidate_selector" not in k and not (skip_fc_hin and k == "fc"):
                 linears[k] = m
         stack.extend(getattr(m, "modules", []))
@@ -883,7 +1143,6 @@ def capture_draft_hessians_prefill(
     hout_counts: dict[str, int] = {}
     orig_fwds: dict[str, Any] = {}
     current_row_w: list[torch.Tensor | None] = [None]
-    captured_out_refs: dict[str, torch.Tensor] = {}
 
     def _flush_cpu_buf(k_name: str) -> None:
         chunks = cpu_bufs.get(k_name)
@@ -942,10 +1201,7 @@ def capture_draft_hessians_prefill(
                             h_acc[k_name].addmm_(xs.T, xs)
                         w_counts[k_name] += w_sum
                         t_counts[k_name] += n_rows
-                out = fn(x_in, **kwargs) if params_in is None else fn(x_in, params_in, **kwargs)
-                if compute_hout and torch.is_grad_enabled() and torch.is_tensor(out) and out.requires_grad:
-                    captured_out_refs[k_name] = out
-                return out
+                return fn(x_in, **kwargs) if params_in is None else fn(x_in, params_in, **kwargs)
 
             return _hook
 
@@ -965,19 +1221,56 @@ def capture_draft_hessians_prefill(
     emb_scale = float(getattr(input_layer, "input_embedding_scale", 1.0)) if input_layer is not None else 1.0
     aux_norms = list(getattr(input_layer, "aux_norms", ())) if input_layer is not None else []
     n_taps = len(tids)
+    out_mult = float(getattr(d_cfg, "output_multiplier", 1.0))
+    softcap = float(getattr(d_cfg, "final_logit_softcapping", 0.0))
+
+    # Learned mask_embedding (if shipped by drafter) overrides target embedding table row.
+    learned_mask_emb = getattr(input_layer, "mask_embedding", None) if input_layer is not None else None
+    if torch.is_tensor(learned_mask_emb):
+        mask_vec = learned_mask_emb.detach().to(device=dev, dtype=torch.float32).reshape(1, 1, -1)
+    elif mask_embed_cpu is not None:
+        mask_vec = mask_embed_cpu.to(device=dev, dtype=torch.float32).reshape(1, 1, -1) * emb_scale
+    else:
+        mask_vec = None
+
     head_d: torch.Tensor | None = (
         lm_head_weight.to(device=dev, dtype=torch.float16)
         if (compute_hout and lm_head_weight is not None)
         else None
     )
 
+    # Extract differentiable Linear weights once for pure-PyTorch hout_diag autograd pass.
+    autograd_weights: dict[str, torch.Tensor] = {}
+    if compute_hout and head_d is not None and blocks:
+        ag_dtype = torch.float16 if dev.type == "cuda" else torch.float32
+        for lk, lmod in all_linears.items():
+            if "candidate_selector" in lk:
+                continue
+            w_oi = _extract_linear_weight_oi(lmod, dtype=ag_dtype, device_out=dev)
+            if w_oi is not None:
+                autograd_weights[lk] = w_oi
+
+    # Evenly spaced subset (up to 64 rows) for differentiable hout_diag capture.
+    n_total_rows = len(taps_by_row)
+    max_hout_rows = 64
+    if compute_hout and head_d is not None and blocks and n_total_rows > 0:
+        if n_total_rows <= max_hout_rows:
+            hout_row_set = set(range(n_total_rows))
+        else:
+            hout_row_set = {
+                int(round(i * (n_total_rows - 1) / float(max_hout_rows - 1)))
+                for i in range(max_hout_rows)
+            }
+    else:
+        hout_row_set = set()
+
     try:
-        n_total_rows = len(taps_by_row)
         for row_idx, (taps, emb) in enumerate(zip(taps_by_row, embeds_by_row, strict=True)):
-            if token_weights is not None and row_idx < len(token_weights):
-                current_row_w[0] = token_weights[row_idx].detach().reshape(-1)
-            else:
-                current_row_w[0] = None
+            row_w = (
+                token_weights[row_idx].detach().reshape(-1)
+                if (token_weights is not None and row_idx < len(token_weights))
+                else None
+            )
 
             ctx_h = taps.to(device=dev, dtype=torch.float16)
             if aux_norms and len(aux_norms) == n_taps and ctx_h.shape[-1] % n_taps == 0:
@@ -991,15 +1284,17 @@ def capture_draft_hessians_prefill(
             q_in = emb.to(device=dev, dtype=torch.float32) * emb_scale
             b_len = int(q_in.shape[1])
             stride = max(1, int(block_size))
+            row_mask_vec = mask_vec if mask_vec is not None else q_in[:, :1, :]
 
             with torch.no_grad():
+                current_row_w[0] = row_w if (row_w is not None and row_w.numel() == b_len) else None
                 if input_layer is not None:
                     proj_h = input_layer.proj.forward(ctx_h, {}, out_dtype=torch.half)
                     norm_h = input_layer.norm.forward(proj_h, {}, out_dtype=torch.half)
                 else:
                     norm_h = ctx_h
 
-                # Exact layer-by-layer block attention + MLP propagation across the full draft stack.
+                # Context K/V projections with exact k_norm + RoPE at position 0 (dflash.py:195-206).
                 cur_ctx_k: list[torch.Tensor] = []
                 cur_ctx_v: list[torch.Tensor] = []
                 for blk in blocks:
@@ -1008,84 +1303,129 @@ def capture_draft_hessians_prefill(
                     head_dim = int(getattr(attn, "head_dim", norm_h.shape[-1] // max(1, num_kv)))
                     ck = attn.k_proj.forward(norm_h, {}).view(norm_h.shape[0], norm_h.shape[1], num_kv, head_dim)
                     cv = attn.v_proj.forward(norm_h, {}).view(norm_h.shape[0], norm_h.shape[1], num_kv, head_dim)
-                    k_norm = getattr(attn, "k_norm", None)
-                    if k_norm is not None:
-                        ck = _apply_rms_weight(ck, k_norm).to(ck.dtype)
+                    ck = _apply_k_rope_ctx(attn, ck, position_offset=0).to(cv.dtype)
                     cur_ctx_k.append(ck)
                     cur_ctx_v.append(cv)
 
-                x_prop = q_in
-                for b_idx, blk in enumerate(blocks):
-                    layer_type = d_cfg.layer_types[b_idx] if b_idx < len(getattr(d_cfg, "layer_types", ())) else "full_attention"
-                    is_causal = bool(getattr(d_cfg, "is_causal", True)) if layer_type == "sliding_attention" else bool(getattr(d_cfg, "is_causal", False) or False)
-                    out_chunks: list[torch.Tensor] = []
-                    for p0 in range(0, b_len, stride):
-                        p1 = min(p0 + stride, b_len)
-                        ck_slice = cur_ctx_k[b_idx][:, :p0, :, :] if p0 > 0 else None
-                        cv_slice = cur_ctx_v[b_idx][:, :p0, :, :] if p0 > 0 else None
-                        out_chunks.append(
-                            _dflash2_block_attention_forward(
+                # Propagate each masked block [anchor_p0, mask x (block_size-1)] independently
+                # through ALL draft layers attending to ctx_k/v[:, :p0+1].
+                for p0 in range(0, b_len, stride):
+                    p1 = min(p0 + stride, b_len)
+                    blk_len = p1 - p0
+                    current_row_w[0] = row_w[p0:p1] if (row_w is not None and row_w.numel() == b_len) else None
+                    x_blk = _build_masked_draft_block(q_in[:, p0 : p0 + 1, :], row_mask_vec, blk_len)
+                    for b_idx, blk in enumerate(blocks):
+                        layer_type = d_cfg.layer_types[b_idx] if b_idx < len(getattr(d_cfg, "layer_types", ())) else "full_attention"
+                        is_causal = (
+                            bool(getattr(d_cfg, "is_causal", True))
+                            if layer_type == "sliding_attention"
+                            else bool(getattr(d_cfg, "is_causal", False) or False)
+                        )
+                        ck_slice = cur_ctx_k[b_idx][:, : p0 + 1, :, :]
+                        cv_slice = cur_ctx_v[b_idx][:, : p0 + 1, :, :]
+                        x_blk = _dflash2_block_attention_forward(
+                            blk,
+                            x_blk,
+                            ck_slice,
+                            cv_slice,
+                            position_offset=p0,
+                            is_causal=is_causal,
+                        )
+
+            # Differentiable pure-PyTorch hout_diag pass on a real mid-sequence masked block.
+            if row_idx in hout_row_set and head_d is not None and blocks:
+                p0_g = min(b_len // 2, max(0, b_len - stride))
+                blk_len_g = min(stride, b_len - p0_g)
+                if blk_len_g > 1:
+                    captured_q_refs: dict[str, torch.Tensor] = {}
+                    captured_ctx_refs: dict[str, torch.Tensor] = {}
+                    with torch.enable_grad():
+                        ctx_slice = ctx_h[:, : p0_g + 1, :].detach().float().requires_grad_(True)
+                        if input_layer is not None and "fc" in autograd_weights:
+                            w_fc = autograd_weights["fc"]
+                            proj_hg = F.linear(ctx_slice.to(w_fc.dtype), w_fc).float()
+                            if proj_hg.requires_grad:
+                                captured_ctx_refs["fc"] = proj_hg
+                            norm_hg = _apply_rms_weight(proj_hg, input_layer.norm)
+                        else:
+                            norm_hg = ctx_slice
+
+                        x_blk_g = _build_masked_draft_block(
+                            q_in[:, p0_g : p0_g + 1, :],
+                            row_mask_vec,
+                            blk_len_g,
+                        ).detach().requires_grad_(True)
+                        xg_cur = x_blk_g
+                        for b_idx, blk in enumerate(blocks):
+                            attn = blk.attn
+                            num_kv = int(getattr(attn, "num_kv_heads", getattr(attn, "num_q_heads", 1)))
+                            head_dim = int(getattr(attn, "head_dim", norm_hg.shape[-1] // max(1, num_kv)))
+                            k_key = str(getattr(attn.k_proj, "key", ""))
+                            v_key = str(getattr(attn.v_proj, "key", ""))
+                            wk = autograd_weights.get(k_key)
+                            wv = autograd_weights.get(v_key)
+                            if wk is None or wv is None:
+                                continue
+                            ck_flat = F.linear(norm_hg.to(wk.dtype), wk).float()
+                            cv_flat = F.linear(norm_hg.to(wv.dtype), wv).float()
+                            if k_key and ck_flat.requires_grad:
+                                captured_ctx_refs[k_key] = ck_flat
+                            if v_key and cv_flat.requires_grad:
+                                captured_ctx_refs[v_key] = cv_flat
+                            ck_g = _apply_k_rope_ctx(
+                                attn,
+                                ck_flat.view(1, p0_g + 1, num_kv, head_dim),
+                                position_offset=0,
+                            )
+                            cv_g = cv_flat.view(1, p0_g + 1, num_kv, head_dim)
+                            layer_type = d_cfg.layer_types[b_idx] if b_idx < len(getattr(d_cfg, "layer_types", ())) else "full_attention"
+                            is_causal = (
+                                bool(getattr(d_cfg, "is_causal", True))
+                                if layer_type == "sliding_attention"
+                                else bool(getattr(d_cfg, "is_causal", False) or False)
+                            )
+                            xg_cur = _dflash2_block_autograd_forward(
                                 blk,
-                                x_prop[:, p0:p1, :],
-                                ck_slice,
-                                cv_slice,
-                                position_offset=p0,
+                                xg_cur,
+                                ck_g,
+                                cv_g,
+                                autograd_weights,
+                                captured_q_refs,
+                                position_offset=p0_g,
                                 is_causal=is_causal,
                             )
-                        )
-                    x_prop = torch.cat(out_chunks, dim=1)
 
-            # Optional exact output-Fisher hout_diag capture on one representative chunk per row.
-            if compute_hout and head_d is not None and blocks:
-                captured_out_refs.clear()
-                c_end = min(b_len, stride)
-                with torch.enable_grad():
-                    x_g = q_in[:, :c_end, :].detach().requires_grad_(True)
-                    norm_hg = (
-                        input_layer.norm.forward(
-                            input_layer.proj.forward(ctx_h[:, :c_end, :], {}, out_dtype=torch.half),
-                            {},
-                            out_dtype=torch.half,
-                        )
-                        if input_layer is not None
-                        else ctx_h[:, :c_end, :]
-                    )
-                    xg_cur = x_g
-                    for blk in blocks:
-                        attn = blk.attn
-                        num_kv = int(getattr(attn, "num_kv_heads", getattr(attn, "num_q_heads", 1)))
-                        head_dim = int(getattr(attn, "head_dim", norm_hg.shape[-1] // max(1, num_kv)))
-                        ck = attn.k_proj.forward(norm_hg, {}).view(norm_hg.shape[0], norm_hg.shape[1], num_kv, head_dim)
-                        cv = attn.v_proj.forward(norm_hg, {}).view(norm_hg.shape[0], norm_hg.shape[1], num_kv, head_dim)
-                        xg_cur = _dflash2_block_attention_forward(
-                            blk,
-                            xg_cur,
-                            ck,
-                            cv,
-                            position_offset=0,
-                            is_causal=True,
-                        )
-                    h_post = _apply_rms_weight(xg_cur, final_norm)
-                    logits_g = F.linear(h_post.to(head_d.dtype), head_d).float()
-                    with torch.no_grad():
-                        top_vals, top_idx = torch.topk(logits_g.detach(), k=min(int(top_k), head_d.shape[0]), dim=-1)
-                        p_ref = torch.softmax(top_vals, dim=-1)
-                    log_p_k = torch.log_softmax(logits_g.gather(-1, top_idx), dim=-1)
-                    loss_kl = -(p_ref * log_p_k).sum(dim=-1).mean()
-                    if sel_proj_w is not None and float(selector_eta) > 0.0:
-                        sel_g = F.linear(h_post, sel_proj_w)
-                        loss_total = loss_kl + float(selector_eta) * 0.5 * sel_g.square().mean()
-                    else:
-                        loss_total = loss_kl
-                    diags = compute_draft_hout_diag_from_grads(captured_out_refs, loss_total)
-                    for dk, dv in diags.items():
-                        if dk not in hout_acc:
-                            hout_acc[dk] = dv.clone()
-                            hout_counts[dk] = 1
+                        # Match dflash2.py:340: score ONLY predicted positions 1..block_size-1 (never row 0 anchor).
+                        h_post_pred = _apply_rms_weight(xg_cur[:, 1:, :], final_norm)
+                        logits_g = F.linear(h_post_pred.to(head_d.dtype), head_d).float() * out_mult
+                        if softcap > 0.0:
+                            logits_g = torch.tanh(logits_g / softcap) * softcap
+                        with torch.no_grad():
+                            top_vals, top_idx = torch.topk(logits_g.detach(), k=min(int(top_k), head_d.shape[0]), dim=-1)
+                            p_ref = torch.softmax(top_vals, dim=-1)
+                        log_p_k = torch.log_softmax(logits_g.gather(-1, top_idx), dim=-1)
+                        loss_kl = -(p_ref * log_p_k).sum(dim=-1).mean()
+                        if sel_proj_w is not None and float(selector_eta) > 0.0:
+                            sel_g = F.linear(h_post_pred, sel_proj_w)
+                            loss_total = loss_kl + float(selector_eta) * 0.5 * sel_g.square().mean()
                         else:
-                            hout_acc[dk].add_(dv)
-                            hout_counts[dk] += 1
-                    captured_out_refs.clear()
+                            loss_total = loss_kl
+
+                        merged_refs = dict(captured_q_refs)
+                        merged_refs.update(captured_ctx_refs)
+                        diags = compute_draft_hout_diag_from_grads(merged_refs, loss_total)
+                        for dk, dv in diags.items():
+                            if not torch.isfinite(dv).all():
+                                continue
+                            if dk not in hout_acc:
+                                hout_acc[dk] = dv.clone()
+                                hout_counts[dk] = 1
+                            else:
+                                hout_acc[dk].add_(dv)
+                                hout_counts[dk] += 1
+                        captured_q_refs.clear()
+                        captured_ctx_refs.clear()
+
             if (row_idx + 1) % 32 == 0 or (row_idx + 1) == n_total_rows:
                 print(
                     f"[pack-llama] draft hess capture: {row_idx + 1}/{n_total_rows} rows",
@@ -1095,6 +1435,7 @@ def capture_draft_hessians_prefill(
         for k_name in list(cpu_bufs):
             _flush_cpu_buf(k_name)
     finally:
+        autograd_weights.clear()
         for k, fn in orig_fwds.items():
             linears[k].forward = fn
         d_model.unload()
@@ -1104,32 +1445,39 @@ def capture_draft_hessians_prefill(
             torch.cuda.empty_cache()
 
     meta: dict[str, Any] = {}
-    for k, mat in sorted(h_acc.items()):
-        n_tok = t_counts[k]
-        w_tot = w_counts[k]
-        if n_tok <= 0 or w_tot <= 0.0:
+    all_keys = sorted(set(h_acc.keys()) | set(hout_acc.keys()))
+    for k in all_keys:
+        n_tok = t_counts.get(k, 0)
+        w_tot = w_counts.get(k, 0.0)
+        has_hin = k in h_acc and n_tok > 0 and w_tot > 0.0
+        has_hout = k in hout_acc and hout_counts.get(k, 0) > 0
+        if not has_hin and not has_hout:
             continue
-        m_mean = (mat / float(w_tot)).cpu()
-        shrunk, s_info = shrink_hessian_toward_diag(
-            m_mean,
-            n_tok,
-            min_full_rank_ratio=min_full_rank_ratio,
-            method=shrink_method,
-        )
-        payload: dict[str, torch.Tensor] = {"hin": pack_upper_tri(shrunk)}
-        has_hout = False
-        if k in hout_acc and hout_counts.get(k, 0) > 0:
+        payload: dict[str, torch.Tensor] = {}
+        entry: dict[str, Any] = {"has_hout_diag": has_hout}
+        if has_hin:
+            m_mean = (h_acc[k] / float(w_tot)).cpu()
+            shrunk, s_info = shrink_hessian_toward_diag(
+                m_mean,
+                n_tok,
+                min_full_rank_ratio=min_full_rank_ratio,
+                method=shrink_method,
+            )
+            payload["hin"] = pack_upper_tri(shrunk)
+            entry.update(
+                {
+                    "n_tokens": n_tok,
+                    "weighted_tokens": round(float(w_tot), 2),
+                    "dim": int(shrunk.shape[0]),
+                    **s_info,
+                }
+            )
+            del m_mean, shrunk
+        if has_hout:
             payload["hout_diag"] = (hout_acc[k] / float(hout_counts[k])).contiguous().cpu()
-            has_hout = True
         save_file(payload, str(h_root / f"{k}.safetensors"))
-        meta[k] = {
-            "n_tokens": n_tok,
-            "weighted_tokens": round(float(w_tot), 2),
-            "dim": int(shrunk.shape[0]),
-            "has_hout_diag": has_hout,
-            **s_info,
-        }
-        del m_mean, shrunk, payload
+        meta[k] = entry
+        del payload
 
     meta["_summary"] = {
         "tap_shift": resolved_shift,
@@ -1137,6 +1485,7 @@ def capture_draft_hessians_prefill(
         "shrink_method": shrink_method,
         "skip_fc_hin": bool(skip_fc_hin),
         "compute_hout": bool(compute_hout),
+        "hout_tensors": sum(1 for k, v in meta.items() if not k.startswith("_") and isinstance(v, dict) and v.get("has_hout_diag")),
         "recommended_hreg": recommend_hreg(meta),
         "num_tensors": len([k for k in meta if not k.startswith("_")]),
     }
@@ -1608,41 +1957,70 @@ def run_draft_weighted_ridge_polish(
         q_cfg = Config.from_directory(str(out_dir))
         norm_eps = float(getattr(r_cfg, "rms_norm_eps", 1e-6))
 
-        def _extract_lin_w(lin_mod: Any, *, dtype: torch.dtype = torch.float32, device_out: Any = "cpu") -> torch.Tensor | None:
-            inner = getattr(lin_mod, "inner", None)
-            if inner is not None and hasattr(inner, "get_weight_tensor"):
-                w = inner.get_weight_tensor()
-                if torch.is_tensor(w):
-                    in_f = getattr(lin_mod, "in_features", None)
-                    out_f = getattr(lin_mod, "out_features", None)
-                    if in_f is not None and out_f is not None and tuple(w.shape) == (int(in_f), int(out_f)):
-                        w = w.T
-                    return w.detach().to(device=device_out, dtype=dtype).contiguous()
-            if hasattr(lin_mod, "weight") and torch.is_tensor(lin_mod.weight):
-                return lin_mod.weight.detach().to(device=device_out, dtype=dtype).contiguous()
-            if hasattr(lin_mod, "get_tensors"):
-                for tk, tv in lin_mod.get_tensors().items():
-                    if (tk.endswith(".weight") or tk == "weight") and torch.is_tensor(tv):
-                        return tv.detach().to(device=device_out, dtype=dtype).contiguous()
-            return None
-
-        # Load shared target lm_head weight on CPU first (moved once to dev after capture).
+        # Load shared target lm_head weight + exact token/mask embeddings on CPU first.
         lm_head_w: torch.Tensor | None = None
+        target_embeds_by_row: list[torch.Tensor] = []
+        mask_embed_cpu: torch.Tensor | None = None
+        mask_token_id = int(getattr(r_cfg, "mask_token_id", 0))
         t_src = Path(target_cache.target_source)
         if t_src.is_dir():
             t_cfg = Config.from_directory(str(t_src))
             t_model = Model.from_config(t_cfg)
+            embed_modules = 1
+            if len(getattr(t_model, "modules", ())) > 1 and str(getattr(t_model.modules[1], "key", "")).endswith("embed_norm"):
+                embed_modules = 2
+            loaded_mods: list[Any] = []
             try:
                 if getattr(t_model, "logit_layer_idx", None) is not None:
                     lm_mod = t_model.modules[t_model.logit_layer_idx]
                     lm_mod.load(device=dev)
-                    lm_head_w = _extract_lin_w(lm_mod, dtype=torch.float32, device_out="cpu")
+                    loaded_mods.append(lm_mod)
+                    lm_head_w = _extract_linear_weight_oi(lm_mod, dtype=torch.float32, device_out="cpu")
                     if hasattr(lm_mod, "unload"):
                         lm_mod.unload()
+                        loaded_mods.remove(lm_mod)
+
+                e_mods = list(t_model.modules[:embed_modules])
+                for e_mod in e_mods:
+                    e_mod.load(device=torch.device("cpu"))
+                    loaded_mods.append(e_mod)
+                with torch.no_grad():
+                    m_ids = torch.tensor([[mask_token_id]], dtype=torch.long, device="cpu")
+                    m_x: Any = m_ids
+                    m_params: dict[str, Any] = {"input_ids": m_ids}
+                    for e_mod in e_mods:
+                        m_x = e_mod.prepare_for_device(m_x, m_params)
+                        m_x = e_mod.forward(m_x, m_params)
+                    if torch.is_tensor(m_x):
+                        mask_embed_cpu = m_x.detach().to(torch.float16).cpu()
+
+                    tok_budget = int(max_polish_tokens)
+                    seen_e = 0
+                    for r_i in range(int(aux_h.shape[0])):
+                        if seen_e >= tok_budget:
+                            break
+                        seq_len = int(aux_h.shape[1])
+                        take = min(seq_len, tok_budget - seen_e)
+                        ids_r = inp_ids[r_i : r_i + 1, :take].to(dtype=torch.long, device="cpu")
+                        e_x: Any = ids_r
+                        e_params: dict[str, Any] = {"input_ids": ids_r}
+                        for e_mod in e_mods:
+                            e_x = e_mod.prepare_for_device(e_x, e_params)
+                            e_x = e_mod.forward(e_x, e_params)
+                        if not torch.is_tensor(e_x):
+                            raise RuntimeError("target embedding module returned non-tensor")
+                        target_embeds_by_row.append(e_x.detach().to(torch.float16).cpu())
+                        seen_e += take
             finally:
+                for mod in reversed(loaded_mods):
+                    if hasattr(mod, "unload"):
+                        mod.unload()
                 del t_model
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
+
+            if mask_embed_cpu is None or not target_embeds_by_row:
+                raise RuntimeError("failed to extract target token/mask embeddings for draft polish")
 
         def _collect_linears(model: Any) -> dict[str, Any]:
             found: dict[str, Any] = {}
@@ -1656,6 +2034,8 @@ def run_draft_weighted_ridge_polish(
                 stk.extend(getattr(mod, "modules", []))
             return found
 
+        capture_phase: list[str] = ["idle"]
+
         def _install_cap(
             lin_map: dict[str, Any],
             keys: list[str],
@@ -1665,21 +2045,44 @@ def run_draft_weighted_ridge_polish(
             for mk in keys:
                 lin = lin_map[mk]
                 saved[mk] = lin.forward
+                is_kv = mk.endswith((".k_proj", ".v_proj"))
+                is_resid = mk.endswith((".o_proj", ".down_proj"))
 
-                def _make(orig: Any, key_name: str) -> Any:
+                def _make(orig: Any, key_name: str, kv_flag: bool, resid_flag: bool) -> Any:
                     def _wrapped(x_in: Any, params_in: Any = None, **kw: Any) -> Any:
                         y = orig(x_in, **kw) if params_in is None else orig(x_in, params_in, **kw)
+                        phase = capture_phase[0]
                         if torch.is_tensor(y) and y.ndim >= 2:
-                            sink[key_name].append(y.detach().reshape(-1, y.shape[-1]).float().cpu())
+                            if phase == "context" and kv_flag:
+                                sink[key_name].append(y.detach().reshape(-1, y.shape[-1]).float().cpu())
+                            elif phase == "block" and resid_flag:
+                                # Slice to predicted positions 1..block_len-1 (matching dflash2.py:340).
+                                if y.ndim >= 3 and y.shape[1] > 1:
+                                    sink[key_name].append(y[:, 1:, :].detach().reshape(-1, y.shape[-1]).float().cpu())
+                                elif y.ndim == 2 and y.shape[0] > 1:
+                                    sink[key_name].append(y[1:, :].detach().float().cpu())
                         return y
 
                     return _wrapped
 
-                lin.forward = _make(saved[mk], mk)
+                lin.forward = _make(saved[mk], mk, is_kv, is_resid)
 
-        def _run_model_capture(mdl: Any, cfg_obj: Any) -> None:
+        row_stride_w = int(aux_h.shape[1]) if aux_h.ndim >= 2 else 0
+        ctx_weight_indices: list[int] = []
+        pred_weight_indices: list[int] = []
+
+        def _run_model_capture(mdl: Any, cfg_obj: Any, *, record_indices: bool = False) -> None:
             blocks = [m for m in getattr(mdl, "modules", []) if hasattr(m, "attn") and hasattr(m, "mlp")]
             inp_layer = getattr(mdl, "input_layer", None)
+            emb_scale = float(getattr(inp_layer, "input_embedding_scale", 1.0)) if inp_layer is not None else 1.0
+            learned_mask = getattr(inp_layer, "mask_embedding", None) if inp_layer is not None else None
+            if torch.is_tensor(learned_mask):
+                mask_vec = learned_mask.detach().to(device=dev, dtype=torch.float32).reshape(1, 1, -1)
+            elif mask_embed_cpu is not None:
+                mask_vec = mask_embed_cpu.to(device=dev, dtype=torch.float32).reshape(1, 1, -1) * emb_scale
+            else:
+                mask_vec = None
+
             tok_budget = int(max_polish_tokens)
             seen = 0
             stride = max(1, int(getattr(cfg_obj, "block_size", 16)))
@@ -1696,17 +2099,15 @@ def run_draft_weighted_ridge_polish(
                         norm_h = inp_layer.norm.forward(proj_h, {}, out_dtype=torch.half)
                     else:
                         norm_h = ctx_h
-                    # Deterministic zero-shot token probe from cached input_ids embedding if available.
-                    emb_mod = None
-                    if hasattr(inp_layer, "attached_model") and inp_layer.attached_model is not None:
-                        att = inp_layer.attached_model()
-                        if att is not None and getattr(att, "modules", None):
-                            emb_mod = att.modules[0]
-                    if emb_mod is not None:
-                        q_in = emb_mod.forward(inp_ids[r_i : r_i + 1, :take].cpu(), {}).to(device=dev, dtype=torch.float32)
+
+                    if r_i < len(target_embeds_by_row):
+                        q_in = target_embeds_by_row[r_i][:, :take, :].to(device=dev, dtype=torch.float32) * emb_scale
                     else:
                         q_in = norm_h.float()
+                    row_mask_vec = mask_vec if mask_vec is not None else q_in[:, :1, :]
 
+                    # Context K/V pass with exact k_norm + RoPE at position 0 (dflash.py:195-206).
+                    capture_phase[0] = "context"
                     ctx_k_list: list[torch.Tensor] = []
                     ctx_v_list: list[torch.Tensor] = []
                     for blk in blocks:
@@ -1715,18 +2116,42 @@ def run_draft_weighted_ridge_polish(
                         hd = int(getattr(attn, "head_dim", norm_h.shape[-1] // max(1, nkv)))
                         ck = attn.k_proj.forward(norm_h, {}).view(1, take, nkv, hd)
                         cv = attn.v_proj.forward(norm_h, {}).view(1, take, nkv, hd)
+                        ck = _apply_k_rope_ctx(attn, ck, position_offset=0).to(cv.dtype)
                         ctx_k_list.append(ck)
                         ctx_v_list.append(cv)
+                    if record_indices:
+                        base_off = r_i * row_stride_w
+                        ctx_weight_indices.extend(range(base_off, base_off + take))
 
-                    xp = q_in
-                    for b_idx, blk in enumerate(blocks):
-                        chunks: list[torch.Tensor] = []
-                        for p0 in range(0, take, stride):
-                            p1 = min(p0 + stride, take)
-                            cks = ctx_k_list[b_idx][:, :p0, :, :] if p0 > 0 else None
-                            cvs = ctx_v_list[b_idx][:, :p0, :, :] if p0 > 0 else None
-                            chunks.append(_dflash2_block_attention_forward(blk, xp[:, p0:p1, :], cks, cvs, position_offset=p0, is_causal=True))
-                        xp = torch.cat(chunks, dim=1)
+                    # Independent masked-block forward [anchor_p0, mask x (block_size-1)] across all layers.
+                    capture_phase[0] = "block"
+                    for p0 in range(0, take, stride):
+                        p1 = min(p0 + stride, take)
+                        blk_len = p1 - p0
+                        if blk_len <= 1:
+                            continue
+                        x_blk = _build_masked_draft_block(q_in[:, p0 : p0 + 1, :], row_mask_vec, blk_len)
+                        for b_idx, blk in enumerate(blocks):
+                            layer_type = cfg_obj.layer_types[b_idx] if b_idx < len(getattr(cfg_obj, "layer_types", ())) else "full_attention"
+                            is_causal = (
+                                bool(getattr(cfg_obj, "is_causal", True))
+                                if layer_type == "sliding_attention"
+                                else bool(getattr(cfg_obj, "is_causal", False) or False)
+                            )
+                            cks = ctx_k_list[b_idx][:, : p0 + 1, :, :]
+                            cvs = ctx_v_list[b_idx][:, : p0 + 1, :, :]
+                            x_blk = _dflash2_block_attention_forward(
+                                blk,
+                                x_blk,
+                                cks,
+                                cvs,
+                                position_offset=p0,
+                                is_causal=is_causal,
+                            )
+                        if record_indices:
+                            base_off = r_i * row_stride_w
+                            pred_weight_indices.extend(range(base_off + p0 + 1, base_off + p1))
+                    capture_phase[0] = "idle"
                     seen += take
 
         # Pass 1 (ref only): load -> capture -> unload to cut peak VRAM ~40%.
@@ -1743,7 +2168,7 @@ def run_draft_weighted_ridge_polish(
         try:
             sel_mod = getattr(r_model, "selector", None)
             if sel_mod is not None and hasattr(sel_mod, "hidden_proj"):
-                sel_proj_w = _extract_lin_w(sel_mod.hidden_proj, dtype=torch.float32, device_out="cpu")
+                sel_proj_w = _extract_linear_weight_oi(sel_mod.hidden_proj, dtype=torch.float32, device_out="cpu")
             final_norm = next(
                 (m for m in reversed(getattr(r_model, "modules", [])) if getattr(m, "key", "") == "norm"),
                 None,
@@ -1753,8 +2178,9 @@ def run_draft_weighted_ridge_polish(
                 if torch.is_tensor(fw):
                     final_norm_w = fw.detach().to(torch.float32).cpu()
             _install_cap(r_linears, r_keys, r_outs, r_saved)
-            _run_model_capture(r_model, r_cfg)
+            _run_model_capture(r_model, r_cfg, record_indices=True)
         finally:
+            capture_phase[0] = "idle"
             for mk, fn in r_saved.items():
                 r_linears[mk].forward = fn
             r_model.unload()
@@ -1774,8 +2200,9 @@ def run_draft_weighted_ridge_polish(
         q_saved: dict[str, Any] = {}
         try:
             _install_cap(q_linears, mod_keys, q_outs, q_saved)
-            _run_model_capture(q_model, q_cfg)
+            _run_model_capture(q_model, q_cfg, record_indices=False)
         finally:
+            capture_phase[0] = "idle"
             for mk, fn in q_saved.items():
                 q_linears[mk].forward = fn
             q_model.unload()
@@ -1796,6 +2223,12 @@ def run_draft_weighted_ridge_polish(
         out_mult = float(getattr(r_cfg, "output_multiplier", 1.0))
         softcap = float(getattr(r_cfg, "final_logit_softcapping", 0.0))
 
+        n_w = int(weights.numel())
+        ctx_w_idx = torch.tensor([i for i in ctx_weight_indices if i < n_w], dtype=torch.long) if ctx_weight_indices else None
+        pred_w_idx = torch.tensor([i for i in pred_weight_indices if i < n_w], dtype=torch.long) if pred_weight_indices else None
+        ctx_weights = weights[ctx_w_idx] if (ctx_w_idx is not None and ctx_w_idx.numel() > 0) else weights
+        pred_weights = weights[pred_w_idx] if (pred_w_idx is not None and pred_w_idx.numel() > 0) else weights
+
         # Precompute shard updates grouped by shard file (single fsync per shard).
         updates_by_shard: dict[Path, dict[str, torch.Tensor]] = {}
         accepted_keys: list[str] = []
@@ -1810,12 +2243,13 @@ def run_draft_weighted_ridge_polish(
                     continue
                 hr = torch.cat(r_outs[mk], dim=0)
                 hq = torch.cat(q_outs[mk], dim=0)
-                n_min = min(int(hr.shape[0]), int(hq.shape[0]), int(weights.numel()))
+                mk_w = ctx_weights if mk.endswith((".k_proj", ".v_proj")) else pred_weights
+                n_min = min(int(hr.shape[0]), int(hq.shape[0]), int(mk_w.numel()))
                 if n_min < 8:
                     continue
                 hr_d = hr[:n_min].to(device=dev, dtype=torch.float32)
                 hq_d = hq[:n_min].to(device=dev, dtype=torch.float32)
-                wt_d = weights[:n_min].to(device=dev, dtype=torch.float32)
+                wt_d = mk_w[:n_min].to(device=dev, dtype=torch.float32)
                 checked += 1
 
                 shard_p = svh_map[svh_key]
@@ -1893,6 +2327,7 @@ def run_draft_weighted_ridge_polish(
             "target_weights_mean": float(weights.mean().item()),
             "target_weights_ess": w_diag["effective_sample_size"],
             "suh_untouched_invariant": True,
+            "mask_block_polish": True,
         }
     except Exception as exc:
         return {

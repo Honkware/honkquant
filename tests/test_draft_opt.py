@@ -514,3 +514,139 @@ def test_zero_loss_speed_ram_optimizations_parity() -> None:
     z_max, z_min = _estimate_spectral_bounds(torch.zeros((300, 300)), exact_max_dim=256)
     assert z_max == 0.0 and z_min == 0.0
 
+
+def test_masked_block_rope_and_differentiable_hout_diag() -> None:
+    from types import SimpleNamespace
+
+    import torch.nn.functional as F
+
+    from pack_llama.draft import (
+        _apply_k_rope_ctx,
+        _apply_rms_weight,
+        _apply_rope_torch,
+        _build_masked_draft_block,
+        _dflash2_block_autograd_forward,
+    )
+
+    torch.manual_seed(31)
+    bsz, hidden, block_size = 1, 32, 16
+    anchor = torch.randn((bsz, 1, hidden))
+    mask = torch.randn((1, 1, hidden)) * 3.0
+    blk = _build_masked_draft_block(anchor, mask, block_size)
+    assert blk.shape == (bsz, block_size, hidden)
+    assert torch.equal(blk[:, 0:1, :], anchor)
+    for j in range(1, block_size):
+        assert torch.equal(blk[:, j : j + 1, :], mask)
+    assert torch.equal(_build_masked_draft_block(anchor, mask, 1), anchor)
+
+    # Pure-PyTorch NeoX RoPE preserves norm and carries gradients cleanly.
+    rope = SimpleNamespace(
+        inv_freq=1.0 / (10000.0 ** (torch.arange(0, 16, 2).float() / 16.0)),
+        attn_factor=1.0,
+        rope_settings=SimpleNamespace(rope_style=2),
+    )
+    q = torch.randn((1, 4, 2, 16), requires_grad=True)
+    k = torch.randn((1, 4, 1, 16), requires_grad=True)
+    qr, kr = _apply_rope_torch(q, k, rope, position_offset=5)
+    assert qr is not None and kr is not None
+    assert torch.allclose(qr.norm(dim=-1), q.norm(dim=-1), atol=1e-5)
+    assert qr.requires_grad and kr.requires_grad
+
+    # Differentiable DFlash2Block forward produces strictly positive finite hout_diag on positions 1:.
+    inter = 64
+    num_q, num_kv, head_dim = 2, 1, 16
+    k_sz, g_sz = 2, 8
+    groups = hidden // g_sz
+
+    def _lin_stub(key: str, out_f: int, in_f: int) -> SimpleNamespace:
+        return SimpleNamespace(key=key, out_features=out_f, in_features=in_f)
+
+    def _conv_stub(key: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            proj=_lin_stub(f"{key}.kernel_projection", 2 * k_sz * groups, hidden),
+            kernel_size=k_sz,
+            group_size=g_sz,
+            groups=groups,
+            base_kernel=torch.randn((2, k_sz, hidden)) * 0.1,
+        )
+
+    def _norm_stub() -> SimpleNamespace:
+        return SimpleNamespace(weight=torch.ones((hidden,)), rms_norm_eps=1e-6)
+
+    fake_blk = SimpleNamespace(
+        attn_norm=_norm_stub(),
+        mlp_norm=_norm_stub(),
+        attn_conv=_conv_stub("layers.0.attention_conv"),
+        mlp_conv=_conv_stub("layers.0.mlp_conv"),
+        attn=SimpleNamespace(
+            num_q_heads=num_q,
+            num_kv_heads=num_kv,
+            head_dim=head_dim,
+            norm_eps=1e-6,
+            rope=rope,
+            q_norm=SimpleNamespace(weight=torch.ones((head_dim,)), rms_norm_eps=1e-6),
+            k_norm=SimpleNamespace(weight=torch.ones((head_dim,)), rms_norm_eps=1e-6),
+            q_proj=_lin_stub("layers.0.self_attn.q_proj", num_q * head_dim, hidden),
+            k_proj=_lin_stub("layers.0.self_attn.k_proj", num_kv * head_dim, hidden),
+            v_proj=_lin_stub("layers.0.self_attn.v_proj", num_kv * head_dim, hidden),
+            o_proj=_lin_stub("layers.0.self_attn.o_proj", hidden, num_q * head_dim),
+        ),
+        mlp=SimpleNamespace(
+            gate_proj=_lin_stub("layers.0.mlp.gate_proj", inter, hidden),
+            up_proj=_lin_stub("layers.0.mlp.up_proj", inter, hidden),
+            down_proj=_lin_stub("layers.0.mlp.down_proj", hidden, inter),
+        ),
+    )
+
+    weights_oi = {
+        "layers.0.attention_conv.kernel_projection": torch.randn((2 * k_sz * groups, hidden)) * 0.05,
+        "layers.0.mlp_conv.kernel_projection": torch.randn((2 * k_sz * groups, hidden)) * 0.05,
+        "layers.0.self_attn.q_proj": torch.randn((num_q * head_dim, hidden)) * 0.05,
+        "layers.0.self_attn.k_proj": torch.randn((num_kv * head_dim, hidden)) * 0.05,
+        "layers.0.self_attn.v_proj": torch.randn((num_kv * head_dim, hidden)) * 0.05,
+        "layers.0.self_attn.o_proj": torch.randn((hidden, num_q * head_dim)) * 0.05,
+        "layers.0.mlp.gate_proj": torch.randn((inter, hidden)) * 0.05,
+        "layers.0.mlp.up_proj": torch.randn((inter, hidden)) * 0.05,
+        "layers.0.mlp.down_proj": torch.randn((hidden, inter)) * 0.05,
+    }
+    ctx_in = torch.randn((1, 5, hidden), requires_grad=True)
+    ctx_k_flat = F.linear(ctx_in, weights_oi["layers.0.self_attn.k_proj"])
+    ctx_v_flat = F.linear(ctx_in, weights_oi["layers.0.self_attn.v_proj"])
+    ctx_k_raw = ctx_k_flat.view(1, 5, num_kv, head_dim)
+    ctx_v_raw = ctx_v_flat.view(1, 5, num_kv, head_dim)
+    ctx_k = _apply_k_rope_ctx(fake_blk.attn, ctx_k_raw, position_offset=0)
+
+    captured_q: dict[str, torch.Tensor] = {}
+    x_blk = blk[:, :6, :].detach().requires_grad_(True)
+    y_blk = _dflash2_block_autograd_forward(
+        fake_blk,
+        x_blk,
+        ctx_k,
+        ctx_v_raw,
+        weights_oi,
+        captured_q,
+        position_offset=4,
+        is_causal=True,
+    )
+    h_pred = _apply_rms_weight(y_blk[:, 1:, :], _norm_stub())
+    lm_head = torch.randn((48, hidden))
+    sel_w = torch.randn((12, hidden))
+    logits = F.linear(h_pred, lm_head)
+    with torch.no_grad():
+        top_v, top_i = torch.topk(logits.detach(), k=8, dim=-1)
+        p_ref = torch.softmax(top_v, dim=-1)
+    loss = -(p_ref * torch.log_softmax(logits.gather(-1, top_i), dim=-1)).sum(dim=-1).mean()
+    loss = loss + 0.25 * 0.5 * F.linear(h_pred, sel_w).square().mean()
+
+    merged = dict(captured_q)
+    merged["layers.0.self_attn.k_proj"] = ctx_k_flat
+    merged["layers.0.self_attn.v_proj"] = ctx_v_flat
+    diags = compute_draft_hout_diag_from_grads(merged, loss)
+    expected_keys = set(weights_oi.keys())
+    assert set(diags.keys()) == expected_keys
+    for k_name, vec in diags.items():
+        assert vec.ndim == 1 and vec.shape[0] == weights_oi[k_name].shape[0]
+        assert torch.isfinite(vec).all()
+        assert float(vec.sum().item()) > 0.0
+
+
