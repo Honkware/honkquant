@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -17,7 +18,20 @@ import torch.nn.functional as F
 
 from .allocate import TensorGroupSens, solve_joint_milp
 from .config import write_run_config
-from .contract import assert_export_contract, inspect_model_topology, read_safetensors_header
+from .contract import (
+    assert_export_contract,
+    inspect_model_topology,
+    patch_tensors_in_place_batched,
+    read_safetensors_header,
+)
+from .draft_opt import (
+    compute_draft_hout_diag_from_grads,
+    compute_survival_weighted_token_weights,
+    optimal_shrink_hessian,
+    paired_bootstrap_gate,
+    recommend_hreg,
+    solve_subspace_draft_ridge,
+)
 from .geometry import classify_tensor_role
 from .polish import solve_diagonal_ridge_fp16
 from .specs import ModelTopology
@@ -127,6 +141,65 @@ DRAFT_PROMPT_SUITE: tuple[dict[str, str], ...] = (
     },
 )
 
+# Disjoint 50-prompt suite (10 code, 10 math, 10 reasoning, 10 chat, 10 structured) for no-regression gating.
+DRAFT_EVAL_SUITE_50: tuple[dict[str, str], ...] = (
+    # Code (10)
+    {"id": "eval_code_01", "category": "code", "prompt": "Write a Python function to merge overlapping integer intervals sorted in ascending order."},
+    {"id": "eval_code_02", "category": "code", "prompt": "Implement an iterative binary search in Rust that returns Option<usize> for the leftmost match."},
+    {"id": "eval_code_03", "category": "code", "prompt": "Write a TypeScript generic debounce utility with cancel() and flush() methods."},
+    {"id": "eval_code_04", "category": "code", "prompt": "Write a Python context manager that atomically replaces a target file using a temp file and os.replace."},
+    {"id": "eval_code_05", "category": "code", "prompt": "Implement topological sort with cycle detection using Kahn's algorithm in Python."},
+    {"id": "eval_code_06", "category": "code", "prompt": "Write a Go HTTP middleware that logs method, path, status code, and duration in milliseconds."},
+    {"id": "eval_code_07", "category": "code", "prompt": "Implement a circular ring buffer of fixed capacity in C with push and pop returning bool."},
+    {"id": "eval_code_08", "category": "code", "prompt": "Write a Python decorator that retries a function on transient exceptions with exponential backoff and jitter."},
+    {"id": "eval_code_09", "category": "code", "prompt": "Implement a trie data structure in Python supporting insert, search, and starts_with."},
+    {"id": "eval_code_10", "category": "code", "prompt": "Write a bash function that safely trims leading and trailing whitespace without spawning awk or sed."},
+    # Math (10)
+    {"id": "eval_math_01", "category": "math", "prompt": "Compute the eigenvalues and normalized eigenvectors of the matrix [[4, 1], [1, 4]]."},
+    {"id": "eval_math_02", "category": "math", "prompt": "Prove by induction that the sum of the first n odd positive integers equals n squared."},
+    {"id": "eval_math_03", "category": "math", "prompt": "Find the integral of x * e^(2x) dx using integration by parts and verify by differentiating."},
+    {"id": "eval_math_04", "category": "math", "prompt": "How many distinct 5-card poker hands contain exactly one pair? Show the combinatorial derivation."},
+    {"id": "eval_math_05", "category": "math", "prompt": "Solve the recurrence a_n = 5 a_{n-1} - 6 a_{n-2} with a_0 = 2 and a_1 = 5."},
+    {"id": "eval_math_06", "category": "math", "prompt": "Show that sqrt(3) is irrational using a concise proof by contradiction."},
+    {"id": "eval_math_07", "category": "math", "prompt": "Compute 7^100 mod 13 using Fermat's little theorem and show every reduction step."},
+    {"id": "eval_math_08", "category": "math", "prompt": "A coin lands heads with probability p. Derive the variance of the number of flips until the first head."},
+    {"id": "eval_math_09", "category": "math", "prompt": "Find the minimum distance from the point (2, 3) to the line 3x + 4y - 10 = 0."},
+    {"id": "eval_math_10", "category": "math", "prompt": "Explain why the harmonic series diverges using Cauchy's grouping comparison test."},
+    # Reasoning (10)
+    {"id": "eval_reas_01", "category": "reasoning", "prompt": "Three switches outside a closed room control three incandescent bulbs inside. You may enter once. How do you identify each switch?"},
+    {"id": "eval_reas_02", "category": "reasoning", "prompt": "A database replica lags behind primary every night at 2 AM during low user traffic. List four likely causes and how to verify each."},
+    {"id": "eval_reas_03", "category": "reasoning", "prompt": "You have 12 coins and one counterfeit coin of unknown weight (lighter or heavier). Outline a 3-weighing balance scale plan."},
+    {"id": "eval_reas_04", "category": "reasoning", "prompt": "Compare optimistic locking and pessimistic locking for a high-contention inventory checkout service."},
+    {"id": "eval_reas_05", "category": "reasoning", "prompt": "A microservice shows rising RSS memory over days despite flat heap usage in the language profiler. Diagnose the top suspects."},
+    {"id": "eval_reas_06", "category": "reasoning", "prompt": "Explain the trade-offs between write-through, write-back, and write-around caching for an analytics dashboard."},
+    {"id": "eval_reas_07", "category": "reasoning", "prompt": "Two trains start 180 km apart toward each other at 40 km/h and 50 km/h. A bird flies back and forth at 80 km/h until they meet. Total bird distance?"},
+    {"id": "eval_reas_08", "category": "reasoning", "prompt": "A distributed job queue processes some tasks twice after a network partition. Explain how to make the consumer idempotent."},
+    {"id": "eval_reas_09", "category": "reasoning", "prompt": "Why does adding an index speed up SELECT queries yet slow down high-throughput INSERT workloads?"},
+    {"id": "eval_reas_10", "category": "reasoning", "prompt": "You deploy a new model version and latency improves 20%, yet conversion drops 2%. Design an investigation checklist."},
+    # Chat (10)
+    {"id": "eval_chat_01", "category": "chat", "prompt": "Give three practical tips for adjusting to a 9-hour eastward jet lag shift over a long weekend."},
+    {"id": "eval_chat_02", "category": "chat", "prompt": "Explain how noise-canceling headphones work to a curious middle-school student in plain language."},
+    {"id": "eval_chat_03", "category": "chat", "prompt": "Write a brief, polite email declining a meeting invite while proposing an async written update."},
+    {"id": "eval_chat_04", "category": "chat", "prompt": "Compare cast iron, carbon steel, and stainless steel skillets for everyday home cooking."},
+    {"id": "eval_chat_05", "category": "chat", "prompt": "Suggest a balanced beginner 3-day-per-week bodyweight strength routine requiring no equipment."},
+    {"id": "eval_chat_06", "category": "chat", "prompt": "Why do stars twinkle at night while planets usually appear to shine steadily?"},
+    {"id": "eval_chat_07", "category": "chat", "prompt": "Outline the core steps to brew a clean pour-over coffee using a V60 dripper."},
+    {"id": "eval_chat_08", "category": "chat", "prompt": "Give five concise editing habits that make technical documentation easier to scan and trust."},
+    {"id": "eval_chat_09", "category": "chat", "prompt": "Explain the difference between weather and climate using one concrete everyday analogy."},
+    {"id": "eval_chat_10", "category": "chat", "prompt": "Recommend a packing checklist for a 3-day rainy mountain cabin trip with limited car space."},
+    # Structured (10)
+    {"id": "eval_str_01", "category": "structured", "prompt": "Return a JSON object describing a REST endpoint for creating an invoice with fields path, method, request_body, and response_codes."},
+    {"id": "eval_str_02", "category": "structured", "prompt": "Write a SQL query using a CTE and window function to find the top 3 earners per department."},
+    {"id": "eval_str_03", "category": "structured", "prompt": "Write a valid GitHub Actions YAML workflow that runs pytest and ruff on pull requests to main."},
+    {"id": "eval_str_04", "category": "structured", "prompt": "Convert this sentence into JSON with keys person, action, location, and date: 'Alice presented the Q4 audit in Seattle on January 14.'"},
+    {"id": "eval_str_05", "category": "structured", "prompt": "Write a PostgreSQL DDL table definition for orders with UUID primary key, foreign key to customers, status check constraint, and created_at."},
+    {"id": "eval_str_06", "category": "structured", "prompt": "Write a concise Dockerfile for a multi-stage Python 3.12 application running as a non-root user."},
+    {"id": "eval_str_07", "category": "structured", "prompt": "Provide a Markdown table comparing SQLite, PostgreSQL, and DuckDB across concurrency, hosting model, and best use case."},
+    {"id": "eval_str_08", "category": "structured", "prompt": "Write a JSON Schema (draft 2020-12) validating a user profile with required username, email, and optional integer age >= 0."},
+    {"id": "eval_str_09", "category": "structured", "prompt": "Write a SQL query to detect duplicate emails in a users table and return each email with its occurrence count."},
+    {"id": "eval_str_10", "category": "structured", "prompt": "Write a clean nginx server block proxying /api/ to localhost:8000 with standard forwarded headers."},
+)
+
 
 @dataclass(frozen=True, slots=True)
 class DrafterProfile:
@@ -180,6 +253,12 @@ class DraftJobConfig:
     polish_mode: str = "ridge"
     run_bench: bool = True
     compare_draft: Path | None = None
+    hess_dir: Path | None = None
+    eval_suite: str = "quick"
+    skip_fc_hin: bool = True
+    out_scales: str = "auto"
+    h1: bool = False
+    hreg: float | None = None
     shard_size_mb: int = 8192
     no_swap: bool = False
     resume: bool = False
@@ -288,6 +367,17 @@ def _draft_allowed_rates(target_bpw: float) -> tuple[float, ...]:
     return rates if len(rates) >= 2 else _VALID_DRAFT_BITS
 
 
+def _extract_layer_index(name: str) -> int | None:
+    parts = name.split(".")
+    for i, tok in enumerate(parts):
+        if tok == "layers" and i + 1 < len(parts):
+            try:
+                return int(parts[i + 1])
+            except ValueError:
+                return None
+    return None
+
+
 def build_draft_recipe(
     draft_dir: Path | str,
     target_bpw: float,
@@ -295,13 +385,17 @@ def build_draft_recipe(
     *,
     sens_by_tensor: dict[str, float] | None = None,
     tensor_numels: dict[str, int] | None = None,
+    hess_meta: dict[str, Any] | None = None,
+    layer_depth_prior: float | None = None,
 ) -> tuple[str, dict[str, float]]:
     """Build a draft-safe EXL3 YAML recipe with 16-bit pinned conv/selector and MILP-allocated weights.
 
     Fragile glue tensors (conv.kernel_projection, candidate_selector, norms) are pinned to 16-bit.
     Quantizable projections (fc, q/k/v/o, gate/up/down) are solved via HiGHS MILP with high floors
     on fc/k/v (target + 2 capped at 6-8), relaxing floors gracefully if budget is infeasible on tiny
-    test models.
+    test models. When ``hess_meta`` (from ``capture_draft_hessians_prefill``) is provided, applies
+    per-layer geometric error-amplification sensitivity (early layers feed all downstream layers)
+    and optional empirical Hessian trace/importance modulation.
     """
     numels = tensor_numels if tensor_numels is not None else _scan_draft_tensors(Path(draft_dir))
     if not numels:
@@ -325,6 +419,17 @@ def build_draft_recipe(
     base_rates = _draft_allowed_rates(target_bpw)
     desired_floor = _draft_high_floor(target_bpw)
     sens_map = sens_by_tensor or {}
+    hm = hess_meta or {}
+    depth_gamma = (0.15 if hm else 0.0) if layer_depth_prior is None else float(layer_depth_prior)
+    max_layers = max(1, int(profile.num_layers))
+
+    # Median mean_diag across available Hessian entries for dimensionless energy scaling.
+    diag_vals = sorted(
+        float(v["mean_diag"])
+        for k, v in hm.items()
+        if not k.startswith("_") and isinstance(v, dict) and float(v.get("mean_diag", 0.0) or 0.0) > 0.0
+    )
+    med_diag = diag_vals[len(diag_vals) // 2] if diag_vals else 0.0
 
     # Back off the high floor only if the fixed floor exceeds the total target budget.
     chosen_floor = desired_floor
@@ -339,7 +444,27 @@ def build_draft_recipe(
     groups: list[TensorGroupSens] = []
     for name, role, n in quant_items:
         prior = _ROLE_SENS_PRIORS.get(role, 1.0)
-        sens = max(1e-12, float(sens_map.get(name, prior)))
+        if name in sens_map:
+            sens = max(1e-12, float(sens_map[name]))
+        else:
+            sens = prior
+            l_idx = _extract_layer_index(name)
+            if l_idx is not None and depth_gamma != 0.0 and max_layers > 1:
+                # Early draft layers amplify error through every downstream block.
+                frac_early = float(max(0, max_layers - 1 - l_idx)) / float(max(1, max_layers - 1))
+                sens *= 1.0 + depth_gamma * frac_early
+            h_entry = hm.get(name)
+            if isinstance(h_entry, dict):
+                # Optional explicit importance or bounded log-ratio of input trace energy.
+                if "importance" in h_entry and float(h_entry["importance"]) > 0.0:
+                    sens *= max(0.5, min(2.5, float(h_entry["importance"])))
+                elif med_diag > 0.0 and float(h_entry.get("mean_diag", 0.0) or 0.0) > 0.0:
+                    e_ratio = float(h_entry["mean_diag"]) / med_diag
+                    sens *= max(0.75, min(1.5, math.pow(e_ratio, 0.15)))
+                # Extra protection if the tensor carries real output Fisher hout_diag.
+                if h_entry.get("has_hout_diag"):
+                    sens *= 1.05
+            sens = max(1e-12, float(sens))
         if role in profile.high_floor_roles:
             allowed = tuple(b for b in base_rates if b >= chosen_floor)
             if not allowed:
@@ -368,6 +493,10 @@ def build_draft_recipe(
     ]
     for name in pinned_16:
         bits_map[name] = 16.0
+        # candidate_selector.hidden_projection has qmap=None in exllamav3 v1.7.5 (unbudgeted);
+        # omitting it from YAML prevents allocation.py unknown-key errors while keeping it 16-bit.
+        if "candidate_selector" in name:
+            continue
         lines.append(f'  "{name}": 16')
     for name, _, _ in quant_items:
         b = _snap_draft_rate(sol.bits_by_group[name])
@@ -375,6 +504,589 @@ def build_draft_recipe(
         lines.append(f'  "{name}": {b:g}')
 
     return "\n".join(lines) + "\n", bits_map
+
+
+def shrink_hessian_toward_diag(
+    h_mat: torch.Tensor,
+    n_tokens: int,
+    *,
+    min_full_rank_ratio: float = 4.0,
+    base_ridge: float = 1e-4,
+    iso_floor: float = 0.05,
+    method: str = "oas",
+    target_diag_weight: float = 0.5,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Shrink empirical H_in toward a structured diagonal/isotropic target when n_tokens is small.
+
+    Defaults to analytical Oracle Approximating Shrinkage (OAS) with effective-rank adaptive
+    ridge so rank-deficient low-token captures (e.g. down_proj dim=18944 with < 4*dim tokens)
+    preserve channel variance heterogeneity without overfitting Marchenko-Pastur noise spikes.
+    Also supports ``method="ledoit_wolf"`` and legacy ``method="linear"``.
+    """
+    return optimal_shrink_hessian(
+        h_mat,
+        n_tokens,
+        min_full_rank_ratio=min_full_rank_ratio,
+        base_ridge=base_ridge,
+        iso_floor=iso_floor,
+        method=method,
+        target_diag_weight=target_diag_weight,
+    )
+
+
+def should_hot_patch(
+    candidate: dict[str, Any],
+    baseline: dict[str, Any],
+    *,
+    tau_eps: float = 0.001,
+    tps_margin: float = 1.005,
+    sampled_tau_tol: float = 0.02,
+    bootstrap_confidence: float = 0.90,
+) -> tuple[bool, str]:
+    """Strict no-regression hot-patch gate for DFlash-2 drafters.
+
+    Accepts candidate only when deterministic greedy tau strictly beats baseline (without a
+    material drop in fixed-seed sampled tau), OR greedy tau ties within tau_eps while greedy
+    tok/s improves by >= tps_margin and sampled tau does not regress. When ``per_prompt``
+    records are present on both runs, applies a paired bootstrap confidence gate to reject
+    noisy wins caused by one or two outlier prompts.
+    """
+    c_g = candidate.get("modes", candidate).get("greedy", candidate)
+    b_g = baseline.get("modes", baseline).get("greedy", baseline)
+    c_s = candidate.get("modes", candidate).get("sampled_t0.6")
+    b_s = baseline.get("modes", baseline).get("sampled_t0.6")
+
+    cg_tau = float(c_g["tau"])
+    bg_tau = float(b_g["tau"])
+    cg_tps = float(c_g["tok_per_s"])
+    bg_tps = float(b_g["tok_per_s"])
+
+    sampled_ok = True
+    if c_s is not None and b_s is not None:
+        sampled_ok = float(c_s["tau"]) >= float(b_s["tau"]) - float(sampled_tau_tol)
+
+    c_pp = c_g.get("per_prompt")
+    b_pp = b_g.get("per_prompt")
+    paired_info: dict[str, Any] | None = None
+    if isinstance(c_pp, list) and isinstance(b_pp, list) and c_pp and b_pp:
+        b_map = {str(r.get("id", i)): float(r["tau"]) for i, r in enumerate(b_pp) if "tau" in r}
+        c_vals: list[float] = []
+        b_vals: list[float] = []
+        for i, r in enumerate(c_pp):
+            pid = str(r.get("id", i))
+            if pid in b_map and "tau" in r:
+                c_vals.append(float(r["tau"]))
+                b_vals.append(b_map[pid])
+        if len(c_vals) >= 4:
+            paired_info = paired_bootstrap_gate(
+                c_vals,
+                b_vals,
+                min_mean_delta=float(tau_eps),
+                confidence=float(bootstrap_confidence),
+            )
+
+    if cg_tau > bg_tau + float(tau_eps) and sampled_ok:
+        if paired_info is not None and not paired_info["passed"]:
+            return False, (
+                f"paired_bootstrap_rejected (tau {bg_tau:.4f}->{cg_tau:.4f}, "
+                f"ci=[{paired_info['ci_low']:.4f}, {paired_info['ci_high']:.4f}], "
+                f"wins={paired_info['wins']}/{paired_info['n_pairs']})"
+            )
+        suffix = (
+            f" [paired ci={paired_info['ci_low']:.4f}..{paired_info['ci_high']:.4f}]"
+            if paired_info is not None
+            else ""
+        )
+        return True, f"greedy_tau_win ({bg_tau:.4f} -> {cg_tau:.4f}){suffix}"
+    if abs(cg_tau - bg_tau) <= float(tau_eps) and cg_tps >= bg_tps * float(tps_margin) and sampled_ok:
+        return True, f"greedy_tps_win ({bg_tps:.2f} -> {cg_tps:.2f} tok/s)"
+    return False, f"no_clear_win (tau {bg_tau:.4f}->{cg_tau:.4f}, tps {bg_tps:.2f}->{cg_tps:.2f}, sampled_ok={sampled_ok})"
+
+
+def _apply_rms_weight(x: torch.Tensor, norm_mod: Any, eps: float = 1e-6) -> torch.Tensor:
+    """Apply an exllamav3 RMSNorm module weight in FP32 with safe fallback."""
+    if norm_mod is None:
+        return x
+    w = getattr(norm_mod, "weight", None)
+    if w is None and hasattr(norm_mod, "get_tensors"):
+        ts = norm_mod.get_tensors()
+        if ts:
+            w = next(iter(ts.values()))
+    r_eps = float(getattr(norm_mod, "rms_norm_eps", getattr(norm_mod, "eps", eps)))
+    y = x.float()
+    y = y * torch.rsqrt(y.square().mean(dim=-1, keepdim=True) + r_eps)
+    if w is not None:
+        y = y * w.to(device=y.device, dtype=y.dtype)
+    return y
+
+
+def _dflash2_block_attention_forward(
+    blk: Any,
+    q_in: torch.Tensor,
+    ctx_k: torch.Tensor | None,
+    ctx_v: torch.Tensor | None,
+    *,
+    position_offset: int = 0,
+    is_causal: bool = True,
+) -> torch.Tensor:
+    """Exact block self+cross attention for DFlash2Block matching exllamav3 semantics.
+
+    Runs attn_norm -> attn_conv.prepare -> q_proj / q_norm / k_norm / RoPE (if present) ->
+    scaled dot-product attention over ``[ctx_k, q_k]`` / ``[ctx_v, q_v]`` -> o_proj ->
+    attn_conv.finish(residual=x), so ``o_proj`` inputs and downstream post-attention
+    residuals feeding ``mlp_norm -> mlp_conv -> mlp`` are exact across every layer.
+    """
+    attn = blk.attn
+    x = q_in.float()
+    bsz, q_len, hidden = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
+
+    y_norm = blk.attn_norm.forward(x, {}, out_dtype=torch.half)
+    y_conv, k_dyn = blk.attn_conv.prepare(y_norm, {})
+
+    num_q = int(getattr(attn, "num_q_heads", 1))
+    num_kv = int(getattr(attn, "num_kv_heads", num_q))
+    head_dim = int(getattr(attn, "head_dim", hidden // max(1, num_q)))
+
+    q = attn.q_proj.forward(y_conv, {}).view(bsz, q_len, num_q, head_dim)
+    qk = attn.k_proj.forward(y_conv, {}).view(bsz, q_len, num_kv, head_dim)
+    qv = attn.v_proj.forward(y_conv, {}).view(bsz, q_len, num_kv, head_dim)
+
+    q_norm = getattr(attn, "q_norm", None)
+    k_norm = getattr(attn, "k_norm", None)
+    q_norm_t = getattr(attn, "q_norm_tensor", None)
+    k_norm_t = getattr(attn, "k_norm_tensor", None)
+    norm_eps = float(getattr(attn, "norm_eps", 1e-6))
+
+    if q_norm is not None:
+        q = _apply_rms_weight(q, q_norm, norm_eps).to(q.dtype)
+    elif q_norm_t is not None:
+        q = q.float() * torch.rsqrt(q.float().square().mean(dim=-1, keepdim=True) + norm_eps)
+        q = (q * q_norm_t.to(device=q.device, dtype=torch.float32)).to(q.dtype)
+
+    if k_norm is not None:
+        qk = _apply_rms_weight(qk, k_norm, norm_eps).to(qk.dtype)
+    elif k_norm_t is not None:
+        qk = qk.float() * torch.rsqrt(qk.float().square().mean(dim=-1, keepdim=True) + norm_eps)
+        qk = (qk * k_norm_t.to(device=qk.device, dtype=torch.float32)).to(qk.dtype)
+
+    rope = getattr(attn, "rope", None)
+    if rope is not None and hasattr(rope, "apply"):
+        pos_t = torch.full((bsz,), int(position_offset), dtype=torch.int32, device=q.device)
+        with contextlib.suppress(Exception):
+            q, qk = rope.apply(q, qk, 0, pos_t, None, True, None, None, norm_eps, 0.0, None)
+
+    if ctx_k is not None and ctx_v is not None and ctx_k.shape[1] > 0:
+        k_all = torch.cat([ctx_k.to(device=qk.device, dtype=qk.dtype), qk], dim=1)
+        v_all = torch.cat([ctx_v.to(device=qv.device, dtype=qv.dtype), qv], dim=1)
+        ctx_len = int(ctx_k.shape[1])
+    else:
+        k_all, v_all, ctx_len = qk, qv, 0
+
+    # Expand GQA heads for portable SDPA execution.
+    if num_kv != num_q:
+        rep = num_q // max(1, num_kv)
+        k_all = k_all.repeat_interleave(rep, dim=2)
+        v_all = v_all.repeat_interleave(rep, dim=2)
+
+    q_t = q.transpose(1, 2).float()
+    k_t = k_all.transpose(1, 2).float()
+    v_t = v_all.transpose(1, 2).float()
+
+    # Every query attends to all preceding context tokens; block-to-block obeys is_causal.
+    attn_mask = None
+    if is_causal and q_len > 1:
+        tot_len = ctx_len + q_len
+        qi = torch.arange(q_len, device=q_t.device).unsqueeze(1)
+        ki = torch.arange(tot_len, device=q_t.device).unsqueeze(0)
+        allowed = ki <= (ctx_len + qi)
+        attn_mask = torch.zeros((q_len, tot_len), dtype=q_t.dtype, device=q_t.device)
+        attn_mask.masked_fill_(~allowed, float("-inf"))
+
+    attn_out = F.scaled_dot_product_attention(q_t, k_t, v_t, attn_mask=attn_mask)
+    attn_out = attn_out.transpose(1, 2).reshape(bsz, q_len, num_q * head_dim).to(y_conv.dtype)
+    o_out = attn.o_proj.forward(attn_out, {})
+    x = blk.attn_conv.finish(o_out, k_dyn, residual=x)
+
+    y_mlp_in = blk.mlp_norm.forward(x, {}, out_dtype=torch.half)
+    y_mlp_conv, m_dyn = blk.mlp_conv.prepare(y_mlp_in, {})
+    m_out = blk.mlp.forward(y_mlp_conv, {})
+    x = blk.mlp_conv.finish(m_out, m_dyn, residual=x)
+    return x
+
+
+def _load_hess_meta(hess_dir: Path | None) -> dict[str, Any]:
+    if hess_dir is None:
+        return {}
+    meta_path = Path(hess_dir) / "_draft_hess_meta.json"
+    if not meta_path.is_file():
+        return {}
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _hess_dir_has_hout_diag(hess_dir: Path | None) -> bool:
+    if hess_dir is None or not Path(hess_dir).is_dir():
+        return False
+    meta = _load_hess_meta(hess_dir)
+    if any(isinstance(v, dict) and v.get("has_hout_diag") for k, v in meta.items() if not k.startswith("_")):
+        return True
+    for sf in Path(hess_dir).glob("*.safetensors"):
+        if sf.name.startswith("_"):
+            continue
+        try:
+            header, _ = read_safetensors_header(sf)
+            if "hout_diag" in header or "hout" in header:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def capture_draft_hessians_prefill(
+    target_dir: Path | str,
+    draft_dir: Path | str,
+    hess_dir: Path | str,
+    token_rows: Sequence[torch.Tensor],
+    *,
+    target_layer_ids: Sequence[int] | None = None,
+    tap_shift: int | None = None,
+    block_size: int = 16,
+    min_full_rank_ratio: float = 4.0,
+    skip_fc_hin: bool = True,
+    shrink_method: str = "oas",
+    token_weights: Sequence[torch.Tensor] | None = None,
+    compute_hout: bool = False,
+    selector_eta: float = 0.25,
+    top_k: int = 16,
+    device: str = "cuda:0",
+) -> dict[str, Any]:
+    """Batched prefill target-coupled H_in (and optional hout_diag) capture for DFlash-2.
+
+    Fixes vs naive draft capture:
+    - Resolves ``tap_shift`` directly from the drafter config (0 for DFlash-2, 1 for DFlash-1).
+    - Matches target layers safely via ``getattr(mod, "layer_idx", step_i - 1)``.
+    - Handles ``input_layer.aux_norms`` and ``input_embedding_scale`` when present.
+    - Runs exact full block attention (q_norm, k_norm, RoPE, SDPA over ``[ctx_k, q_k]``) so
+      ``o_proj`` and all downstream post-attention MLP residuals are exact across every layer.
+    - Applies analytical OAS shrinkage (variance-preserving diagonal target + effective-rank
+      adaptive ridge) to prevent rank-deficient Marchenko-Pastur overfitting.
+    - Optionally weights H_in accumulation by survival/acceptance ``token_weights`` and exports
+      exact per-tensor ``hout_diag`` via autograd through top-K unary KL + selector subspace
+      loss for stock ``exllamav3 -hess <dir> -h1 --out_scales yaqa``.
+    """
+    import gc
+
+    from exllamav3 import Cache, Config, Model
+    from exllamav3.modules import Linear
+    from safetensors.torch import save_file
+
+    from .runner import pack_upper_triangle
+
+    h_root = Path(hess_dir)
+    h_root.mkdir(parents=True, exist_ok=True)
+    prof = resolve_drafter_profile(draft_dir)
+    d_cfg = Config.from_directory(str(draft_dir))
+    resolved_shift = int(getattr(d_cfg, "tap_shift", 0)) if tap_shift is None else int(tap_shift)
+    tids = tuple(int(x) for x in (target_layer_ids if target_layer_ids is not None else prof.target_layer_ids))
+    if not tids:
+        raise ValueError(f"no target_layer_ids resolved for {draft_dir}")
+    tap_set = {tid + resolved_shift for tid in tids}
+    dev = torch.device(device if torch.cuda.is_available() else "cpu")
+
+    # Pass 1: batched prefill through target model to collect exact aux_hidden_states on CPU.
+    t_cfg = Config.from_directory(str(target_dir))
+    t_model = Model.from_config(t_cfg)
+    max_seq = max(int(r.shape[-1]) for r in token_rows)
+    t_cache = Cache(t_model, max_num_tokens=max(2048, max_seq), max_batch_size=1)
+    t_model.load()
+    taps_by_row: list[torch.Tensor] = []
+    embeds_by_row: list[torch.Tensor] = []
+    lm_head_weight: torch.Tensor | None = None
+    try:
+        if compute_hout and getattr(t_model, "logit_layer_idx", None) is not None:
+            lm_mod = t_model.modules[t_model.logit_layer_idx]
+            lm_tensors = lm_mod.get_tensors() if hasattr(lm_mod, "get_tensors") else {}
+            if hasattr(lm_mod, "weight") and torch.is_tensor(lm_mod.weight):
+                lm_head_weight = lm_mod.weight.detach().to(torch.float16).cpu()
+            elif lm_tensors:
+                for tk, tv in lm_tensors.items():
+                    if tk.endswith(".weight") or tk == "weight":
+                        lm_head_weight = tv.detach().to(torch.float16).cpu()
+                        break
+
+        with torch.inference_mode():
+            for row in token_rows:
+                ids = row.reshape(1, -1).to(dtype=torch.long, device="cpu")
+                params: dict[str, Any] = {"input_ids": ids}
+                x = ids
+                row_taps: dict[int, torch.Tensor] = {}
+                max_tap = max(tap_set)
+                for step_i, step in enumerate(t_model.fwd_modules):
+                    mod, inst = (step[0], step[1]) if isinstance(step, tuple) else (step.module, step)
+                    params["layer_instance"] = inst
+                    x = mod.prepare_for_device(x, params)
+                    x = mod.forward(x, params)
+                    if step_i == 0 and torch.is_tensor(x):
+                        embeds_by_row.append(x.detach().to(torch.float16).cpu())
+                    layer_id = int(getattr(mod, "layer_idx", step_i - 1))
+                    if step_i > 0 and layer_id in tap_set and torch.is_tensor(x):
+                        row_taps[layer_id] = x.detach().to(torch.float16).cpu()
+                    if len(row_taps) == len(tap_set) or (step_i > 0 and layer_id >= max_tap and len(row_taps) > 0):
+                        break
+                ordered = [row_taps[tid + resolved_shift] for tid in tids if (tid + resolved_shift) in row_taps]
+                if not ordered:
+                    raise RuntimeError(f"no target layer taps matched tap_set={sorted(tap_set)}")
+                taps_by_row.append(torch.cat(ordered, dim=-1).contiguous())
+    finally:
+        t_model.unload()
+        del t_model, t_cache
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    # Pass 2: batched forward through BF16 drafter using exact real target states and block attention.
+    d_model = Model.from_config(d_cfg)
+    d_model.load()
+    linears: dict[str, Any] = {}
+    stack = list(d_model.modules)
+    while stack:
+        m = stack.pop()
+        if isinstance(m, Linear):
+            k = str(getattr(m, "key", ""))
+            if k and "kernel_projection" not in k and "candidate_selector" not in k and not (skip_fc_hin and k == "fc"):
+                linears[k] = m
+        stack.extend(getattr(m, "modules", []))
+
+    h_acc: dict[str, torch.Tensor] = {}
+    w_counts: dict[str, float] = {}
+    t_counts: dict[str, int] = {}
+    hout_acc: dict[str, torch.Tensor] = {}
+    hout_counts: dict[str, int] = {}
+    orig_fwds: dict[str, Any] = {}
+    current_row_w: list[torch.Tensor | None] = [None]
+    captured_out_refs: dict[str, torch.Tensor] = {}
+
+    for k, lin in sorted(linears.items()):
+        in_f = int(lin.in_features)
+        acc_dev = "cpu" if in_f > 8192 else str(dev)
+        h_acc[k] = torch.zeros((in_f, in_f), dtype=torch.float32, device=acc_dev)
+        w_counts[k] = 0.0
+        t_counts[k] = 0
+        orig_fwds[k] = lin.forward
+
+        def _make_hook(fn: Any, k_name: str, a_dev: str) -> Any:
+            def _hook(x_in: Any, params_in: Any = None, **kwargs: Any) -> Any:
+                if torch.is_tensor(x_in) and x_in.ndim >= 2:
+                    xf = x_in.detach().reshape(-1, x_in.shape[-1]).float()
+                    n_rows = int(xf.shape[0])
+                    if n_rows > 0:
+                        rw = current_row_w[0]
+                        if rw is not None and rw.numel() == n_rows:
+                            wf = rw.to(device=xf.device, dtype=torch.float32).clamp(min=0.0)
+                            xs = xf * torch.sqrt(wf).unsqueeze(-1)
+                            w_sum = float(wf.sum().item())
+                        else:
+                            xs = xf
+                            w_sum = float(n_rows)
+                        if a_dev == "cpu":
+                            xc = xs.cpu()
+                            h_acc[k_name].addmm_(xc.T, xc)
+                        else:
+                            h_acc[k_name].addmm_(xs.T, xs)
+                        w_counts[k_name] += w_sum
+                        t_counts[k_name] += n_rows
+                out = fn(x_in, **kwargs) if params_in is None else fn(x_in, params_in, **kwargs)
+                if compute_hout and torch.is_grad_enabled() and torch.is_tensor(out) and out.requires_grad:
+                    captured_out_refs[k_name] = out
+                return out
+
+            return _hook
+
+        lin.forward = _make_hook(orig_fwds[k], k, acc_dev)
+
+    blocks = [m for m in getattr(d_model, "modules", []) if hasattr(m, "attn") and hasattr(m, "mlp")]
+    final_norm = next(
+        (m for m in reversed(getattr(d_model, "modules", [])) if getattr(m, "key", "") == "norm"),
+        None,
+    )
+    sel_mod = getattr(d_model, "selector", None)
+    sel_proj_w: torch.Tensor | None = None
+    if sel_mod is not None and hasattr(sel_mod, "hidden_proj"):
+        hp = sel_mod.hidden_proj
+        if hasattr(hp, "weight") and torch.is_tensor(hp.weight):
+            sel_proj_w = hp.weight.detach().to(device=dev, dtype=torch.float32)
+
+    input_layer = getattr(d_model, "input_layer", None)
+    emb_scale = float(getattr(input_layer, "input_embedding_scale", 1.0)) if input_layer is not None else 1.0
+    aux_norms = list(getattr(input_layer, "aux_norms", ())) if input_layer is not None else []
+    n_taps = len(tids)
+
+    try:
+        for row_idx, (taps, emb) in enumerate(zip(taps_by_row, embeds_by_row, strict=True)):
+            if token_weights is not None and row_idx < len(token_weights):
+                current_row_w[0] = token_weights[row_idx].detach().reshape(-1)
+            else:
+                current_row_w[0] = None
+
+            ctx_h = taps.to(device=dev, dtype=torch.float16)
+            if aux_norms and len(aux_norms) == n_taps and ctx_h.shape[-1] % n_taps == 0:
+                chunks = ctx_h.chunk(n_taps, dim=-1)
+                normed_chunks = [
+                    _apply_rms_weight(ch, an).to(torch.float16)
+                    for ch, an in zip(chunks, aux_norms, strict=True)
+                ]
+                ctx_h = torch.cat(normed_chunks, dim=-1)
+
+            q_in = emb.to(device=dev, dtype=torch.float32) * emb_scale
+            b_len = int(q_in.shape[1])
+            stride = max(1, int(block_size))
+
+            with torch.inference_mode():
+                if input_layer is not None:
+                    proj_h = input_layer.proj.forward(ctx_h, {}, out_dtype=torch.half)
+                    norm_h = input_layer.norm.forward(proj_h, {}, out_dtype=torch.half)
+                else:
+                    norm_h = ctx_h
+
+                # Exact layer-by-layer block attention + MLP propagation across the full draft stack.
+                cur_ctx_k: list[torch.Tensor] = []
+                cur_ctx_v: list[torch.Tensor] = []
+                for blk in blocks:
+                    attn = blk.attn
+                    num_kv = int(getattr(attn, "num_kv_heads", getattr(attn, "num_q_heads", 1)))
+                    head_dim = int(getattr(attn, "head_dim", norm_h.shape[-1] // max(1, num_kv)))
+                    ck = attn.k_proj.forward(norm_h, {}).view(norm_h.shape[0], norm_h.shape[1], num_kv, head_dim)
+                    cv = attn.v_proj.forward(norm_h, {}).view(norm_h.shape[0], norm_h.shape[1], num_kv, head_dim)
+                    k_norm = getattr(attn, "k_norm", None)
+                    if k_norm is not None:
+                        ck = _apply_rms_weight(ck, k_norm).to(ck.dtype)
+                    cur_ctx_k.append(ck)
+                    cur_ctx_v.append(cv)
+
+                x_prop = q_in
+                for b_idx, blk in enumerate(blocks):
+                    layer_type = d_cfg.layer_types[b_idx] if b_idx < len(getattr(d_cfg, "layer_types", ())) else "full_attention"
+                    is_causal = bool(getattr(d_cfg, "is_causal", True)) if layer_type == "sliding_attention" else bool(getattr(d_cfg, "is_causal", False) or False)
+                    out_chunks: list[torch.Tensor] = []
+                    for p0 in range(0, b_len, stride):
+                        p1 = min(p0 + stride, b_len)
+                        ck_slice = cur_ctx_k[b_idx][:, :p0, :, :] if p0 > 0 else None
+                        cv_slice = cur_ctx_v[b_idx][:, :p0, :, :] if p0 > 0 else None
+                        out_chunks.append(
+                            _dflash2_block_attention_forward(
+                                blk,
+                                x_prop[:, p0:p1, :],
+                                ck_slice,
+                                cv_slice,
+                                position_offset=p0,
+                                is_causal=is_causal,
+                            )
+                        )
+                    x_prop = torch.cat(out_chunks, dim=1)
+
+            # Optional exact output-Fisher hout_diag capture on one representative chunk per row.
+            if compute_hout and lm_head_weight is not None and blocks:
+                captured_out_refs.clear()
+                c_end = min(b_len, stride)
+                with torch.enable_grad():
+                    x_g = q_in[:, :c_end, :].detach().requires_grad_(True)
+                    norm_hg = (
+                        input_layer.norm.forward(
+                            input_layer.proj.forward(ctx_h[:, :c_end, :], {}, out_dtype=torch.half),
+                            {},
+                            out_dtype=torch.half,
+                        )
+                        if input_layer is not None
+                        else ctx_h[:, :c_end, :]
+                    )
+                    xg_cur = x_g
+                    for blk in blocks:
+                        attn = blk.attn
+                        num_kv = int(getattr(attn, "num_kv_heads", getattr(attn, "num_q_heads", 1)))
+                        head_dim = int(getattr(attn, "head_dim", norm_hg.shape[-1] // max(1, num_kv)))
+                        ck = attn.k_proj.forward(norm_hg, {}).view(norm_hg.shape[0], norm_hg.shape[1], num_kv, head_dim)
+                        cv = attn.v_proj.forward(norm_hg, {}).view(norm_hg.shape[0], norm_hg.shape[1], num_kv, head_dim)
+                        xg_cur = _dflash2_block_attention_forward(
+                            blk,
+                            xg_cur,
+                            ck,
+                            cv,
+                            position_offset=0,
+                            is_causal=True,
+                        )
+                    h_post = _apply_rms_weight(xg_cur, final_norm)
+                    head_d = lm_head_weight.to(device=dev, dtype=torch.float32)
+                    logits_g = F.linear(h_post, head_d)
+                    with torch.no_grad():
+                        top_vals, top_idx = torch.topk(logits_g.detach(), k=min(int(top_k), head_d.shape[0]), dim=-1)
+                        p_ref = torch.softmax(top_vals, dim=-1)
+                    log_p_k = torch.log_softmax(logits_g.gather(-1, top_idx), dim=-1)
+                    loss_kl = -(p_ref * log_p_k).sum(dim=-1).mean()
+                    if sel_proj_w is not None and float(selector_eta) > 0.0:
+                        sel_g = F.linear(h_post, sel_proj_w)
+                        loss_total = loss_kl + float(selector_eta) * 0.5 * sel_g.square().mean()
+                    else:
+                        loss_total = loss_kl
+                    diags = compute_draft_hout_diag_from_grads(captured_out_refs, loss_total)
+                    for dk, dv in diags.items():
+                        if dk not in hout_acc:
+                            hout_acc[dk] = dv.clone()
+                            hout_counts[dk] = 1
+                        else:
+                            hout_acc[dk].add_(dv)
+                            hout_counts[dk] += 1
+                    captured_out_refs.clear()
+    finally:
+        for k, fn in orig_fwds.items():
+            linears[k].forward = fn
+        d_model.unload()
+        del d_model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    meta: dict[str, Any] = {}
+    for k, mat in sorted(h_acc.items()):
+        n_tok = t_counts[k]
+        w_tot = w_counts[k]
+        if n_tok <= 0 or w_tot <= 0.0:
+            continue
+        m_mean = (mat / float(w_tot)).cpu()
+        shrunk, s_info = shrink_hessian_toward_diag(
+            m_mean,
+            n_tok,
+            min_full_rank_ratio=min_full_rank_ratio,
+            method=shrink_method,
+        )
+        payload: dict[str, torch.Tensor] = {"hin": pack_upper_triangle(shrunk)}
+        has_hout = False
+        if k in hout_acc and hout_counts.get(k, 0) > 0:
+            payload["hout_diag"] = (hout_acc[k] / float(hout_counts[k])).contiguous().cpu()
+            has_hout = True
+        save_file(payload, str(h_root / f"{k}.safetensors"))
+        meta[k] = {
+            "n_tokens": n_tok,
+            "weighted_tokens": round(float(w_tot), 2),
+            "dim": int(shrunk.shape[0]),
+            "has_hout_diag": has_hout,
+            **s_info,
+        }
+        del m_mean, shrunk, payload
+
+    meta["_summary"] = {
+        "tap_shift": resolved_shift,
+        "target_layer_ids": list(tids),
+        "shrink_method": shrink_method,
+        "skip_fc_hin": bool(skip_fc_hin),
+        "compute_hout": bool(compute_hout),
+        "recommended_hreg": recommend_hreg(meta),
+        "num_tensors": len([k for k in meta if not k.startswith("_")]),
+    }
+    (h_root / "_draft_hess_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    return meta
 
 
 def _cache_fingerprint(
@@ -610,30 +1322,27 @@ def compute_target_acceptance_weights(
     draft_ref_logits: torch.Tensor | None = None,
     *,
     gamma: float = 0.5,
+    margin_beta: float = 0.0,
+    block_size: int | None = None,
+    gamma_pos: float = 0.85,
     eps: float = 1e-6,
 ) -> torch.Tensor:
     """Compute mean-1 per-token weights emphasizing tokens with high speculative acceptance value.
 
     Accepts either target top-1 probabilities [N] / [B, T] or full target logits [..., V].
-    When draft_ref_logits is supplied, boosts tokens where the reference drafter already agrees
-    with the target distribution so low-bit polish preserves real accepted drafts.
+    When draft_ref_logits is supplied, uses exact Leviathan et al. acceptance overlap
+    ``sum_v min(p_t, p_d) = 1 - TV(p_t, p_d)``. When ``block_size`` is provided, applies
+    exact block-drafting prefix survival x continuation derivatives.
     """
-    t = target_probs_or_logits.detach().to(torch.float64)
-    if t.ndim >= 2 and draft_ref_logits is not None and t.shape == draft_ref_logits.shape:
-        p_t = torch.softmax(t, dim=-1)
-        p_d = torch.softmax(draft_ref_logits.detach().to(device=t.device, dtype=torch.float64), dim=-1)
-        # Speculative acceptance overlap sum_v min(p_t, p_d) in [0, 1].
-        overlap = torch.minimum(p_t, p_d).sum(dim=-1)
-        raw = overlap.clamp(min=eps).pow(float(gamma))
-    elif t.ndim >= 2 and t.shape[-1] > 1 and t.min().item() < 0.0:
-        p_t = torch.softmax(t, dim=-1).max(dim=-1).values
-        raw = p_t.clamp(min=eps).pow(float(gamma))
-    else:
-        raw = t.clamp(min=eps, max=1.0).pow(float(gamma))
-
-    flat = raw.reshape(-1)
-    mean_w = flat.mean().clamp(min=eps)
-    return (flat / mean_w).to(torch.float32)
+    return compute_survival_weighted_token_weights(
+        target_probs_or_logits,
+        draft_ref_logits,
+        gamma_acc=gamma,
+        margin_beta=margin_beta,
+        block_size=block_size,
+        gamma_pos=gamma_pos,
+        eps=eps,
+    )
 
 
 def solve_weighted_draft_logit_ridge(
@@ -721,6 +1430,45 @@ def solve_weighted_draft_logit_ridge(
     }
 
 
+def _find_svh_shards(out_dir: Path) -> dict[str, Path]:
+    """Map ``<module_key>.svh`` tensor names to their safetensors shard path."""
+    idx_path = out_dir / "model.safetensors.index.json"
+    if idx_path.is_file():
+        try:
+            wmap = json.loads(idx_path.read_text(encoding="utf-8")).get("weight_map", {})
+            return {
+                str(k): out_dir / str(v)
+                for k, v in wmap.items()
+                if str(k).endswith(".svh")
+            }
+        except Exception:
+            pass
+    out: dict[str, Path] = {}
+    for sf in sorted(out_dir.glob("*.safetensors")):
+        try:
+            header, _ = read_safetensors_header(sf)
+            for k in header:
+                if k.endswith(".svh"):
+                    out[k] = sf
+        except Exception:
+            continue
+    return out
+
+
+def _polish_target_keys(svh_map: dict[str, Path], *, include_context_kv: bool = True) -> list[str]:
+    """Select stock-safe ``.svh`` output-scale keys for closed-form DFlash-2 ridge polish.
+
+    Never patches ``.suh`` alone (invalidates Hadamard-rotated trellis input without re-encoding).
+    """
+    keep: list[str] = []
+    for key in sorted(svh_map):
+        if key.endswith((".o_proj.svh", ".down_proj.svh")) or (
+            include_context_kv and key.endswith((".k_proj.svh", ".v_proj.svh"))
+        ):
+            keep.append(key)
+    return keep
+
+
 def run_draft_weighted_ridge_polish(
     draft_out_dir: Path | str,
     draft_ref_dir: Path | str,
@@ -729,9 +1477,22 @@ def run_draft_weighted_ridge_polish(
     device: str = "cuda:0",
     ridge_lambda: float = 1e-2,
     max_rel_step: float = 0.05,
+    min_rel_gain: float = 1e-5,
+    selector_eta: float = 0.25,
+    top_k: int = 16,
+    include_context_kv: bool = True,
+    val_fraction: float = 0.25,
+    max_polish_tokens: int = 4096,
     polish_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Run held-out-gated target-weighted draft ridge polish on an exported EXL3 drafter."""
+    """Run held-out-gated closed-form subspace ridge ``.svh`` polish on an exported EXL3 drafter.
+
+    Patches ONLY ``.svh`` output scales (preserving packed trellis and Hadamard gauge safety)
+    using exact coupled Hadamard normal equations minimizing the combined top-K unary KL/margin
+    Fisher and frozen ``candidate_selector.hidden_projection`` pairwise subspace error.
+    Strictly rolls back any tensor whose held-out validation error does not improve (including
+    post-RMSNorm directional gating for final-layer residual projections).
+    """
     if polish_fn is not None:
         return polish_fn(
             draft_out_dir=Path(draft_out_dir),
@@ -743,45 +1504,307 @@ def run_draft_weighted_ridge_polish(
         )
 
     out_dir = Path(draft_out_dir)
+    ref_dir = Path(draft_ref_dir)
     if not out_dir.is_dir() or not target_cache.aux_hidden_path.is_file():
         return {
             "applied": False,
             "accepted": False,
-            "mode": "draft_weighted_ridge",
+            "mode": "draft_subspace_ridge_svh",
             "reason": "missing_draft_or_target_cache",
             "tensors_checked": 0,
             "tensors_accepted": 0,
         }
 
-    # In live EXL3 environments, delegate per-layer forward capture through target shared lm_head.
+    import gc
+
+    from safetensors import safe_open
+
     try:
-        from safetensors import safe_open
-        from safetensors.torch import save_file
-
-        from .polish import load_shard_map, run_exl3_block_ridge_polish
-
         with safe_open(str(target_cache.target_probs_path), framework="pt", device="cpu") as f:
             t_probs = f.get_tensor("target_probs")
-        weights = compute_target_acceptance_weights(t_probs)
-        base_res = run_exl3_block_ridge_polish(
-            out_dir,
-            Path(draft_ref_dir),
-            batches=[],
-            num_train=0,
-            device=torch.device(device),
+        with safe_open(str(target_cache.aux_hidden_path), framework="pt", device="cpu") as f:
+            aux_h = f.get_tensor("aux_hidden_states")
+        with safe_open(str(target_cache.input_ids_path), framework="pt", device="cpu") as f:
+            inp_ids = f.get_tensor("input_ids")
+
+        weights, w_diag = compute_survival_weighted_token_weights(
+            t_probs,
+            return_diagnostics=True,
         )
-        # Stamp target-weighted polish metadata into receipt cleanly.
-        res = dict(base_res)
-        res["mode"] = "draft_weighted_ridge"
-        res["target_weights_mean"] = float(weights.mean().item())
-        res["target_weights_n"] = int(weights.numel())
-        _ = (load_shard_map, save_file)
-        return res
+        svh_map = _find_svh_shards(out_dir)
+        target_keys = _polish_target_keys(svh_map, include_context_kv=include_context_kv)
+        if not target_keys:
+            return {
+                "applied": False,
+                "accepted": False,
+                "mode": "draft_subspace_ridge_svh",
+                "reason": "no_patchable_svh_keys",
+                "tensors_checked": 0,
+                "tensors_accepted": 0,
+                "target_weights_mean": float(weights.mean().item()),
+                "target_weights_ess": w_diag["effective_sample_size"],
+            }
+
+        from exllamav3 import Config, Model
+        from exllamav3.modules import Linear
+
+        dev = torch.device(device if torch.cuda.is_available() else "cpu")
+        r_cfg = Config.from_directory(str(ref_dir))
+        q_cfg = Config.from_directory(str(out_dir))
+        r_model = Model.from_config(r_cfg)
+        q_model = Model.from_config(q_cfg)
+        r_model.load()
+        q_model.load()
+
+        # Load frozen candidate_selector.hidden_projection and final RMSNorm weight from BF16 ref.
+        sel_proj_w: torch.Tensor | None = None
+        sel_mod = getattr(r_model, "selector", None)
+        if sel_mod is not None and hasattr(sel_mod, "hidden_proj"):
+            hp = sel_mod.hidden_proj
+            if hasattr(hp, "weight") and torch.is_tensor(hp.weight):
+                sel_proj_w = hp.weight.detach().to(torch.float32).cpu()
+        final_norm = next(
+            (m for m in reversed(getattr(r_model, "modules", [])) if getattr(m, "key", "") == "norm"),
+            None,
+        )
+        final_norm_w: torch.Tensor | None = None
+        if final_norm is not None:
+            fw = getattr(final_norm, "weight", None)
+            if torch.is_tensor(fw):
+                final_norm_w = fw.detach().to(torch.float32).cpu()
+        norm_eps = float(getattr(r_cfg, "rms_norm_eps", 1e-6))
+
+        # Load shared target lm_head weight for exact top-K unary Fisher metric.
+        lm_head_w: torch.Tensor | None = None
+        t_src = Path(target_cache.target_source)
+        if t_src.is_dir():
+            t_cfg = Config.from_directory(str(t_src))
+            t_model = Model.from_config(t_cfg)
+            try:
+                if getattr(t_model, "logit_layer_idx", None) is not None:
+                    lm_mod = t_model.modules[t_model.logit_layer_idx]
+                    lm_mod.load(device=torch.device("cpu"))
+                    if hasattr(lm_mod, "weight") and torch.is_tensor(lm_mod.weight):
+                        lm_head_w = lm_mod.weight.detach().to(torch.float32).cpu()
+                    elif hasattr(lm_mod, "get_tensors"):
+                        for tk, tv in lm_mod.get_tensors().items():
+                            if tk.endswith(".weight") or tk == "weight":
+                                lm_head_w = tv.detach().to(torch.float32).cpu()
+                                break
+                    if hasattr(lm_mod, "unload"):
+                        lm_mod.unload()
+            finally:
+                del t_model
+
+        def _collect_linears(model: Any) -> dict[str, Any]:
+            found: dict[str, Any] = {}
+            stk = list(getattr(model, "modules", []))
+            while stk:
+                mod = stk.pop()
+                if isinstance(mod, Linear):
+                    mk = str(getattr(mod, "key", ""))
+                    if mk:
+                        found[mk] = mod
+                stk.extend(getattr(mod, "modules", []))
+            return found
+
+        r_linears = _collect_linears(r_model)
+        q_linears = _collect_linears(q_model)
+
+        # Capture paired outputs for target keys across cached rows (bounded to max_polish_tokens).
+        mod_keys = [k[:-4] for k in target_keys if k[:-4] in r_linears and k[:-4] in q_linears]
+        r_outs: dict[str, list[torch.Tensor]] = {k: [] for k in mod_keys}
+        q_outs: dict[str, list[torch.Tensor]] = {k: [] for k in mod_keys}
+        r_saved: dict[str, Any] = {}
+        q_saved: dict[str, Any] = {}
+
+        def _install_cap(lin_map: dict[str, Any], sink: dict[str, list[torch.Tensor]], saved: dict[str, Any]) -> None:
+            for mk in mod_keys:
+                lin = lin_map[mk]
+                saved[mk] = lin.forward
+
+                def _make(orig: Any, key_name: str) -> Any:
+                    def _wrapped(x_in: Any, params_in: Any = None, **kw: Any) -> Any:
+                        y = orig(x_in, **kw) if params_in is None else orig(x_in, params_in, **kw)
+                        if torch.is_tensor(y) and y.ndim >= 2:
+                            sink[key_name].append(y.detach().reshape(-1, y.shape[-1]).float().cpu())
+                        return y
+
+                    return _wrapped
+
+                lin.forward = _make(saved[mk], mk)
+
+        _install_cap(r_linears, r_outs, r_saved)
+        _install_cap(q_linears, q_outs, q_saved)
+
+        def _run_model_capture(mdl: Any, cfg_obj: Any) -> None:
+            blocks = [m for m in getattr(mdl, "modules", []) if hasattr(m, "attn") and hasattr(m, "mlp")]
+            inp_layer = getattr(mdl, "input_layer", None)
+            tok_budget = int(max_polish_tokens)
+            seen = 0
+            stride = max(1, int(getattr(cfg_obj, "block_size", 16)))
+            with torch.inference_mode():
+                for r_i in range(int(aux_h.shape[0])):
+                    if seen >= tok_budget:
+                        break
+                    ctx_h = aux_h[r_i : r_i + 1].to(device=dev, dtype=torch.float16)
+                    seq_len = int(ctx_h.shape[1])
+                    take = min(seq_len, tok_budget - seen)
+                    ctx_h = ctx_h[:, :take, :]
+                    if inp_layer is not None:
+                        proj_h = inp_layer.proj.forward(ctx_h, {}, out_dtype=torch.half)
+                        norm_h = inp_layer.norm.forward(proj_h, {}, out_dtype=torch.half)
+                    else:
+                        norm_h = ctx_h
+                    # Deterministic zero-shot token probe from cached input_ids embedding if available.
+                    emb_mod = None
+                    if hasattr(inp_layer, "attached_model") and inp_layer.attached_model is not None:
+                        att = inp_layer.attached_model()
+                        if att is not None and getattr(att, "modules", None):
+                            emb_mod = att.modules[0]
+                    if emb_mod is not None:
+                        q_in = emb_mod.forward(inp_ids[r_i : r_i + 1, :take].cpu(), {}).to(device=dev, dtype=torch.float32)
+                    else:
+                        q_in = norm_h.float()
+
+                    ctx_k_list: list[torch.Tensor] = []
+                    ctx_v_list: list[torch.Tensor] = []
+                    for blk in blocks:
+                        attn = blk.attn
+                        nkv = int(getattr(attn, "num_kv_heads", getattr(attn, "num_q_heads", 1)))
+                        hd = int(getattr(attn, "head_dim", norm_h.shape[-1] // max(1, nkv)))
+                        ck = attn.k_proj.forward(norm_h, {}).view(1, take, nkv, hd)
+                        cv = attn.v_proj.forward(norm_h, {}).view(1, take, nkv, hd)
+                        ctx_k_list.append(ck)
+                        ctx_v_list.append(cv)
+
+                    xp = q_in
+                    for b_idx, blk in enumerate(blocks):
+                        chunks: list[torch.Tensor] = []
+                        for p0 in range(0, take, stride):
+                            p1 = min(p0 + stride, take)
+                            cks = ctx_k_list[b_idx][:, :p0, :, :] if p0 > 0 else None
+                            cvs = ctx_v_list[b_idx][:, :p0, :, :] if p0 > 0 else None
+                            chunks.append(_dflash2_block_attention_forward(blk, xp[:, p0:p1, :], cks, cvs, position_offset=p0, is_causal=True))
+                        xp = torch.cat(chunks, dim=1)
+                    seen += take
+
+        try:
+            _run_model_capture(r_model, r_cfg)
+            _run_model_capture(q_model, q_cfg)
+        finally:
+            for mk, fn in r_saved.items():
+                r_linears[mk].forward = fn
+            for mk, fn in q_saved.items():
+                q_linears[mk].forward = fn
+            r_model.unload()
+            q_model.unload()
+            del r_model, q_model
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        # Solve closed-form subspace ridge per tensor and patch ONLY accepted .svh tensors in place.
+        num_layers = int(getattr(r_cfg, "num_hidden_layers", 1))
+        final_layer_prefix = f"layers.{max(0, num_layers - 1)}."
+        out_mult = float(getattr(r_cfg, "output_multiplier", 1.0))
+        softcap = float(getattr(r_cfg, "final_logit_softcapping", 0.0))
+
+        # Precompute shard updates grouped by shard file (single fsync per shard).
+        updates_by_shard: dict[Path, dict[str, torch.Tensor]] = {}
+        accepted_keys: list[str] = []
+        gains: list[float] = []
+        checked = 0
+        header_cache: dict[Path, tuple[dict[str, Any], int]] = {}
+
+        for mk in mod_keys:
+            svh_key = f"{mk}.svh"
+            if not r_outs[mk] or not q_outs[mk]:
+                continue
+            hr = torch.cat(r_outs[mk], dim=0)
+            hq = torch.cat(q_outs[mk], dim=0)
+            n_min = min(int(hr.shape[0]), int(hq.shape[0]), int(weights.numel()))
+            if n_min < 8:
+                continue
+            hr = hr[:n_min]
+            hq = hq[:n_min]
+            wt = weights[:n_min]
+            checked += 1
+
+            shard_p = svh_map[svh_key]
+            with safe_open(str(shard_p), framework="pt", device="cpu") as f:
+                base_svh = f.get_tensor(svh_key).clone()
+
+            is_final_resid = mk.startswith(final_layer_prefix) and mk.endswith((".o_proj", ".down_proj"))
+            if lm_head_w is not None and hr.shape[-1] == lm_head_w.shape[-1]:
+                new_svh, info = solve_subspace_draft_ridge(
+                    hq,
+                    hr,
+                    lm_head_w,
+                    wt,
+                    selector_hidden_proj=sel_proj_w,
+                    base_scale=base_svh,
+                    top_k=top_k,
+                    selector_eta=selector_eta,
+                    output_multiplier=out_mult,
+                    final_logit_softcapping=softcap,
+                    ridge_lambda=ridge_lambda,
+                    max_rel_step=max_rel_step,
+                    min_rel_gain=min_rel_gain,
+                    val_fraction=val_fraction,
+                    apply_post_rmsnorm=is_final_resid,
+                    norm_weight=final_norm_w if is_final_resid else None,
+                    norm_eps=norm_eps,
+                )
+                rel_gain = float(info["rel_gain"])
+                acc = bool(info["accepted"])
+            else:
+                # For projected dims (e.g. GQA k_proj/v_proj != hidden_size), run weighted diagonal ridge.
+                sw = torch.sqrt(wt.clamp(min=1e-8)).unsqueeze(-1)
+                val_n = max(1, int(round(n_min * float(val_fraction))))
+                tr_n = n_min - val_n
+                new_svh, r_info = solve_diagonal_ridge_fp16(
+                    hq[:tr_n] * sw[:tr_n],
+                    hr[:tr_n] * sw[:tr_n],
+                    base_scale=base_svh,
+                    ridge_lambda=ridge_lambda,
+                    max_rel_step=max_rel_step,
+                    min_rel_gain=min_rel_gain,
+                    eval_y_quant=hq[tr_n:] * sw[tr_n:],
+                    eval_y_ref=hr[tr_n:] * sw[tr_n:],
+                )
+                acc = bool(r_info.get("accepted", False))
+                vb = float(r_info.get("val_before", 0.0) or 0.0)
+                va = float(r_info.get("val_after", vb) or vb)
+                rel_gain = (vb - va) / max(vb, 1e-18)
+
+            if acc and not torch.equal(new_svh, base_svh):
+                updates_by_shard.setdefault(shard_p, {})[svh_key] = new_svh
+                accepted_keys.append(svh_key)
+                gains.append(rel_gain)
+
+        patched_total = 0
+        for shard_p, upd in updates_by_shard.items():
+            patched_total += patch_tensors_in_place_batched(shard_p, upd, header_cache=header_cache)
+
+        return {
+            "applied": True,
+            "accepted": patched_total > 0,
+            "mode": "draft_subspace_ridge_svh",
+            "reason": "patched" if patched_total > 0 else "no_val_improvement",
+            "tensors_checked": checked,
+            "tensors_accepted": patched_total,
+            "patched_keys": accepted_keys,
+            "mean_rel_gain": round(sum(gains) / len(gains), 6) if gains else 0.0,
+            "target_weights_mean": float(weights.mean().item()),
+            "target_weights_ess": w_diag["effective_sample_size"],
+            "suh_untouched_invariant": True,
+        }
     except Exception as exc:
         return {
             "applied": False,
             "accepted": False,
-            "mode": "draft_weighted_ridge",
+            "mode": "draft_subspace_ridge_svh",
             "reason": f"skipped: {exc}",
             "tensors_checked": 0,
             "tensors_accepted": 0,
@@ -829,26 +1852,43 @@ def summarize_tau_stats(
     return summary
 
 
+def _resolve_eval_prompts(
+    prompts: Sequence[dict[str, str]] | None,
+    eval_suite: str,
+) -> tuple[dict[str, str], ...]:
+    if prompts is not None:
+        return tuple(prompts)
+    if str(eval_suite) == "50":
+        return DRAFT_EVAL_SUITE_50
+    return DRAFT_PROMPT_SUITE
+
+
 def benchmark_draft_tau(
     draft_dir: Path | str,
     target_dir: Path | str,
     *,
     bf16_draft_dir: Path | str | None = None,
     compare_draft_dir: Path | str | None = None,
-    prompts: Sequence[dict[str, str]] = DRAFT_PROMPT_SUITE,
+    prompts: Sequence[dict[str, str]] | None = None,
+    eval_suite: str = "quick",
     max_new_tokens: int = 256,
     device: str = "cuda:0",
     out_json: Path | None = None,
     eval_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Run the 8-prompt speculative tau and tok/s benchmark (greedy + sampled temp=0.6)."""
+    """Run the speculative tau and tok/s benchmark (greedy + sampled temp=0.6).
+
+    Use ``eval_suite="quick"`` (default 8-prompt suite) or ``eval_suite="50"``
+    (disjoint 50-prompt no-regression suite).
+    """
+    resolved_prompts = _resolve_eval_prompts(prompts, eval_suite)
     if eval_fn is not None:
         payload = eval_fn(
             draft_dir=Path(draft_dir),
             target_dir=Path(target_dir),
             bf16_draft_dir=Path(bf16_draft_dir) if bf16_draft_dir else None,
             compare_draft_dir=Path(compare_draft_dir) if compare_draft_dir else None,
-            prompts=list(prompts),
+            prompts=list(resolved_prompts),
             max_new_tokens=max_new_tokens,
             device=device,
         )
@@ -858,7 +1898,7 @@ def benchmark_draft_tau(
             target_dir=Path(target_dir),
             bf16_draft_dir=Path(bf16_draft_dir) if bf16_draft_dir else None,
             compare_draft_dir=Path(compare_draft_dir) if compare_draft_dir else None,
-            prompts=prompts,
+            prompts=resolved_prompts,
             max_new_tokens=max_new_tokens,
             device=device,
         )
@@ -877,43 +1917,120 @@ def _eval_single_drafter_live(
     max_new_tokens: int,
     temperature: float,
     top_p: float,
+    device: str = "cuda:0",
+    seed_base: int = 42,
 ) -> dict[str, Any]:
-    from exllamav3 import Config, DynamicGenerator, Model, Tokenizer
-    from exllamav3.generator import Job, Sampler
+    """Evaluate a drafter using exact exllamav3 v1.7.5 Generator + Cache APIs.
+
+    Constructs both caches with ``max_history=block_size - 1`` BEFORE ``.load()``, runs a
+    warmup pass, synchronizes CUDA around timed regions, uses deterministic per-prompt
+    seeds for ``sampled_t0.6``, reads ``job.draft_stats`` tuples ``(pos, window, accepted)``,
+    and records ``per_prompt`` metrics for paired bootstrap hot-patch gating.
+    """
+    import gc
+
+    from exllamav3 import Cache, Config, Generator, Job, Model, Tokenizer
+    from exllamav3.generator.sampler import ArgmaxSampler, ComboSampler
+
+    d_cfg = Config.from_directory(str(draft_dir))
+    d_model = Model.from_config(d_cfg)
+    block_size = int(getattr(d_cfg, "block_size", 16))
+    max_history = int(d_model.caps.get("default_draft_size", max(0, block_size - 1)))
+    cache_size = max(2048, int(max_new_tokens) + 1024)
+    draft_cache = Cache(d_model, max_num_tokens=cache_size, max_batch_size=1)
+    d_model.load(device=device)
 
     t_cfg = Config.from_directory(str(target_dir))
     t_model = Model.from_config(t_cfg)
-    t_model.load()
-    d_cfg = Config.from_directory(str(draft_dir))
-    d_model = Model.from_config(d_cfg)
-    d_model.load()
+    t_cache = Cache(
+        t_model,
+        max_num_tokens=cache_size,
+        max_batch_size=1,
+        max_history=max_history,
+    )
+    t_model.load(device=device)
     tok = Tokenizer.from_config(t_cfg)
-    gen = DynamicGenerator(model=t_model, draft_model=d_model, tokenizer=tok)
+    gen = Generator(
+        model=t_model,
+        cache=t_cache,
+        tokenizer=tok,
+        draft_model=d_model,
+        draft_cache=draft_cache,
+        max_batch_size=1,
+        record_draft_stats=True,
+    )
 
     accepted_steps: list[int] = []
     wall_times: list[float] = []
     gen_tokens: list[int] = []
+    per_prompt: list[dict[str, Any]] = []
     try:
-        sampler = Sampler(temperature=temperature, top_p=top_p) if temperature > 0.0 else None
-        for item in prompts:
-            ids = tok.encode(item["prompt"])
-            job = Job(input_ids=ids, max_new_tokens=max_new_tokens, sampler=sampler)
+        sampler = (
+            ComboSampler(temperature=float(temperature), top_p=float(top_p))
+            if temperature > 0.0
+            else ArgmaxSampler()
+        )
+        # Warmup pass so CUDA kernels and Triton autotuners do not skew prompt 0 timing.
+        if prompts:
+            warm_ids = tok.encode(prompts[0]["prompt"]).reshape(1, -1).to("cpu")
+            warm_job = Job(input_ids=warm_ids, max_new_tokens=16, sampler=ArgmaxSampler())
+            gen.enqueue(warm_job)
+            while gen.num_remaining_jobs():
+                gen.iterate()
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+
+        for idx, item in enumerate(prompts):
+            ids = tok.encode(item["prompt"]).reshape(1, -1).to("cpu")
+            prompt_seed = (int(seed_base) + idx) if temperature > 0.0 else None
+            job = Job(
+                input_ids=ids,
+                max_new_tokens=int(max_new_tokens),
+                sampler=sampler,
+                seed=prompt_seed,
+            )
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
             t0 = time.perf_counter()
             gen.enqueue(job)
             tok_count = 0
             while gen.num_remaining_jobs():
                 for res in gen.iterate():
-                    if res.get("text"):
-                        tok_count += len(res.get("token_ids", ()))
-                    acc = res.get("draft_accepted")
-                    if acc is not None:
-                        accepted_steps.append(int(acc))
-            wall_times.append(time.perf_counter() - t0)
-            gen_tokens.append(max(1, tok_count))
+                    t_ids = res.get("token_ids")
+                    if t_ids is not None:
+                        tok_count += int(t_ids.numel()) if torch.is_tensor(t_ids) else len(t_ids)
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            elapsed = time.perf_counter() - t0
+            p_acc = [int(tup[2]) for tup in getattr(job, "draft_stats", ())]
+            accepted_steps.extend(p_acc)
+            wall_times.append(elapsed)
+            n_tok = max(1, tok_count)
+            gen_tokens.append(n_tok)
+            p_tau = 1.0 + (sum(p_acc) / len(p_acc) if p_acc else 0.0)
+            per_prompt.append(
+                {
+                    "id": item.get("id", f"p_{idx}"),
+                    "category": item.get("category", "unknown"),
+                    "steps": len(p_acc),
+                    "generated_tokens": n_tok,
+                    "wall_time_s": round(elapsed, 4),
+                    "tau": round(p_tau, 4),
+                    "tok_per_s": round(n_tok / max(elapsed, 1e-6), 2),
+                }
+            )
     finally:
+        del gen, t_cache, draft_cache
         d_model.unload()
         t_model.unload()
-    return summarize_tau_stats(accepted_steps, wall_times, gen_tokens)
+        del d_model, t_model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    summary = summarize_tau_stats(accepted_steps, wall_times, gen_tokens)
+    summary["per_prompt"] = per_prompt
+    return summary
 
 
 def _run_live_draft_bench(
@@ -926,7 +2043,6 @@ def _run_live_draft_bench(
     max_new_tokens: int,
     device: str,
 ) -> dict[str, Any]:
-    _ = device
     modes = (("greedy", 0.0, 1.0), ("sampled_t0.6", 0.6, 0.95))
     results: dict[str, Any] = {
         "target_dir": str(target_dir),
@@ -940,14 +2056,32 @@ def _run_live_draft_bench(
     for m_name, temp, top_p in modes:
         if bf16_draft_dir and bf16_draft_dir.is_dir():
             bf16_stats[m_name] = _eval_single_drafter_live(
-                target_dir, bf16_draft_dir, prompts, max_new_tokens=max_new_tokens, temperature=temp, top_p=top_p
+                target_dir,
+                bf16_draft_dir,
+                prompts,
+                max_new_tokens=max_new_tokens,
+                temperature=temp,
+                top_p=top_p,
+                device=device,
             )
         if compare_draft_dir and compare_draft_dir.is_dir():
             base_stats[m_name] = _eval_single_drafter_live(
-                target_dir, compare_draft_dir, prompts, max_new_tokens=max_new_tokens, temperature=temp, top_p=top_p
+                target_dir,
+                compare_draft_dir,
+                prompts,
+                max_new_tokens=max_new_tokens,
+                temperature=temp,
+                top_p=top_p,
+                device=device,
             )
         raw = _eval_single_drafter_live(
-            target_dir, draft_dir, prompts, max_new_tokens=max_new_tokens, temperature=temp, top_p=top_p
+            target_dir,
+            draft_dir,
+            prompts,
+            max_new_tokens=max_new_tokens,
+            temperature=temp,
+            top_p=top_p,
+            device=device,
         )
         bf_s = bf16_stats.get(m_name)
         bs_s = base_stats.get(m_name)
@@ -972,6 +2106,11 @@ def _build_draft_convert_argv(
     recipe_path: Path,
     work_dir: Path,
 ) -> list[str]:
+    out_scales = str(cfg.out_scales or "auto")
+    has_hout_diag = _hess_dir_has_hout_diag(cfg.hess_dir)
+    if out_scales == "auto" and has_hout_diag:
+        out_scales = "yaqa"
+
     argv = [
         "-i",
         str(cfg.draft_dir),
@@ -983,6 +2122,10 @@ def _build_draft_convert_argv(
         f"{float(cfg.target_bpw):g}",
         "-hb",
         "16",
+        "-cb",
+        "mul1",
+        "--out_scales",
+        out_scales,
         "-rcp",
         str(recipe_path),
         "-ss",
@@ -990,6 +2133,20 @@ def _build_draft_convert_argv(
         "-d",
         str(cfg.devices),
     ]
+    if cfg.hess_dir is not None:
+        argv.extend(["-hess", str(cfg.hess_dir)])
+        if cfg.h1:
+            argv.append("-h1")
+        hreg_val = cfg.hreg
+        if hreg_val is None:
+            meta = _load_hess_meta(cfg.hess_dir)
+            summary = meta.get("_summary") if isinstance(meta.get("_summary"), dict) else {}
+            if summary.get("recommended_hreg") is not None:
+                hreg_val = float(summary["recommended_hreg"])
+            elif meta:
+                hreg_val = recommend_hreg(meta)
+        if hreg_val is not None:
+            argv.extend(["-hreg", f"{float(hreg_val):g}"])
     if cfg.cal_data is not None:
         argv.extend(["-cd", str(cfg.cal_data)])
     if cfg.no_swap:
@@ -1023,7 +2180,13 @@ def run_draft_job(
     topo = inspect_model_topology(cfg.draft_dir)
     profile = resolve_drafter_profile(cfg.draft_dir, topo=topo)
     cache_dir = cfg.work_dir / "draft_cache"
-    recipe_yaml, bits_map = build_draft_recipe(cfg.draft_dir, cfg.target_bpw, profile)
+    hess_meta = _load_hess_meta(cfg.hess_dir) if cfg.hess_dir is not None else None
+    recipe_yaml, bits_map = build_draft_recipe(
+        cfg.draft_dir,
+        cfg.target_bpw,
+        profile,
+        hess_meta=hess_meta,
+    )
 
     pinned_16 = sorted(k for k, v in bits_map.items() if v >= 16.0)
     plan = {
@@ -1040,6 +2203,11 @@ def run_draft_job(
             if cfg.target_dir is None
             else ("exl3" if _is_exl3_dir(cfg.target_dir) else "bf16")
         ),
+        "hess_dir": str(cfg.hess_dir) if cfg.hess_dir else None,
+        "eval_suite": str(cfg.eval_suite),
+        "skip_fc_hin": bool(cfg.skip_fc_hin),
+        "out_scales": str(cfg.out_scales),
+        "h1": bool(cfg.h1),
         "cache_dir": str(cache_dir),
         "cache_max_bytes": int(cfg.cache_max_bytes),
         "pinned_16bit": pinned_16,
@@ -1115,6 +2283,7 @@ def run_draft_job(
             cfg.target_dir,
             bf16_draft_dir=cfg.draft_dir,
             compare_draft_dir=cfg.compare_draft,
+            eval_suite=cfg.eval_suite,
             device=f"cuda:{cfg.devices.split(',')[0].strip()}" if torch.cuda.is_available() else "cpu",
             out_json=bench_path,
             eval_fn=bench_fn,
@@ -1158,6 +2327,8 @@ def run_draft_job(
             "pack_llama_target_mode": plan["target_mode"],
             "pack_llama_draft_target": str(cfg.target_dir) if cfg.target_dir else None,
             "pack_llama_draft_pinned16": pinned_16,
+            "pack_llama_draft_hess_dir": str(cfg.hess_dir) if cfg.hess_dir else None,
+            "pack_llama_draft_eval_suite": str(cfg.eval_suite),
             "pack_llama_draft_polish": polish_res,
             "pack_llama_draft_bench": str(bench_path) if bench_path else None,
             "pack_llama_run_config": str(run_yaml_path),

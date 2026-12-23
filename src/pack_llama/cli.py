@@ -259,6 +259,12 @@ def _cmd_draft(args: argparse.Namespace) -> int:
         polish_mode=str(args.polish),
         run_bench=not bool(args.no_bench),
         compare_draft=Path(args.compare_draft) if args.compare_draft else None,
+        hess_dir=Path(args.hessians) if args.hessians else None,
+        eval_suite=str(args.eval_suite),
+        skip_fc_hin=not bool(args.include_fc_hin),
+        out_scales=str(args.out_scales),
+        h1=bool(args.h1),
+        hreg=float(args.hreg) if args.hreg is not None else None,
         shard_size_mb=int(args.shard_size),
         no_swap=bool(args.no_swap),
         resume=bool(args.resume),
@@ -475,7 +481,15 @@ def build_parser() -> argparse.ArgumentParser:
     drf.add_argument("-d", "--devices", dest="devices", default="0", help="CUDA device index list (default: 0)")
     drf.add_argument("--effort", choices=EFFORT_CHOICES, default="max", help="Quality/memory preset (default: max)")
     drf.add_argument("--polish", choices=("off", "ridge"), default="ridge", help="Draft polish mode (default: ridge)")
-    drf.add_argument("--no-bench", action="store_true", help="Skip the built-in 8-prompt tau/tok/s benchmark")
+    drf.add_argument("-hess", "--hessians", dest="hessians", default=None, help="Precomputed draft Hessian directory (<key>.safetensors with hin and/or hout_diag)")
+    drf.add_argument("--eval-suite", choices=("quick", "50"), default="quick", help="Tau benchmark suite: quick (8 prompts) or 50 (disjoint 50-prompt gate)")
+    fc_grp = drf.add_mutually_exclusive_group()
+    fc_grp.add_argument("--skip-fc-hin", action="store_true", default=True, help="Skip H_in for wide fc projection (default: on)")
+    fc_grp.add_argument("--include-fc-hin", action="store_true", default=False, help="Include OAS-shrunk H_in for wide fc projection")
+    drf.add_argument("--out-scales", choices=("auto", "yaqa"), default="auto", help="Output channel scales (auto switches to yaqa when hout_diag is present)")
+    drf.add_argument("--h1", action="store_true", help="Pass -h1 (--hessians_one_sided) to exllamav3 convert_model")
+    drf.add_argument("-hreg", "--hreg", dest="hreg", type=float, default=None, help="Override exllamav3 -hreg (defaults to _draft_hess_meta.json recommended_hreg)")
+    drf.add_argument("--no-bench", action="store_true", help="Skip the built-in speculative tau/tok/s benchmark")
     drf.add_argument("--compare-draft", default=None, help="Optional baseline EXL3 drafter to compare tau/tok/s against")
     drf.add_argument("--no-swap", action="store_true", help="Keep Hessians on GPU instead of swapping to CPU RAM")
     drf.add_argument("-r", "--resume", dest="resume", action="store_true", help="Resume an interrupted draft conversion job")
