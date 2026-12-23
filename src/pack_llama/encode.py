@@ -1305,15 +1305,27 @@ def _try_kron_refit_single(
             w_t, q_t, h_t, ho, r_ones, c_ones, rounds=rounds, su_max_abs=su_max_abs, return_losses=True
         )
         r_16, c_16, e_before, e_after, den_raw = res_refit  # type: ignore[misc]
-        if e_after <= e_before:
+        if e_after <= e_before and bool((r_16 > 0).all()) and bool((c_16 > 0).all()):
             den_e = max(den_raw, 1e-30)
+            su_f = su_t.detach().to(device=q_t.device, dtype=torch.float32).reshape(k_dim)
+            sv_f = sv_t.detach().to(device=q_t.device, dtype=torch.float32).reshape(n_dim)
+            r_f = r_16.to(device=q_t.device, dtype=torch.float32).reshape(k_dim)
+            c_f = c_16.to(device=q_t.device, dtype=torch.float32).reshape(n_dim)
+            # Snap stored suh/svh directly to FP16 so quantized scales match the effective multiplier.
+            su_16 = (su_f * r_f).to(torch.float16).to(torch.float32)
+            sv_16 = (sv_f * c_f).to(torch.float16).to(torch.float32)
+            r_eff = torch.where(su_f.abs() > 1e-12, su_16 / su_f.clamp(min=1e-12).copysign(su_f), r_f)
+            c_eff = torch.where(sv_f.abs() > 1e-12, sv_16 / sv_f.clamp(min=1e-12).copysign(sv_f), c_f)
+            if not (bool((r_eff > 0).all()) and bool((c_eff > 0).all())):
+                r_eff, c_eff = r_f, c_f
+                su_16, sv_16 = su_f * r_f, sv_f * c_f
             q_new = (
                 q_t
-                * r_16.to(device=q_t.device, dtype=q_t.dtype).view(k_dim, 1)
-                * c_16.to(device=q_t.device, dtype=q_t.dtype).view(1, n_dim)
+                * r_eff.to(device=q_t.device, dtype=q_t.dtype).view(k_dim, 1)
+                * c_eff.to(device=q_t.device, dtype=q_t.dtype).view(1, n_dim)
             )
-            su_new = (su_t.float().reshape(-1) * r_16.to(device=su_t.device, dtype=torch.float32)).to(su_t.dtype).view(su_t.shape)
-            sv_new = (sv_t.float().reshape(-1) * c_16.to(device=sv_t.device, dtype=torch.float32)).to(sv_t.dtype).view(sv_t.shape)
+            su_new = su_16.to(device=su_t.device, dtype=su_t.dtype).view(su_t.shape)
+            sv_new = sv_16.to(device=sv_t.device, dtype=sv_t.dtype).view(sv_t.shape)
             return q_new, su_new, sv_new, float(e_before / den_e), float(e_after / den_e)
     except RuntimeError:
         return None
@@ -1413,6 +1425,36 @@ def install_exl3_hooks(
                     _TLS.H_out = quant_args.get("H_out")
                     _TLS.x_max_abs = quant_args.get("x_max_abs")
 
+                    had_k = int(getattr(mod, "had_k", 128))
+                    had_n = int(getattr(mod, "had_n", 128))
+                    if (
+                        active_cfg.enable_sign_search
+                        and active_cfg.sign_search_trials > 1
+                        and weight.ndim == 2
+                        and weight.shape[0] % had_k == 0
+                        and weight.shape[1] % had_n == 0
+                    ):
+                        # Evaluate kurtosis on row/col-normalized weights so sign search reflects post-scale geometry.
+                        w_ss = weight.detach().to(torch.float32)
+                        r_sc = w_ss.square().mean(dim=1, keepdim=True).sqrt().clamp(min=1e-6)
+                        c_sc = (w_ss / r_sc).square().mean(dim=0, keepdim=True).sqrt().clamp(min=1e-6)
+                        w_norm = w_ss / (r_sc * c_sc)
+                        su_cand, sv_cand, _ss_meta = select_low_kurtosis_hadamard_signs(
+                            w_norm,
+                            su_in,
+                            sv_in,
+                            had_k=had_k,
+                            had_n=had_n,
+                            num_trials=int(active_cfg.sign_search_trials),
+                            seed=int(quant_args.get("seed", 0)),
+                        )
+                        if bool(quant_args.get("scaled_hessian", True)):
+                            su_in = su_cand
+                        sv_in = sv_cand
+                        # Propagate sign-searched su_in/sv_in even if falling through to orig_regularize.
+                        args = (args[0], su_in, sv_in, *args[3:])
+                        entry["calls"]["sign_search"] = entry["calls"].get("sign_search", 0) + 1
+
                     if not q_fallback and H_diag.numel() == weight.shape[0]:
                         hc_cache: dict[tuple[Any, ...], float] = entry.setdefault("h_cond_cache", {})
                         hc_ver = -1 if H_diag.is_inference() else int(H_diag._version)
@@ -1425,29 +1467,18 @@ def install_exl3_hooks(
                                 hc_cache.clear()
                             hc_cache[hc_key] = h_cond
                         use_eh14 = _is_gdn_out_role(role) or (h_cond >= active_cfg.eh14_cond_threshold)
+                        if not use_eh14 and weight.ndim == 2:
+                            # Cauchy-Schwarz optimality ratio: (mean(sqrt(e*h)))^2 / mean(e*h) <= 0.92.
+                            e_chk = weight.detach().to(torch.float32).square().mean(dim=1).clamp(min=1e-12)
+                            h_chk = H_diag.detach().to(device=weight.device, dtype=torch.float32).clamp(min=1e-12)
+                            eh = e_chk * h_chk
+                            cs_ratio = float(((eh.sqrt().mean().square()) / eh.mean().clamp(min=1e-30)).item())
+                            if cs_ratio <= 0.92:
+                                use_eh14 = True
                     else:
                         use_eh14 = False
 
                     if use_eh14:
-                        had_k = int(getattr(mod, "had_k", 128))
-                        had_n = int(getattr(mod, "had_n", 128))
-                        if (
-                            active_cfg.enable_sign_search
-                            and active_cfg.sign_search_trials > 1
-                            and weight.ndim == 2
-                            and weight.shape[0] % had_k == 0
-                            and weight.shape[1] % had_n == 0
-                        ):
-                            su_in, sv_in, _ss_meta = select_low_kurtosis_hadamard_signs(
-                                weight,
-                                su_in,
-                                sv_in,
-                                had_k=had_k,
-                                had_n=had_n,
-                                num_trials=int(active_cfg.sign_search_trials),
-                                seed=int(quant_args.get("seed", 0)),
-                            )
-                            entry["calls"]["sign_search"] = entry["calls"].get("sign_search", 0) + 1
                         codebook_scale = float(getattr(mod, "codebook_scale", 1.00031))
                         force_out_scales = quant_args.get("apply_out_scales")
                         quant_args["out_scales_hessian"] = False
@@ -1488,19 +1519,9 @@ def install_exl3_hooks(
                             sv = sv.clone()
                             sv[zero_out_scales] = 0.0
 
-                        # Synergy X1 + Sinkhorn-Fisher: weight e_u by normalized out_hessian_diag
-                        # BEFORE blockwise_preapply_had_r_ rotates the output column basis.
-                        ho_diag_t = quant_args.get("out_hessian_diag")
-                        if (
-                            active_cfg.enable_sinkhorn_fisher
-                            and isinstance(ho_diag_t, torch.Tensor)
-                            and ho_diag_t.numel() == weight.shape[1]
-                        ):
-                            ho_w = ho_diag_t.detach().to(device=weight.device, dtype=torch.float32).clamp(min=1e-12)
-                            ho_w = (ho_w / ho_w.mean().clamp(min=1e-12)).view(1, -1)
-                            e_u = (weight.float().square() * ho_w).mean(dim=1, keepdim=True)
-                        else:
-                            e_u = weight.float().square().mean(dim=1, keepdim=True)
+                        # After dividing by YAQA sv, right-Hadamard mixes columns uniformly, so
+                        # row energy e_u is unweighted post-sv mean square (do not double-count ho_w).
+                        e_u = weight.float().square().mean(dim=1, keepdim=True)
 
                         mod.blockwise_preapply_had_r_(weight, had_n)
 
@@ -1508,11 +1529,13 @@ def install_exl3_hooks(
                         h_d = H_diag.detach().to(device=weight.device, dtype=torch.float32).clamp(min=1e-12)
                         h_norm = (h_d / h_d.mean().clamp(min=1e-12) + 0.02).view(-1, 1)
                         in_channel_scales = (e_u.clamp(min=1e-30) / h_norm).pow(0.25)
-                        # Match global mean magnitude to block_rms so g_scale_gss stays centered
+                        # Match global mean magnitude to block_rms and bound relative ratio to [0.4, 2.5].
                         valid_rows = e_u >= 1e-30
                         if bool(valid_rows.any()):
                             scale_match = rms_ref[valid_rows].mean().clamp(min=1e-12) / in_channel_scales[valid_rows].mean().clamp(min=1e-12)
                             in_channel_scales = in_channel_scales * scale_match
+                            rel = (in_channel_scales / rms_ref.clamp(min=1e-12)).clamp(min=0.4, max=2.5)
+                            in_channel_scales = rel * rms_ref
                         in_channel_scales[~valid_rows] = 0.1
 
                         su = (su_in * in_channel_scales / (-codebook_scale) + 1e-10).float()
@@ -1647,7 +1670,6 @@ def install_exl3_hooks(
                 _TLS.x_max_abs = None
                 if (
                     active_cfg.enable_kron_refit
-                    and ho is not None
                     and len(args) >= 5
                     and isinstance(args[0], torch.Tensor)
                     and isinstance(args[1], torch.Tensor)
@@ -1656,23 +1678,26 @@ def install_exl3_hooks(
                     and isinstance(args[4], torch.Tensor)
                 ):
                     w_t, q_t, h_t, su_t, sv_t = args[0], args[1], args[2], args[3], args[4]
-                    _pop_su_meta(su_t, w_t.shape[0], w_t.shape[1])
-                    rounds = int(args[5]) if len(args) >= 6 else int(kwargs.get("rounds", active_cfg.refit_rounds))
-                    kron_res = _try_kron_refit_single(
-                        w_t,
-                        q_t,
-                        h_t,
-                        su_t,
-                        sv_t,
-                        ho,
-                        x_max_tls,
-                        rounds=rounds,
-                        active_cfg=active_cfg,
-                    )
-                    if kron_res is not None:
-                        entry["calls"]["kron_refit_pos"] = entry["calls"].get("kron_refit_pos", 0) + 1
-                        entry["calls"]["kron_refit"] = entry["calls"].get("kron_refit", 0) + 1
-                        return kron_res
+                    ho_meta, xm_meta = _pop_su_meta(su_t, w_t.shape[0], w_t.shape[1])
+                    ho_eff = ho_meta if ho_meta is not None else ho
+                    xm_eff = xm_meta if xm_meta is not None else x_max_tls
+                    if ho_eff is not None:
+                        rounds = int(args[5]) if len(args) >= 6 else int(kwargs.get("rounds", active_cfg.refit_rounds))
+                        kron_res = _try_kron_refit_single(
+                            w_t,
+                            q_t,
+                            h_t,
+                            su_t,
+                            sv_t,
+                            ho_eff,
+                            xm_eff,
+                            rounds=rounds,
+                            active_cfg=active_cfg,
+                        )
+                        if kron_res is not None:
+                            entry["calls"]["kron_refit_pos"] = entry["calls"].get("kron_refit_pos", 0) + 1
+                            entry["calls"]["kron_refit"] = entry["calls"].get("kron_refit", 0) + 1
+                            return kron_res
                 return orig_refit(*args, **kwargs)
 
             mod.refit_scales = _wrapped_refit_scales
@@ -1966,6 +1991,7 @@ def apply_block_vo_diagonal_transform(
     o_hin: torch.Tensor | None = None,
     clamp_min: float = 0.25,
     clamp_max: float = 4.0,
+    v_hout_div_out: dict[str, torch.Tensor] | None = None,
 ) -> bool:
     """Apply exact Diagonal V <-> O balancing on a TransformerBlock before quantizing V and O.
 
@@ -2088,6 +2114,10 @@ def apply_block_vo_diagonal_transform(
         else:
             h_o.mul_(d_h.unsqueeze(1))
             h_o.mul_(d_h.unsqueeze(0))
+        if v_hout_div_out is not None:
+            v_key_str = str(getattr(v_lin, "key", ""))
+            if v_key_str:
+                v_hout_div_out[v_key_str] = d_kv.detach().to(device="cpu", dtype=torch.float32).square()
     return True
 
 
@@ -2188,6 +2218,17 @@ def install_block_vo_hooks(
     stats = {"vo_applied": 0}
     override_lock = threading.Lock()
     hin_overrides: dict[str, torch.Tensor] = {}
+    v_hout_divs: dict[str, torch.Tensor] = {}
+
+    def _rescale_hout_tensor(hout_t: Any, div_sq: torch.Tensor) -> Any:
+        if not isinstance(hout_t, torch.Tensor):
+            return hout_t
+        if hout_t.ndim == 1 and hout_t.numel() == div_sq.numel():
+            return (hout_t.float() / div_sq.to(device=hout_t.device, dtype=torch.float32).clamp(min=1e-12)).to(hout_t.dtype)
+        if hout_t.ndim == 2 and hout_t.shape[0] == div_sq.numel() and hout_t.shape[1] == div_sq.numel():
+            inv_d = div_sq.to(device=hout_t.device, dtype=torch.float32).clamp(min=1e-12).rsqrt()
+            return (hout_t.float() * inv_d.unsqueeze(1) * inv_d.unsqueeze(0)).to(hout_t.dtype)
+        return hout_t
 
     orig_get_h_data = getattr(convert_mod, "get_H_data", None)
     if orig_get_h_data is not None:
@@ -2198,14 +2239,42 @@ def install_block_vo_hooks(
             lin_key = str(getattr(linear, "key", ""))
             with override_lock:
                 h_ov = hin_overrides.get(lin_key)
+                v_div = v_hout_divs.get(lin_key)
             if h_ov is not None and not state and isinstance(hd, dict):
                 hd["H"] = h_ov
                 hd["count"] = 1
                 if not hd.get("H_swap_device"):
                     hd["H_swap_device"] = getattr(linear, "device", None)
+            if v_div is not None and hout is not None:
+                if isinstance(hout, dict):
+                    hout = dict(hout)
+                    for hk in ("hout_diag", "H_out", "hout"):
+                        if hk in hout and isinstance(hout[hk], torch.Tensor):
+                            hout[hk] = _rescale_hout_tensor(hout[hk], v_div)
+                elif isinstance(hout, torch.Tensor):
+                    hout = _rescale_hout_tensor(hout, v_div)
             return hd, hout
 
         convert_mod.get_H_data = _wrapped_get_h_data
+
+    orig_get_out_diags = getattr(convert_mod, "get_out_hessian_diags", None)
+    if orig_get_out_diags is not None:
+        originals["get_out_hessian_diags"] = orig_get_out_diags
+
+        def _wrapped_get_out_diags(*args: Any, **kwargs: Any) -> Any:
+            diags = orig_get_out_diags(*args, **kwargs)
+            if isinstance(diags, dict):
+                with override_lock:
+                    cur_divs = dict(v_hout_divs)
+                if cur_divs:
+                    out_d = dict(diags)
+                    for vk, d_sq in cur_divs.items():
+                        if vk in out_d and isinstance(out_d[vk], torch.Tensor):
+                            out_d[vk] = _rescale_hout_tensor(out_d[vk], d_sq)
+                    return out_d
+            return diags
+
+        convert_mod.get_out_hessian_diags = _wrapped_get_out_diags
 
     for fn_name in ("quantize_linears_single", "quantize_linears_parallel"):
         if hasattr(convert_mod, fn_name):
@@ -2216,11 +2285,17 @@ def install_block_vo_hooks(
                 def _wrapped(*args: Any, **kwargs: Any) -> Any:
                     # Signature: (args, linears, config, strategy, idx, devices, device_ratios, capture_H, ...)
                     ov_key: str | None = None
+                    local_v_divs: dict[str, torch.Tensor] = {}
                     if len(args) >= 8 and isinstance(args[1], list) and isinstance(args[7], dict):
                         o_hout_diag = _load_o_hout_diag(args[0], args[1])
                         cfg_hd = getattr(args[2], "head_dim", None)
                         if apply_block_vo_diagonal_transform(
-                            args[1], args[7], traits=traits, o_hout_diag=o_hout_diag, head_dim=cfg_hd
+                            args[1],
+                            args[7],
+                            traits=traits,
+                            o_hout_diag=o_hout_diag,
+                            head_dim=cfg_hd,
+                            v_hout_div_out=local_v_divs,
                         ):
                             stats["vo_applied"] += 1
                     elif (
@@ -2247,22 +2322,29 @@ def install_block_vo_hooks(
                                 o_hout_diag=o_hout_diag,
                                 head_dim=cfg_hd,
                                 o_hin=h_o_ext,
+                                v_hout_div_out=local_v_divs,
                             ):
                                 with override_lock:
                                     hin_overrides[o_key] = h_o_ext
                                 ov_key = o_key
                                 stats["vo_applied"] += 1
+                    if local_v_divs:
+                        with override_lock:
+                            v_hout_divs.update(local_v_divs)
                     try:
                         return orig(*args, **kwargs)
                     finally:
-                        if ov_key is not None:
+                        if ov_key is not None or local_v_divs:
                             with override_lock:
-                                hin_overrides.pop(ov_key, None)
+                                if ov_key is not None:
+                                    hin_overrides.pop(ov_key, None)
+                                for vk in local_v_divs:
+                                    v_hout_divs.pop(vk, None)
 
                 return _wrapped
 
             setattr(convert_mod, fn_name, _make_wrapper(orig_fn))
-    return {"originals": originals, "stats": stats, "hin_overrides": hin_overrides}
+    return {"originals": originals, "stats": stats, "hin_overrides": hin_overrides, "v_hout_divs": v_hout_divs}
 
 
 def remove_block_vo_hooks(convert_mod: Any, handle: dict[str, Any]) -> None:

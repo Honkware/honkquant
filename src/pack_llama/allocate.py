@@ -3996,7 +3996,8 @@ def measure_shaped_noise_sensitivities(
         return ht
 
     @torch.no_grad()
-    def _perturb_linear_shaped(lin: Any, rfn: float, seed: int, L: Any, su: Any) -> tuple[Any, float, float]:
+    def _build_shaped_noise_crn(lin: Any, seed: int, L: Any, su: Any) -> tuple[Any | None, float, float, float]:
+        """Build a single CRN shaped noise tensor (when n <= cols_per_chunk) and exact LDLQ amplification."""
         w = lin.inner.weight
         k, n = w.shape
         Lt = L.mT
@@ -4012,9 +4013,10 @@ def measure_shaped_noise_sensitivities(
         col_scale /= col_scale.square().mean().sqrt().clamp(min=1e-20)
         col_scale.clamp_(min=1e-4)
 
+        # Isotropic reference E[||su_col * col_scale * Z||_F^2] when L = I; sqrt(dw_sq / iso_sq) is exact LDLQ amp.
+        iso_sq = max(float(su_col.square().sum().item()) * float(col_scale.square().sum().item()), 1e-20)
         cols_per_chunk = max(had_k, (1 << 26) // max(k, 1))
 
-        # Single-chunk fast path: generate noise once, retain x, scale & apply without re-running solve_triangular/Hadamard.
         if n <= cols_per_chunk:
             gen = torch.Generator(device=w.device)
             gen.manual_seed(seed)
@@ -4025,40 +4027,73 @@ def measure_shaped_noise_sensitivities(
             x *= su_col
             x *= col_scale.unsqueeze(0)
             dw_sq = max(float(x.square().sum().item()), 1e-20)
-            factor = float(rfn) * math.sqrt(w_sq / dw_sq)
-            saved = w.detach().clone()
-            w.copy_((w.float() + x * factor).to(w.dtype))
-            del x
-        else:
-            def _noise_pass(apply_factor: float | None) -> float:
-                gen = torch.Generator(device=w.device)
-                gen.manual_seed(seed)
-                total_sq = 0.0
-                for a in range(0, n, cols_per_chunk):
-                    b = min(a + cols_per_chunk, n)
-                    eta = torch.randn((k, b - a), generator=gen, device=w.device, dtype=torch.float32)
-                    x = torch.linalg.solve_triangular(Lt, eta, upper=True, unitriangular=True)
-                    del eta
-                    x = (had_t @ x.view(k // had_k, had_k, b - a)).view(k, b - a)
-                    x *= su_col
-                    x *= col_scale[a:b].unsqueeze(0)
-                    if apply_factor is None:
-                        total_sq += float(x.square().sum().item())
-                    else:
-                        w[:, a:b] = (w[:, a:b].float() + x * apply_factor).to(w.dtype)
-                    del x
-                return total_sq
+            ldlq_amp = min(max(math.sqrt(dw_sq / iso_sq), 0.75), 4.0)
+            return x, dw_sq, w_sq, ldlq_amp
 
-            dw_sq = max(_noise_pass(None), 1e-20)
-            factor = float(rfn) * math.sqrt(w_sq / dw_sq)
-            saved = w.detach().clone()
-            _noise_pass(factor)
+        gen = torch.Generator(device=w.device)
+        gen.manual_seed(seed)
+        dw_sq = 0.0
+        for a in range(0, n, cols_per_chunk):
+            b = min(a + cols_per_chunk, n)
+            eta = torch.randn((k, b - a), generator=gen, device=w.device, dtype=torch.float32)
+            xc = torch.linalg.solve_triangular(Lt, eta, upper=True, unitriangular=True)
+            del eta
+            xc = (had_t @ xc.view(k // had_k, had_k, b - a)).view(k, b - a)
+            xc *= su_col
+            xc *= col_scale[a:b].unsqueeze(0)
+            dw_sq += float(xc.square().sum().item())
+            del xc
+        dw_sq = max(dw_sq, 1e-20)
+        ldlq_amp = min(max(math.sqrt(dw_sq / iso_sq), 0.75), 4.0)
+        return None, dw_sq, w_sq, ldlq_amp
+
+    @torch.no_grad()
+    def _apply_shaped_noise_crn(
+        lin: Any,
+        saved: Any,
+        rfn: float,
+        seed: int,
+        L: Any,
+        su: Any,
+        x_cached: Any | None,
+        dw_sq: float,
+        w_sq: float,
+    ) -> tuple[float, float]:
+        w = lin.inner.weight
+        k, n = w.shape
+        factor = float(rfn) * math.sqrt(w_sq / max(dw_sq, 1e-20))
+        rows_per_chunk = max(1, (1 << 24) // max(n, 1))
+        if x_cached is not None:
+            w.copy_((saved.float() + x_cached * factor).to(w.dtype))
+        else:
+            Lt = L.mT
+            had_t = _get_had_t(w.device)
+            su_col = su.view(k, 1).to(w.device, dtype=torch.float32)
+            col_sq = torch.zeros(n, dtype=torch.float32, device=w.device)
+            for a in range(0, k, rows_per_chunk):
+                col_sq += saved[a : a + rows_per_chunk].float().square().sum(dim=0)
+            col_scale = col_sq.sqrt()
+            col_scale /= col_scale.square().mean().sqrt().clamp(min=1e-20)
+            col_scale.clamp_(min=1e-4)
+            cols_per_chunk = max(had_k, (1 << 26) // max(k, 1))
+            gen = torch.Generator(device=w.device)
+            gen.manual_seed(seed)
+            for a in range(0, n, cols_per_chunk):
+                b = min(a + cols_per_chunk, n)
+                eta = torch.randn((k, b - a), generator=gen, device=w.device, dtype=torch.float32)
+                xc = torch.linalg.solve_triangular(Lt, eta, upper=True, unitriangular=True)
+                del eta
+                xc = (had_t @ xc.view(k // had_k, had_k, b - a)).view(k, b - a)
+                xc *= su_col
+                xc *= col_scale[a:b].unsqueeze(0)
+                w[:, a:b] = (saved[:, a:b].float() + xc * factor).to(w.dtype)
+                del xc
 
         err_sq = 0.0
         for a in range(0, k, rows_per_chunk):
             b = min(a + rows_per_chunk, k)
             err_sq += float((w[a:b].float() - saved[a:b].float()).square().sum().item())
-        return saved, math.sqrt(err_sq / w_sq), math.sqrt(w_sq)
+        return math.sqrt(err_sq / w_sq), math.sqrt(w_sq)
 
     def _unpack_step(step: Any) -> tuple[Any, Any]:
         if isinstance(step, tuple):
@@ -4356,81 +4391,144 @@ def measure_shaped_noise_sensitivities(
                     for tkey, lins, qbk in tlist:
                         idx_counter += 1
                         numel = sum(int(lin.inner.weight.numel()) for lin in lins)
-                        anchors = [
-                            _estimate_scalar_rfn_anchor(
-                                lin.inner.weight,
-                                su=factors[id(lin)][1] if id(lin) in factors else None,
+                        # Precompute CRN noise tensor + analytical LDLQ-conditioned 3-bpw RFN anchor ONCE per member.
+                        member_specs: list[dict[str, Any]] = []
+                        anchor_w_sq_sum = 0.0
+                        anchor_err_sq_sum = 0.0
+                        for mi, lin in enumerate(lins):
+                            fid = id(lin)
+                            seed = (idx_counter * 1009 + mi * 17) & 0x7FFFFFFF
+                            sw = lin.inner.weight.detach().clone()
+                            base_anchor = _estimate_scalar_rfn_anchor(
+                                sw,
+                                su=factors[fid][1] if fid in factors else None,
                                 had_k=had_k,
                                 base_rfn=hi_val,
                             )
-                            for lin in lins
-                        ]
-                        t_rfn_hi = float(sum(anchors) / max(len(anchors), 1))
-                        t_rfn_lo = t_rfn_hi * (lo_val / max(hi_val, 1e-12))
-                        t_levels: list[dict[str, Any]] = []
-                        for li, rfn_lvl in enumerate((t_rfn_hi, t_rfn_lo)):
-                            saved_ws: list[tuple[Any, Any]] = []
-                            err_sq = 0.0
-                            w_sq = 0.0
-                            shaped_ok = True
-                            for mi, lin in enumerate(lins):
-                                fid = id(lin)
-                                seed = (idx_counter * 1009 + li * 97 + mi * 17) & 0x7FFFFFFF
-                                if fid in factors:
-                                    L_mat, su_vec = factors[fid]
-                                    sw, r_act, wn = _perturb_linear_shaped(lin, rfn_lvl, seed, L_mat, su_vec)
-                                else:
-                                    shaped_ok = False
-                                    sw = lin.inner.weight.detach().clone()
-                                    r_act = float(rfn_lvl)
-                                    wn = float(sw.float().norm().item())
-                                    noise = torch.randn_like(sw.float())
-                                    scale = rfn_lvl * (wn / max(float(noise.norm().item()), 1e-20))
-                                    lin.inner.weight.copy_((sw.float() + noise * scale).to(sw.dtype))
-                                saved_ws.append((lin, sw))
-                                err_sq += (r_act * wn) ** 2
-                                w_sq += wn**2
-
-                            if direct_head_kls is not None and head_spec is not None and len(saved_ws) == 1:
-                                _w_cur, pre_sc, sc_val = head_spec
-                                kl_direct = _branch_kl_from_hidden(
-                                    in_eval,
-                                    saved_ws[0][0].inner.weight,
-                                    saved_ws[0][1],
-                                    pre_scale=pre_sc,
-                                    softcap=sc_val,
-                                    dev=primary_dev,
+                            if fid in factors:
+                                L_mat, su_vec = factors[fid]
+                                x_crn, dw_sq, w_sq_m, ldlq_amp = _build_shaped_noise_crn(lin, seed, L_mat, su_vec)
+                                m_anchor = min(max(base_anchor * ldlq_amp, 0.04), 0.45)
+                                member_specs.append(
+                                    {
+                                        "lin": lin,
+                                        "saved": sw,
+                                        "seed": seed,
+                                        "shaped": True,
+                                        "L": L_mat,
+                                        "su": su_vec,
+                                        "x_crn": x_crn,
+                                        "dw_sq": dw_sq,
+                                        "w_sq": w_sq_m,
+                                        "anchor_rfn": m_anchor,
+                                    }
                                 )
-                                direct_head_kls.append(kl_direct)
                             else:
-                                p_eval_rows = [{} for _ in eval_seqs]
-                                out_b = _run_rows(
-                                    mod,
-                                    inst,
-                                    in_eval,
-                                    p_eval_rows,
-                                    eval_seqs,
-                                    step_idx=step_idx,
-                                    keep_on_dev=keep_branch_gpu,
+                                w_sq_m = max(float(sw.float().square().sum().item()), 1e-20)
+                                gen_u = torch.Generator(device=sw.device)
+                                gen_u.manual_seed(seed)
+                                x_u = torch.randn(sw.shape, generator=gen_u, device=sw.device, dtype=torch.float32)
+                                dw_sq = max(float(x_u.square().sum().item()), 1e-20)
+                                m_anchor = min(max(base_anchor, 0.04), 0.45)
+                                member_specs.append(
+                                    {
+                                        "lin": lin,
+                                        "saved": sw,
+                                        "seed": seed,
+                                        "shaped": False,
+                                        "L": None,
+                                        "su": None,
+                                        "x_crn": x_u,
+                                        "dw_sq": dw_sq,
+                                        "w_sq": w_sq_m,
+                                        "anchor_rfn": m_anchor,
+                                    }
                                 )
-                                branch_states.append(out_b)
-                            for lin, sw in saved_ws:
-                                lin.inner.weight.copy_(sw)
-                                del sw
-                            t_levels.append(
-                                {
-                                    "rfn": float(rfn_lvl),
-                                    "rfn_actual": math.sqrt(err_sq / max(w_sq, 1e-20)),
-                                    "draw": 0,
-                                    "kld": 0.0,
-                                    "shaped": shaped_ok,
-                                }
-                            )
+                            anchor_w_sq_sum += w_sq_m
+                            anchor_err_sq_sum += w_sq_m * (m_anchor**2)
+
+                        group_anchor_rfn = math.sqrt(anchor_err_sq_sum / max(anchor_w_sq_sum, 1e-20))
+                        lo_ratio = lo_val / max(hi_val, 1e-12)
+                        t_levels: list[dict[str, Any]] = []
+                        try:
+                            for lvl_scale in (1.0, lo_ratio):
+                                err_sq = 0.0
+                                w_sq = 0.0
+                                shaped_ok = True
+                                for spec in member_specs:
+                                    lin = spec["lin"]
+                                    sw = spec["saved"]
+                                    m_rfn = spec["anchor_rfn"] * lvl_scale
+                                    if spec["shaped"]:
+                                        r_act, wn = _apply_shaped_noise_crn(
+                                            lin,
+                                            sw,
+                                            m_rfn,
+                                            spec["seed"],
+                                            spec["L"],
+                                            spec["su"],
+                                            spec["x_crn"],
+                                            spec["dw_sq"],
+                                            spec["w_sq"],
+                                        )
+                                    else:
+                                        shaped_ok = False
+                                        wn = math.sqrt(spec["w_sq"])
+                                        sc_u = m_rfn * math.sqrt(spec["w_sq"] / max(spec["dw_sq"], 1e-20))
+                                        lin.inner.weight.copy_((sw.float() + spec["x_crn"] * sc_u).to(sw.dtype))
+                                        r_act = float(
+                                            (lin.inner.weight.float() - sw.float()).norm().item() / max(wn, 1e-20)
+                                        )
+                                    err_sq += (r_act * wn) ** 2
+                                    w_sq += wn**2
+
+                                if direct_head_kls is not None and head_spec is not None and len(member_specs) == 1:
+                                    _w_cur, pre_sc, sc_val = head_spec
+                                    kl_direct = _branch_kl_from_hidden(
+                                        in_eval,
+                                        member_specs[0]["lin"].inner.weight,
+                                        member_specs[0]["saved"],
+                                        pre_scale=pre_sc,
+                                        softcap=sc_val,
+                                        dev=primary_dev,
+                                    )
+                                    direct_head_kls.append(kl_direct)
+                                else:
+                                    p_eval_rows = [{} for _ in eval_seqs]
+                                    out_b = _run_rows(
+                                        mod,
+                                        inst,
+                                        in_eval,
+                                        p_eval_rows,
+                                        eval_seqs,
+                                        step_idx=step_idx,
+                                        keep_on_dev=keep_branch_gpu,
+                                    )
+                                    branch_states.append(out_b)
+                                t_levels.append(
+                                    {
+                                        "rfn": float(group_anchor_rfn * lvl_scale),
+                                        "rfn_actual": math.sqrt(err_sq / max(w_sq, 1e-20)),
+                                        "draw": 0,
+                                        "kld": 0.0,
+                                        "shaped": shaped_ok,
+                                    }
+                                )
+                        finally:
+                            for spec in member_specs:
+                                spec["lin"].inner.weight.copy_(spec["saved"])
+                                spec["x_crn"] = None
+                                spec["saved"] = None
+                            del member_specs
+
                         entry: dict[str, Any] = {
                             "idx": idx_counter,
                             "key": tkey,
                             "qbits_key": qbk,
                             "numel": numel,
+                            "anchor_k": 3.0,
+                            "anchor_rfn": float(group_anchor_rfn),
+                            "crn_levels": True,
                             "shaped": all(lv["shaped"] for lv in t_levels),
                             "levels": t_levels,
                         }

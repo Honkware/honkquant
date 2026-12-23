@@ -185,6 +185,7 @@ def _build_quant_config_from_args(args: argparse.Namespace, *, require_bits_or_r
         alloc_mode=str(resolved["alloc_mode"]),
         dry_run=bool(args.dry_run),
         explicit_bits=explicit_bits,
+        sc_general_mix=0.0 if bool(getattr(args, "pure_sc", False)) else float(getattr(args, "sc_general_mix", 0.15)),
         config_path=Path(args.config) if args.config else None,
     )
 
@@ -462,6 +463,8 @@ def build_parser() -> argparse.ArgumentParser:
     sc_p.add_argument("--rfn-probe", default=None, help="Optional rfn.json from sc_rfn_probe.py")
     sc_p.add_argument("--exllamav3-dir", default=None, help="Path to exllamav3 repo containing sc_trace.py/sc_measure.py/sc_optimize.py")
     sc_p.add_argument("--remeasure", action="store_true", help="Re-run sc_measure.py even if noise_attrib.json is cached")
+    sc_p.add_argument("--sc-general-mix", type=float, default=0.15, help="Fraction of general standard_cal_data blended into SC calibration (default: 0.15)")
+    sc_p.add_argument("--pure-sc", action="store_true", help="Disable general corpus blending in SC calibration (equivalent to --sc-general-mix 0.0)")
     sc_p.set_defaults(fn=_cmd_sc)
 
     drf = sub.add_parser(

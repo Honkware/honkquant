@@ -116,6 +116,7 @@ class QuantJobConfig:
     alloc_mode: str = "auto"
     dry_run: bool = False
     explicit_bits: bool = True
+    sc_general_mix: float = 0.15
     config_path: Path | None = None
 
 
@@ -161,7 +162,7 @@ def partition_gpu_pairs(devices: str, *, pair_size: int = 2) -> list[str]:
 
 
 def _clamp_slab_scales(scales: torch.Tensor, slab_size: int = 128) -> torch.Tensor:
-    """Per-128-column-slab RMS normalization preventing mul1 Zipf overload clipping."""
+    """Per-128-column-slab dynamic-range clamp preserving inter-slab / inter-head YAQA scaling."""
     flat = scales.detach().to(torch.float32).reshape(-1)
     n = flat.numel()
     if n == 0:
@@ -171,11 +172,15 @@ def _clamp_slab_scales(scales: torch.Tensor, slab_size: int = 128) -> torch.Tens
     if n_full > 0:
         blocks = flat[:n_full].view(-1, slab_size)
         rms = torch.sqrt((blocks * blocks).mean(dim=1, keepdim=True)).clamp(min=1e-12)
-        out[:n_full] = torch.clamp(blocks / rms, min=0.25, max=4.0).reshape(-1)
+        out[:n_full] = (torch.clamp(blocks / rms, min=0.25, max=4.0) * rms).reshape(-1)
     if n_full < n:
         tail = flat[n_full:]
         rms_t = torch.sqrt((tail * tail).mean()).clamp(min=1e-12)
-        out[n_full:] = torch.clamp(tail / rms_t, min=0.25, max=4.0)
+        out[n_full:] = torch.clamp(tail / rms_t, min=0.25, max=4.0) * rms_t
+    live = out > 1e-12
+    if bool(live.any()):
+        geom_mean = torch.exp(torch.log(out[live]).mean()).clamp(min=1e-12)
+        out[live] = torch.clamp(out[live] / geom_mean, min=0.25, max=4.0)
     return out.reshape(scales.shape).to(scales.dtype)
 
 
@@ -577,7 +582,12 @@ def install_pack_llama_hooks(
                 return wq_new, su_f.view(su.shape), sv_f.view(sv.shape), e_b, e_a
 
             res = orig_refit(weight, weight_q, H, su, sv, *args, **kwargs)
-            if enable_fp16_gauge_balance and isinstance(res, tuple) and len(res) >= 3:
+            if (
+                enable_fp16_gauge_balance
+                and getattr(orig_refit, "__name__", "") != "_wrapped_refit_scales"
+                and isinstance(res, tuple)
+                and len(res) >= 3
+            ):
                 wq_r, su_r, sv_r = res[0], res[1], res[2]
                 su_b, sv_b = balance_fn(su_r, sv_r)
                 su_b = _clamp_su_overflow(su_b, x_max)
@@ -764,6 +774,42 @@ def _format_yaml_recipe(
     return "\n".join(lines) + "\n"
 
 
+def _load_rfn_probe_map(rfn_probe: Path | str | None) -> tuple[float | None, dict[str, tuple[float, float]]]:
+    """Load stock sc_rfn_probe.py JSON into (global_anchor_k, {tensor_key: (rfn, numel)})."""
+    if rfn_probe is None:
+        return None, {}
+    p = Path(rfn_probe)
+    if not p.is_file():
+        return None, {}
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    anchor_k = raw.get("bpw") or raw.get("anchor_k")
+    anchor_k_f = float(anchor_k) if anchor_k is not None else None
+    out: dict[str, tuple[float, float]] = {}
+    tensors = raw.get("tensors")
+    if isinstance(tensors, dict):
+        for k, v in tensors.items():
+            if isinstance(v, dict) and v.get("rfn", 0.0) > 0:
+                out[str(k)] = (float(v["rfn"]), float(v.get("numel", 1.0)))
+            elif isinstance(v, (int, float)) and float(v) > 0:
+                out[str(k)] = (float(v), 1.0)
+    elif isinstance(raw.get("results"), list):
+        for r in raw["results"]:
+            k = str(r.get("key", ""))
+            rfn_v = float(r.get("rfn", 0.0) or 0.0)
+            if k and rfn_v > 0:
+                out[k] = (rfn_v, float(r.get("numel", 1.0)))
+    return anchor_k_f, out
+
+
+def _sc_allowed_bits(target_bpw: float) -> tuple[float, ...]:
+    """Widened EXL3 candidate bitrates matching EXL3-SCP headroom up to 8.0 bpw."""
+    tb = float(target_bpw)
+    pool = (1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0) if tb <= 1.85 else (2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0)
+    lo = max(pool[0], round((tb - 1.5) * 2.0) / 2.0)
+    bits = tuple(b for b in pool if lo <= b <= 8.0)
+    return bits if len(bits) >= 2 else default_allowed_bits(tb)
+
+
 def compile_recipe_from_sc_measure(
     sc_measure_path: Path | str,
     target_bpw: float,
@@ -771,25 +817,37 @@ def compile_recipe_from_sc_measure(
     *,
     default_head_bits: int = 8,
     mtp_bits: float | None = None,
-    vision_bits: int | None = None,
-    bit_ratio: float = 0.5,
-    alpha_shrinkage: float = 0.5,
+    vision_bits: float | None = None,
+    bit_ratio: float = 1.0 / 1.96,
+    alpha_shrinkage: float | None = None,
+    rfn_probe: Path | str | None = None,
+    optimize_head_bits: bool = False,
 ) -> tuple[str, dict[str, float]]:
     """Compile stock exllamav3 YAML recipe from sc_measure/shaped_sens JSON via pack-llama HiGHS MILP.
 
     Enforces QSA/DSA index_qk_proj pinned to K=8, hybrid global NoPE full-attention floors,
-    MultiLinear gate/up lockstep (K_gate == K_up), uniform MoE expert coupling, Empirical-Bayes
-    shrunk per-tensor R-D slopes alpha_t, and grouped `members` expansion into per-tensor overrides.
+    MultiLinear gate/up lockstep (K_gate == K_up), GDP3 sibling coupling, uniform MoE expert
+    coupling, per-tensor RFN anchors (analytical or --rfn-probe), CRN-aware Empirical-Bayes
+    shrunk R-D slopes with piecewise low-bit steepening, optional joint head_bits optimization,
+    and grouped `members` expansion into per-tensor overrides.
     """
     raw = json.loads(Path(sc_measure_path).read_text(encoding="utf-8"))
     results = raw.get("results", [])
     if not results:
         raise ValueError(f"no measurement results found in {sc_measure_path}")
 
+    probe_k, probe_map = _load_rfn_probe_map(rfn_probe)
+
     per_tensor_raw_alpha: list[float | None] = []
     valid_alphas: list[float] = []
+    any_crn = False
+    max_draws = 1
     for r in results:
+        if r.get("crn_levels"):
+            any_crn = True
         lvls = r.get("levels", [])
+        draws_here = {int(lv.get("draw", 0)) for lv in lvls}
+        max_draws = max(max_draws, len(draws_here))
         raw_a: float | None = None
         if len(lvls) >= 2:
             l0, l1 = lvls[0], lvls[-1]
@@ -808,7 +866,12 @@ def compile_recipe_from_sc_measure(
         per_tensor_raw_alpha.append(raw_a)
     median_alpha = sorted(valid_alphas)[len(valid_alphas) // 2] if valid_alphas else 2.0
     median_alpha = max(1.2, min(2.6, median_alpha))
-    base_allowed = default_allowed_bits(target_bpw)
+    eff_shrink = (
+        float(alpha_shrinkage)
+        if alpha_shrinkage is not None
+        else (0.5 if (any_crn or max_draws >= 2) else 0.90)
+    )
+    base_allowed = _sc_allowed_bits(target_bpw)
 
     gdp3_parents = {
         str(r["key"]).rsplit(".", 1)[0]
@@ -826,16 +889,33 @@ def compile_recipe_from_sc_measure(
             members_by_key[key] = members
 
         alpha_t = shrink_per_tensor_alpha(
-            raw_a, median_alpha, shrinkage=alpha_shrinkage, lo=1.2, hi=2.6
+            raw_a, median_alpha, shrinkage=eff_shrink, lo=1.2, hi=2.6
         )
+        alpha_low = max(alpha_t, 2.35)
         log_s = [
             math.log(lv["kld"] / (lv["rfn_actual"] ** alpha_t))
             for lv in lvls
             if lv.get("kld", 0.0) > 0 and lv.get("rfn_actual", 0.0) > 0
         ]
         sens = math.exp(sum(log_s) / len(log_s)) if log_s else 1e-9
+
+        # Resolve per-tensor RFN anchor: explicit rfn_probe (RMS member pooling) > JSON anchor_rfn > default.
         ref_k = float(r.get("anchor_k", 3.0))
         ref_rfn = float(r.get("anchor_rfn", 0.145))
+        if probe_map:
+            if key in probe_map:
+                ref_rfn = probe_map[key][0]
+                if probe_k is not None:
+                    ref_k = probe_k
+            elif members:
+                hits = [probe_map[m] for m in members if m in probe_map]
+                if hits:
+                    num_sq = sum((rv**2) * nw for rv, nw in hits)
+                    den_w = sum(nw for _, nw in hits)
+                    if den_w > 0:
+                        ref_rfn = math.sqrt(num_sq / den_w)
+                        if probe_k is not None:
+                            ref_k = probe_k
 
         is_head = r.get("qbits_key") == "head_bits" or key.endswith("lm_head")
         is_nemochonk = "nemochonk" in topo.arch.lower() or topo.activation_fn == "squared_relu"
@@ -845,8 +925,11 @@ def compile_recipe_from_sc_measure(
         if pinned is not None:
             allowed = (pinned,)
         elif is_head:
-            pinned = float(default_head_bits)
-            allowed = (pinned,)
+            if optimize_head_bits:
+                allowed = (4.0, 5.0, 6.0, 7.0, 8.0)
+            else:
+                pinned = float(default_head_bits)
+                allowed = (pinned,)
         else:
             key_allowed = _apply_hybrid_full_attn_floor(key, base_allowed, float(target_bpw), topo)
             if key_allowed != base_allowed:
@@ -866,7 +949,13 @@ def compile_recipe_from_sc_measure(
             else:
                 allowed = key_allowed
 
-        kl_map = {b: sens * ((ref_rfn * (bit_ratio ** (b - ref_k))) ** alpha_t) for b in allowed}
+        kl_map: dict[float, float] = {}
+        for b in allowed:
+            rfn_b = ref_rfn * (bit_ratio ** (b - ref_k))
+            if b < ref_k:
+                kl_map[b] = sens * (ref_rfn**alpha_t) * ((rfn_b / max(ref_rfn, 1e-12)) ** alpha_low)
+            else:
+                kl_map[b] = sens * (rfn_b**alpha_t)
 
         coupled: str | None = None
         parent_k, _, leaf_k = key.rpartition(".")
@@ -913,7 +1002,7 @@ def compile_recipe_from_sc_measure(
         vision_bits=vision_bits,
         comment_header=(
             f"pack-llama v2 HiGHS MILP recipe ({topo.arch}, target={target_bpw:g} bpw, "
-            f"med_alpha={median_alpha:.3f}, shrink={alpha_shrinkage:.2f})"
+            f"med_alpha={median_alpha:.3f}, shrink={eff_shrink:.2f})"
         ),
     )
     return yaml_text, bits_expanded
@@ -1166,6 +1255,54 @@ def _load_auto_cal_rows(
     cfg_obj = Config.from_directory(str(tok_dir))
     tok = Tokenizer.from_config(cfg_obj)
     return get_default_calibration({"cal_rows": eff_rows, "cal_cols": max_cols}, tok)
+
+
+def _build_mixed_sc_cal_pack(
+    in_dir: Path,
+    sc_trace_path: Path,
+    out_path: Path,
+    *,
+    general_fraction: float = 0.15,
+) -> Path:
+    """Blend (1 - general_fraction) self-gen trace rows with general standard_cal_data rows."""
+    frac = max(0.0, min(0.5, float(general_fraction)))
+    if frac <= 0.0 or not sc_trace_path.is_file():
+        return sc_trace_path
+    from safetensors.torch import load_file as _st_load
+    from safetensors.torch import save_file as _st_save
+
+    sc_t = _st_load(str(sc_trace_path))
+    ids = sc_t.get("input_ids")
+    if ids is None:
+        ids = next(iter(sc_t.values()))
+    n_total, seq_len = int(ids.shape[0]), int(ids.shape[1])
+    n_gen = max(1, min(n_total - 1, int(round(n_total * frac))))
+    gen_rows = _load_auto_cal_rows(in_dir, None, max_rows=n_gen, max_cols=seq_len)
+    if not gen_rows:
+        return sc_trace_path
+    padded_gen: list[torch.Tensor] = []
+    gen_lens: list[int] = []
+    for gr in gen_rows[:n_gen]:
+        r = gr.reshape(1, -1).to(dtype=ids.dtype, device="cpu")
+        if r.shape[1] < seq_len:
+            pad = torch.zeros((1, seq_len - r.shape[1]), dtype=ids.dtype)
+            gen_lens.append(int(r.shape[1]))
+            r = torch.cat([r, pad], dim=1)
+        else:
+            r = r[:, :seq_len]
+            gen_lens.append(seq_len)
+        padded_gen.append(r)
+    n_gen_eff = len(padded_gen)
+    n_sc_eff = max(1, n_total - n_gen_eff)
+    mix_ids = torch.cat([ids[:n_sc_eff].cpu(), *padded_gen], dim=0).contiguous()
+    save_dict: dict[str, torch.Tensor] = {"input_ids": mix_ids}
+    if isinstance(sc_t.get("lengths"), torch.Tensor):
+        sc_lens = sc_t["lengths"][:n_sc_eff].cpu().to(torch.int64)
+        g_lens_t = torch.tensor(gen_lens, dtype=torch.int64)
+        save_dict["lengths"] = torch.cat([sc_lens, g_lens_t], dim=0).contiguous()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _st_save(save_dict, str(out_path))
+    return out_path
 
 
 def parse_device_indices(devices: str | None) -> list[int]:
@@ -2034,7 +2171,7 @@ def run_quant_job(
             elif allow_auto_hout and has_base_weights:
                 try:
                     batches = _load_auto_cal_rows(
-                        cfg.in_dir, cfg.cal_data, max_rows=4, max_cols=512
+                        cfg.in_dir, cfg.cal_data, max_rows=12, max_cols=1024
                     )
                     _measure_hout_diag_with_fallback(
                         cfg.in_dir,
@@ -2066,6 +2203,7 @@ def run_quant_job(
                         default_head_bits=int(round(eff_hb)),
                         mtp_bits=cfg.mtp_bits if topo.has_mtp else None,
                         vision_bits=cfg.vision_bits if topo.has_vision else None,
+                        optimize_head_bits=(cfg.head_bits is None),
                     )
                     recipe_path.parent.mkdir(parents=True, exist_ok=True)
                     recipe_path.write_text(yaml_text, encoding="utf-8")
@@ -2104,15 +2242,22 @@ def run_quant_job(
                 try:
                     from .allocate import measure_shaped_noise_sensitivities
 
-                    eval_batches_s = _load_auto_cal_rows(
-                        cfg.in_dir, cfg.cal_data, max_rows=6, max_cols=1024
+                    # Disjoint 10-row eval + 48-row full-rank H_in capture eliminates down_proj nullspace bias.
+                    all_s_rows = _load_auto_cal_rows(
+                        cfg.in_dir, cfg.cal_data, max_rows=58, max_cols=1024
                     )
+                    if len(all_s_rows) >= 14:
+                        eval_batches_s = all_s_rows[:10]
+                        cal_batches_s = all_s_rows[10:]
+                    else:
+                        eval_batches_s = all_s_rows
+                        cal_batches_s = None
                     dev_list = parse_device_indices(cfg.devices)
                     need_hout = eff_hessians_dir is None and not has_valid_cached_hout
 
                     def _run_hout_task() -> None:
                         h_batches_local = _load_auto_cal_rows(
-                            cfg.in_dir, cfg.cal_data, max_rows=4, max_cols=512
+                            cfg.in_dir, cfg.cal_data, max_rows=12, max_cols=1024
                         )
                         hout_dev = (
                             torch.device(f"cuda:{dev_list[1]}")
@@ -2135,6 +2280,7 @@ def run_quant_job(
                         measure_shaped_noise_sensitivities(
                             cfg.in_dir,
                             eval_batches_s,
+                            cal_batches=cal_batches_s,
                             out_path=shaped_json,
                             devices=s_devs,
                         )
@@ -2167,6 +2313,7 @@ def run_quant_job(
                         default_head_bits=int(round(eff_hb)),
                         mtp_bits=cfg.mtp_bits if topo.has_mtp else None,
                         vision_bits=cfg.vision_bits if topo.has_vision else None,
+                        optimize_head_bits=(cfg.head_bits is None),
                     )
                     recipe_path.parent.mkdir(parents=True, exist_ok=True)
                     recipe_path.write_text(yaml_text, encoding="utf-8")
@@ -2681,9 +2828,17 @@ def run_quant_job(
                     if ridge_res.get("accepted") or not str(polish_result.get("reason", "")).startswith("error:"):
                         polish_result = ridge_res
                         polish_applied = bool(polish_result.get("accepted", False))
-            else:
+            elif cfg.target_bpw < 4.0:
                 polish_result = _run_ridge("ridge")
                 polish_applied = bool(polish_result.get("accepted", False))
+            else:
+                polish_result = {
+                    "applied": False,
+                    "accepted": False,
+                    "mode": "auto",
+                    "reason": "auto_off_ge_4bpw",
+                }
+                polish_applied = False
         elif cfg.polish_mode == "ridge":
             polish_result = _run_ridge("ridge")
             polish_applied = bool(polish_result.get("accepted", False))
@@ -3008,12 +3163,18 @@ def run_sc_job(
 
     def _run_sc_hout_bg() -> None:
         try:
-            h_batches = _load_auto_cal_rows(
-                cfg.in_dir,
-                trace_st if trace_st.is_file() else cfg.cal_data,
-                max_rows=4,
-                max_cols=512,
-            )
+            sc_src = trace_st if trace_st.is_file() else cfg.cal_data
+            if cfg.sc_general_mix > 0.0 and sc_src is not None:
+                sc_rows = _load_auto_cal_rows(cfg.in_dir, sc_src, max_rows=6, max_cols=1024)
+                gen_rows = _load_auto_cal_rows(cfg.in_dir, None, max_rows=6, max_cols=1024)
+                h_batches = sc_rows + gen_rows
+            else:
+                h_batches = _load_auto_cal_rows(
+                    cfg.in_dir,
+                    sc_src,
+                    max_rows=12,
+                    max_cols=1024,
+                )
             _measure_hout_diag_with_fallback(
                 cfg.in_dir,
                 h_batches,
@@ -3022,7 +3183,7 @@ def run_sc_job(
                 device=torch.device(f"cuda:{dev_idxs[1]}"),
                 use_streamed=True,
             )
-            cal_k = _cal_cache_key(trace_st if trace_st.is_file() else cfg.cal_data)
+            cal_k = _cal_cache_key(sc_src)
             _write_hout_meta(adj_hout_sc, cal_k, one_sided=cfg.hessians_one_sided)
         except Exception as exc:
             _warn(f"overlapped SC hout_diag skipped: {exc}")
@@ -3037,7 +3198,7 @@ def run_sc_job(
         _run_trace_and_measure()
 
     compiled_with_pl = False
-    if effort == "max" and rfn_probe is None:
+    if effort == "max":
         try:
             yaml_text, _ = compile_recipe_from_sc_measure(
                 meas_json,
@@ -3046,6 +3207,8 @@ def run_sc_job(
                 default_head_bits=hb_opt,
                 mtp_bits=cfg.mtp_bits if topo.has_mtp else None,
                 vision_bits=cfg.vision_bits if topo.has_vision else None,
+                rfn_probe=rfn_probe,
+                optimize_head_bits=(cfg.head_bits is None),
             )
             recipe_yaml.write_text(yaml_text, encoding="utf-8")
             compiled_with_pl = True
@@ -3074,10 +3237,22 @@ def run_sc_job(
             cmd_opt.extend(["-rr", str(rfn_probe)])
         subprocess.run(cmd_opt, check=True, env=env, cwd=str(exl3_root))
 
+    eff_cal_st = trace_st
+    if cfg.sc_general_mix > 0.0 and trace_st.is_file():
+        mix_tag = int(round(cfg.sc_general_mix * 100))
+        mix_path = cache_dir / f"cal_trace_mix{mix_tag}.safetensors"
+        try:
+            eff_cal_st = _build_mixed_sc_cal_pack(
+                cfg.in_dir, trace_st, mix_path, general_fraction=cfg.sc_general_mix
+            )
+        except Exception as exc:
+            _warn(f"mixed SC/general cal pack skipped (using pure SC trace): {exc}")
+            eff_cal_st = trace_st
+
     quant_cfg = replace(
         cfg,
         cal_cols=trace_cc,
-        cal_data=trace_st,
+        cal_data=eff_cal_st,
         recipe_path=recipe_yaml,
         dry_run=False,
         explicit_bits=False,
