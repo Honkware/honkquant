@@ -638,15 +638,62 @@ def install_pack_llama_hooks(
                 x_cat = torch.cat(st["x"]).to(device)
                 s_cat = torch.cat(st["sel"]).to(device)
                 w_cat = torch.cat(st["w"]).to(device)
+                n_tok = int(x_cat.shape[0])
+                s_2d = s_cat.view(n_tok, -1).to(torch.long)
+                w_2d = w_cat.view(n_tok, -1).to(torch.float32)
+                k_top = int(s_2d.shape[1]) if n_tok > 0 else 0
+                max_eid = max((e_id for e_id, _ in experts), default=-1)
+                has_dup_slots = False
+                if n_tok > 0 and k_top > 1:
+                    s_row_sorted = s_2d.sort(dim=1).values
+                    has_dup_slots = bool((s_row_sorted[:, 1:] == s_row_sorted[:, :-1]).any().item())
+                flat_s = s_2d.reshape(-1)
+                flat_w = w_2d.reshape(-1)
+                tok_ids = (
+                    torch.arange(n_tok, device=device, dtype=torch.long).repeat_interleave(k_top)
+                    if k_top > 0
+                    else torch.empty((0,), device=device, dtype=torch.long)
+                )
+                valid_mask = (flat_s >= 0) & (flat_s <= max_eid)
+                if flat_s.numel() > 0 and not bool(valid_mask.all().item()):
+                    flat_s = flat_s[valid_mask]
+                    flat_w = flat_w[valid_mask]
+                    tok_ids = tok_ids[valid_mask]
+                if flat_s.numel() > 0:
+                    order = torch.argsort(flat_s, stable=True)
+                    s_sorted = flat_s.index_select(0, order)
+                    w_sorted = flat_w.index_select(0, order)
+                    t_sorted = tok_ids.index_select(0, order)
+                    counts = torch.bincount(s_sorted, minlength=max_eid + 1).cpu().tolist()
+                else:
+                    w_sorted = flat_w
+                    t_sorted = tok_ids
+                    counts = [0] * (max_eid + 1)
+                offsets = [0] * (max_eid + 2)
+                for ei in range(max_eid + 1):
+                    offsets[ei + 1] = offsets[ei] + counts[ei]
+
                 for b0 in range(0, len(experts), exp_batch):
                     batch = experts[b0 : b0 + exp_batch]
                     local: dict[str, Any] = {}
                     sub: list[Any] = []
                     saved_q: list[tuple[Any, Any]] = []
                     for e_id, proj_list in batch:
-                        hit = s_cat == e_id
-                        rw = (w_cat.float() * hit.float()).sum(dim=1)
-                        res_eb = eb_shared_fn(x_cat, rw, h_shared)
+                        a_off, b_off = offsets[e_id], offsets[e_id + 1]
+                        if a_off == b_off:
+                            x_e = x_cat[:0]
+                            w_e = w_sorted[:0]
+                        else:
+                            t_e = t_sorted[a_off:b_off]
+                            w_e = w_sorted[a_off:b_off]
+                            if has_dup_slots and t_e.numel() > 1:
+                                uniq_t, inv_t = torch.unique_consecutive(t_e, return_inverse=True)
+                                if uniq_t.numel() != t_e.numel():
+                                    w_acc = torch.zeros(uniq_t.numel(), dtype=w_e.dtype, device=device)
+                                    w_acc.index_add_(0, inv_t, w_e)
+                                    t_e, w_e = uniq_t, w_acc
+                            x_e = x_cat.index_select(0, t_e)
+                        res_eb = eb_shared_fn(x_e, w_e, h_shared)
                         stats["eb_shared_hessian_calls"] += 1
                         h_eb = res_eb[0] if isinstance(res_eb, tuple) else res_eb
                         h_eb32 = h_eb.to(device=device, dtype=torch.float32)
@@ -3185,10 +3232,9 @@ def run_sc_batch(
 
 def pack_upper_triangle(mat: torch.Tensor) -> torch.Tensor:
     """Pack symmetric [N, N] matrix into row-major 1D upper triangle [N*(N+1)//2] for exllamav3 --hessians."""
-    m32 = (0.5 * (mat.detach().to(torch.float32) + mat.detach().to(torch.float32).T)).contiguous()
-    n = m32.shape[0]
-    idx = torch.triu_indices(n, n, device=m32.device)
-    return m32[idx[0], idx[1]].contiguous()
+    from .hessian import pack_upper_tri
+
+    return pack_upper_tri(mat)
 
 
 def export_shared_moe_yaqa_hessians(

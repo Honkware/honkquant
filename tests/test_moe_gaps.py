@@ -714,3 +714,333 @@ def test_measure_shaped_noise_sensitivities_streamed_kl_preserves_fix(
         for lvl in entry["levels"]:
             assert lvl["kld"] >= 0.0
             assert lvl["rfn_actual"] > 0.0
+
+
+# ---------------------------------------------------------------------------
+# Bottleneck Audit Zero-Quality-Loss Equivalence & Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_solve_joint_milp_collapsed_coupled_groups_matches_uncollapsed() -> None:
+    import math
+
+    from pack_llama.allocate import TensorGroupSens, solve_joint_milp
+
+    rates = (2.0, 2.5, 3.0, 3.5, 4.0)
+    groups: list[TensorGroupSens] = []
+    # 2 dense groups + 4 coupled MoE layers x 16 experts each = 66 groups.
+    for li in range(2):
+        s_val = 2.0 + li * 1.5
+        groups.append(
+            TensorGroupSens(
+                name=f"layers.{li}.attn.q_proj",
+                numel=4096,
+                kl_by_bits={b: s_val * (4.0 ** (-(b - 2.0))) for b in rates},
+                long_kl_by_bits={b: (s_val * 1.1) * (4.0 ** (-(b - 2.0))) for b in rates},
+                allowed_bits=rates,
+            )
+        )
+    for li in range(4):
+        base_s = 0.4 + 0.35 * li
+        for ei in range(16):
+            s_e = base_s * (1.0 + 0.02 * ei)
+            groups.append(
+                TensorGroupSens(
+                    name=f"layers.{li}.experts.{ei}.w1",
+                    numel=1024,
+                    kl_by_bits={b: s_e * (4.0 ** (-(b - 2.0))) for b in rates},
+                    long_kl_by_bits={b: (s_e * 1.05) * (4.0 ** (-(b - 2.0))) for b in rates},
+                    allowed_bits=rates,
+                    coupled_group=f"layers.{li}.experts.*.w1",
+                    polish_cost=1e9,  # prevents polish selection even with tiny polish_budget
+                )
+            )
+
+    # polish_budget=0.0 triggers super-group collapse; polish_budget=1e-6 with huge polish_cost keeps uncollapsed.
+    sol_collapsed = solve_joint_milp(groups, target_bpw=2.85, polish_budget=0.0)
+    sol_uncollapsed = solve_joint_milp(groups, target_bpw=2.85, polish_budget=1e-6)
+
+    assert sol_collapsed.bits_by_group == sol_uncollapsed.bits_by_group
+    assert math.isclose(sol_collapsed.predicted_kl, sol_uncollapsed.predicted_kl, rel_tol=1e-12, abs_tol=1e-12)
+    assert math.isclose(sol_collapsed.predicted_long_kl, sol_uncollapsed.predicted_long_kl, rel_tol=1e-12, abs_tol=1e-12)
+    assert math.isclose(sol_collapsed.total_bits, sol_uncollapsed.total_bits, rel_tol=1e-12, abs_tol=1e-12)
+    for li in range(4):
+        layer_bits = {sol_collapsed.bits_by_group[f"layers.{li}.experts.{ei}.w1"] for ei in range(16)}
+        assert len(layer_bits) == 1
+
+
+def test_refit_scales_kronecker_batch_matches_single_and_skips_orig_when_all_kron() -> None:
+    import math
+
+    from pack_llama import encode as enc_mod
+    from pack_llama.encode import (
+        Exl3HookConfig,
+        install_exl3_hooks,
+        refit_scales_kronecker_batch_fp16,
+        refit_scales_kronecker_fp16,
+        remove_exl3_hooks,
+    )
+
+    torch.manual_seed(101)
+    bsz, k_dim, n_dim = 6, 32, 24
+    w_b = torch.randn((bsz, k_dim, n_dim), dtype=torch.float64)
+    q_b = w_b + 0.08 * torch.randn_like(w_b)
+    a_h = torch.randn((k_dim, k_dim), dtype=torch.float64) * 0.2
+    h_shared = a_h @ a_h.T + torch.eye(k_dim, dtype=torch.float64)
+    ho_b = torch.linspace(0.2, 4.5, bsz * n_dim, dtype=torch.float64).view(bsz, n_dim)
+    su_b = torch.ones((bsz, k_dim), dtype=torch.float64)
+    sv_b = torch.ones((bsz, n_dim), dtype=torch.float64)
+    cap_b = torch.full((bsz, k_dim), 2.5, dtype=torch.float64)
+
+    b_su16, b_sv16, b_init, b_best, b_den = refit_scales_kronecker_batch_fp16(
+        w_b, q_b, h_shared, ho_b, su_b, sv_b, rounds=2, su_max_abs_batch=cap_b
+    )
+    for i in range(bsz):
+        s_su16, s_sv16, s_init, s_best, s_den = refit_scales_kronecker_fp16(
+            w_b[i], q_b[i], h_shared, ho_b[i], su_b[i], sv_b[i], rounds=2, su_max_abs=cap_b[i], return_losses=True
+        )
+        assert torch.equal(b_su16[i], s_su16)
+        assert torch.equal(b_sv16[i], s_sv16)
+        assert math.isclose(b_init[i], s_init, rel_tol=1e-12, abs_tol=1e-12)
+        assert math.isclose(b_best[i], s_best, rel_tol=1e-12, abs_tol=1e-12)
+        assert math.isclose(b_den[i], s_den, rel_tol=1e-12, abs_tol=1e-12)
+
+    # Verify _wrapped_refit_scales_batch skips orig_refit_batch entirely when all tensors have out_hessian_diag.
+    orig_calls = {"n": 0}
+
+    def _counting_orig_batch(w_list, q_list, h_list, su_list, sv_list, shared_H=False, rounds=2, damping=0.0):
+        orig_calls["n"] += 1
+        return list(su_list), list(sv_list), [0.5] * len(w_list)
+
+    mock_mod = types.SimpleNamespace(
+        had_k=16,
+        had_n=16,
+        codebook_scale=1.00031,
+        block_rms=lambda x, dim, keepdim=True: torch.sqrt(x.float().square().mean(dim=dim, keepdim=keepdim) + 1e-12),
+        blockwise_preapply_had_r_=lambda x, n: x,
+        blockwise_preapply_had_l_=lambda x, k: x,
+        g_scale_gss=lambda ww, flag, qa, pb=None: (1.0, torch.tensor(0.01)),
+        regularize=lambda *a, **kw: ("orig",),
+        refit_scales_batch=_counting_orig_batch,
+    )
+    install_exl3_hooks(Exl3HookConfig(enable_eh14=True, enable_kron_refit=True), target_module=mock_mod)
+    try:
+        su_list = []
+        sv_list = []
+        w_list = [w_b[i].float() for i in range(3)]
+        q_list = [q_b[i].float() for i in range(3)]
+        h_d = torch.ones(k_dim, dtype=torch.float32)
+        h_d[0] = 2000.0
+        for i in range(3):
+            _, _, _, su_i, sv_i = mock_mod.regularize(
+                w_list[i].clone(),
+                torch.ones((k_dim, 1), dtype=torch.float32),
+                torch.ones((1, n_dim), dtype=torch.float32),
+                {"apply_out_scales": True, "out_hessian_diag": ho_b[i].float()},
+                False,
+                h_d,
+                None,
+                skip_g_scale=True,
+            )
+            su_list.append(su_i)
+            sv_list.append(sv_i)
+        su_out, sv_out, err_out = mock_mod.refit_scales_batch(
+            w_list, q_list, [h_shared.float()], su_list, sv_list, True, 2
+        )
+        assert orig_calls["n"] == 0, "orig_refit_batch must be skipped when all items use Kronecker refit"
+        assert len(su_out) == 3 and len(sv_out) == 3 and len(err_out) == 3
+        assert enc_mod._ACTIVE_HOOKS[id(mock_mod)]["calls"]["kron_refit_batch"] == 3
+    finally:
+        remove_exl3_hooks(target_module=mock_mod)
+
+
+def test_select_low_kurtosis_hadamard_signs_exact_and_scaled_ldl_nonconstant_bypass() -> None:
+    import math
+
+    from pack_llama.encode import (
+        _ACTIVE_HOOKS,
+        Exl3HookConfig,
+        _block_fwht,
+        install_exl3_hooks,
+        remove_exl3_hooks,
+        select_low_kurtosis_hadamard_signs,
+    )
+
+    torch.manual_seed(55)
+    k_dim, n_dim, had_k, had_n = 64, 64, 32, 32
+    w = torch.randn((k_dim, n_dim), dtype=torch.float32)
+    w[3, 7] = 18.0
+    su = torch.linspace(0.6, 1.4, k_dim, dtype=torch.float32).view(k_dim, 1)
+    sv = torch.linspace(0.7, 1.3, n_dim, dtype=torch.float32).view(1, n_dim)
+
+    su_fast, sv_fast, meta_fast = select_low_kurtosis_hadamard_signs(
+        w, su, sv, had_k=had_k, had_n=had_n, num_trials=6, seed=13
+    )
+
+    # Reference computation via original _block_fwht(.T) formula.
+    def _ref_score(su_c: torch.Tensor, sv_c: torch.Tensor) -> float:
+        ws = (su_c.view(-1, 1) * w) * sv_c.view(1, -1)
+        wr = _block_fwht(_block_fwht(ws, had_n).T, had_k).T.float()
+        w2 = wr * wr
+        rms = w2.mean().sqrt().clamp(min=1e-12)
+        return float((wr.abs().max() / rms + 0.25 * ((w2 * w2).mean() / (rms**4)).pow(0.25)).item())
+
+    ref_before = _ref_score(su.reshape(-1), sv.reshape(-1))
+    ref_after = _ref_score(su_fast.reshape(-1), sv_fast.reshape(-1))
+    assert math.isclose(meta_fast["score_before"], ref_before, rel_tol=1e-5, abs_tol=1e-5)
+    assert math.isclose(meta_fast["score_after"], ref_after, rel_tol=1e-5, abs_tol=1e-5)
+    assert meta_fast["score_after"] <= meta_fast["score_before"]
+
+    # Non-constant su must bypass CholeskyCache on scaled_ldl (0 cache insertions).
+    calls = {"n": 0}
+
+    def _mock_scaled_ldl(h_orig: torch.Tensor, su_t: torch.Tensor, quant_args: dict[str, Any]) -> torch.Tensor:
+        calls["n"] += 1
+        return h_orig * su_t.reshape(-1, 1)
+
+    mock_mod = types.SimpleNamespace(scaled_ldl=_mock_scaled_ldl)
+    install_exl3_hooks(Exl3HookConfig(enable_cholesky_cache=True), target_module=mock_mod)
+    try:
+        h = torch.eye(16, dtype=torch.float32)
+        su_nonconst = torch.linspace(0.5, 2.0, 16, dtype=torch.float32)
+        _ = mock_mod.scaled_ldl(h, su_nonconst, {"sigma_reg": 0.025})
+        _ = mock_mod.scaled_ldl(h, su_nonconst, {"sigma_reg": 0.025})
+        assert calls["n"] == 2
+        stats = _ACTIVE_HOOKS[id(mock_mod)]["cholesky_cache"].stats()
+        assert stats["size"] == 0 and stats["misses"] == 0 and stats["hits"] == 0
+    finally:
+        remove_exl3_hooks(target_module=mock_mod)
+
+
+def test_pack_upper_triangle_matches_pack_upper_tri_and_cpu_neff() -> None:
+    from pack_llama.hessian import _adaptive_neff_quadratic_weights, pack_upper_tri
+    from pack_llama.runner import pack_upper_triangle
+
+    torch.manual_seed(19)
+    m = torch.randn((37, 37), dtype=torch.float32)
+    packed_r = pack_upper_triangle(m)
+    packed_h = pack_upper_tri(m)
+    assert torch.equal(packed_r, packed_h)
+
+    sym = 0.5 * (m + m.T)
+    triu_idx = torch.triu_indices(37, 37)
+    assert torch.equal(packed_r, sym[triu_idx[0], triu_idx[1]])
+
+    # Skewed router weights must satisfy Kish n_eff >= 0.5 * n after CPU binary search.
+    rw = torch.cat((torch.tensor([10.0, 8.0]), torch.full((62,), 0.05)))
+    w2 = _adaptive_neff_quadratic_weights(rw, min_neff_frac=0.5)
+    neff = float((w2.sum().square() / w2.square().sum()).item())
+    assert neff >= 0.49 * rw.numel()
+
+
+def test_shaped_sens_no_grad_inplace_safe_deferred_load_and_hardlinked_down_hout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Verify measure_hout_diag_exl3_native uses deferred load and hardlinks identical down_e hout_diag files.
+    cfg, model, _ = _build_mock_exl3_model()
+    defer_log = {"begin": 0, "end": 0}
+    cfg.stc.begin_deferred_load = lambda: defer_log.__setitem__("begin", defer_log["begin"] + 1)
+    cfg.stc.end_deferred_load = lambda: defer_log.__setitem__("end", defer_log["end"] + 1)
+    for mod, _ in model.fwd_modules:
+        mod.can_defer_load = lambda: True
+
+    hout_dir = tmp_path / "hout_hardlink"
+    measure_hout_diag_exl3_native(
+        tmp_path,
+        [torch.tensor([[1, 5, 9, 13]], dtype=torch.long)],
+        hout_dir=hout_dir,
+        device="cpu",
+        model_factory=lambda _d: (cfg, model),
+    )
+    assert defer_log["begin"] >= 4 and defer_log["begin"] == defer_log["end"]
+    p_d0 = hout_dir / "model.language_model.layers.0.ffn.experts.0.w2.safetensors"
+    p_d1 = hout_dir / "model.language_model.layers.0.ffn.experts.1.w2.safetensors"
+    assert p_d0.stat().st_ino == p_d1.stat().st_ino
+    assert torch.equal(load_file(str(p_d0))["hout_diag"], load_file(str(p_d1))["hout_diag"])
+
+    # 2. Verify measure_shaped_noise_sensitivities runs under torch.no_grad (no InferenceMode crash on in-place ops),
+    # uses deferred loading, batches 2 eval rows safely, and produces finite KLs via fast chunked head KL.
+    gen = torch.Generator().manual_seed(99)
+    hidden, vocab = 16, 32
+
+    class _FakeLinearInplace(_MockLinear):
+        def can_defer_load(self) -> bool:
+            return True
+
+    class _FakeInplaceBlock:
+        def __init__(self) -> None:
+            self.key = "model.layers.0"
+            self.lin = _FakeLinearInplace(
+                "model.layers.0.proj",
+                hidden,
+                hidden,
+                torch.randn((hidden, hidden), generator=gen) * 0.2,
+                qmap="block.attn",
+            )
+            self.modules = [self.lin]
+
+        def can_defer_load(self) -> bool:
+            return True
+
+        def load(self, device: Any) -> None:
+            self.lin.load(device)
+
+        def unload(self) -> None:
+            self.lin.unload()
+
+        def prepare_for_device(self, x: torch.Tensor, params: dict[str, Any]) -> torch.Tensor:
+            return x
+
+        def forward(self, x: torch.Tensor, params: dict[str, Any]) -> torch.Tensor:
+            # Verify tensor is NOT an inference tensor (would crash on in-place ops outside InferenceMode).
+            assert not x.is_inference(), "saved state must not be an inference tensor"
+            x.add_(0.0)
+            return x + self.lin.forward(x, params)
+
+    emb = _MockEmbedding("model.embed_tokens", vocab, hidden, torch.randn((vocab, hidden), generator=gen) * 0.2)
+    emb.can_defer_load = lambda: True  # type: ignore[attr-defined]
+    blk = _FakeInplaceBlock()
+    head = _FakeLinearInplace(
+        "lm_head", hidden, vocab, torch.randn((hidden, vocab), generator=gen) * 0.2, qmap="block", qbits_key="head_bits"
+    )
+    stc_s = _MockSTC()
+    s_defer = {"begin": 0, "end": 0}
+    stc_s.begin_deferred_load = lambda: s_defer.__setitem__("begin", s_defer["begin"] + 1)  # type: ignore[attr-defined]
+    stc_s.end_deferred_load = lambda: s_defer.__setitem__("end", s_defer["end"] + 1)  # type: ignore[attr-defined]
+
+    fake_cfg = types.SimpleNamespace(stc=stc_s)
+    fake_model = types.SimpleNamespace(
+        fwd_modules=[(emb, 0), (blk, 1), (head, 2)],
+        logit_layer_idx=2,
+    )
+
+    exl3_pkg = types.ModuleType("exllamav3")
+    exl3_pkg.Config = types.SimpleNamespace(from_directory=lambda _d: fake_cfg)  # type: ignore[attr-defined]
+    exl3_pkg.Model = types.SimpleNamespace(from_config=lambda _c: fake_model)  # type: ignore[attr-defined]
+    exl3_mods = types.ModuleType("exllamav3.modules")
+    exl3_mods.Linear = _FakeLinearInplace  # type: ignore[attr-defined]
+    exl3_quant_pkg = types.ModuleType("exllamav3.modules.quant")
+    exl3_lib_pkg = types.ModuleType("exllamav3.modules.quant.exl3_lib")
+    exl3_q = types.ModuleType("exllamav3.modules.quant.exl3_lib.quantize")
+    exl3_q.finalize_capture_H = lambda *_a, **_k: (True, None, None, None, None)  # type: ignore[attr-defined]
+    exl3_q.get_hadamard_dt = lambda n, dev, dt, scale=1.0: torch.eye(n, device=dev, dtype=dt) * scale  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "exllamav3", exl3_pkg)
+    monkeypatch.setitem(sys.modules, "exllamav3.modules", exl3_mods)
+    monkeypatch.setitem(sys.modules, "exllamav3.modules.quant", exl3_quant_pkg)
+    monkeypatch.setitem(sys.modules, "exllamav3.modules.quant.exl3_lib", exl3_lib_pkg)
+    monkeypatch.setitem(sys.modules, "exllamav3.modules.quant.exl3_lib.quantize", exl3_q)
+
+    eval_batches = [
+        torch.tensor([[1, 3, 5, 7]], dtype=torch.long),
+        torch.tensor([[2, 4, 6, 8]], dtype=torch.long),
+    ]
+    payload = measure_shaped_noise_sensitivities(
+        tmp_path, eval_batches, cal_batches=None, devices="0", had_k=16
+    )
+    assert s_defer["begin"] >= 3 and s_defer["begin"] == s_defer["end"]
+    assert len(payload["results"]) == 2
+    for entry in payload["results"]:
+        for lvl in entry["levels"]:
+            assert lvl["kld"] > 0.0
+

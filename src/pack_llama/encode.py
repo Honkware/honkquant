@@ -90,26 +90,31 @@ def select_low_kurtosis_hadamard_signs(
     su_base = su.detach().to(device=weight.device, dtype=work_dt).reshape(k_dim)
     sv_base = sv.detach().to(device=weight.device, dtype=work_dt).reshape(n_dim)
 
-    def _score(su_cand: torch.Tensor, sv_cand: torch.Tensor) -> float:
-        w_scaled = (su_cand.view(-1, 1) * w_w) * sv_cand.view(1, -1)
-        w_rot = _block_fwht(_block_fwht(w_scaled, had_n).T, had_k).T
+    # Pre-multiply base scales once and reuse cached Hadamard blocks without .T copies.
+    w_base = (su_base.view(-1, 1) * w_w) * sv_base.view(1, -1)
+    h_n = _get_normalized_hadamard(had_n, weight.device, work_dt)
+    h_k_t = _get_normalized_hadamard(had_k, weight.device, work_dt).T.contiguous()
+    n_blocks_k = k_dim // had_k
+    inf_t = torch.tensor(float("inf"), dtype=torch.float32, device=weight.device)
+
+    def _score_tensor(w_scaled: torch.Tensor) -> torch.Tensor:
+        w_r = (w_scaled.reshape(-1, had_n) @ h_n).view(n_blocks_k, had_k, n_dim)
+        w_rot = (h_k_t @ w_r).view(k_dim, n_dim)
         wf = w_rot.float()
         w2 = wf * wf
         rms = w2.mean().sqrt().clamp(min=1e-12)
         crest = wf.abs().max() / rms
         kurt_root = ((w2 * w2).mean() / (rms * rms * rms * rms)).pow(0.25)
         score_t = crest + 0.25 * kurt_root
-        val = float(score_t.item())
-        return val if math.isfinite(val) else float("inf")
+        return torch.where(torch.isfinite(score_t), score_t, inf_t)
 
-    score_before = _score(su_base, sv_base)
-    best_score = score_before
-    best_trial = 0
-    best_sign_u: torch.Tensor | None = None
-    best_sign_v: torch.Tensor | None = None
+    n_trials = int(num_trials)
+    scores = torch.empty((n_trials,), dtype=torch.float32, device=weight.device)
+    scores[0] = _score_tensor(w_base)
 
+    cand_signs: list[tuple[torch.Tensor, torch.Tensor]] = []
     rng_dev = weight.device if weight.is_cuda else "cpu"
-    for t in range(1, int(num_trials)):
+    for t in range(1, n_trials):
         gen = torch.Generator(device=rng_dev).manual_seed(int(seed) + t * 1009)
         sg_u = (torch.randint(0, 2, (k_dim,), generator=gen, device=rng_dev, dtype=torch.int8) * 2 - 1).to(
             device=weight.device, dtype=work_dt
@@ -117,14 +122,22 @@ def select_low_kurtosis_hadamard_signs(
         sg_v = (torch.randint(0, 2, (n_dim,), generator=gen, device=rng_dev, dtype=torch.int8) * 2 - 1).to(
             device=weight.device, dtype=work_dt
         )
-        sc = _score(su_base * sg_u, sv_base * sg_v)
+        cand_signs.append((sg_u, sg_v))
+        w_cand = (sg_u.view(-1, 1) * w_base) * sg_v.view(1, -1)
+        scores[t] = _score_tensor(w_cand)
+
+    # Single GPU-CPU sync for all trials.
+    scores_list = scores.tolist()
+    score_before = float(scores_list[0])
+    best_score = score_before
+    best_trial = 0
+    for t in range(1, n_trials):
+        sc = float(scores_list[t])
         if sc < best_score:
             best_score = sc
             best_trial = t
-            best_sign_u = sg_u
-            best_sign_v = sg_v
 
-    if best_sign_u is None or best_sign_v is None:
+    if best_trial == 0:
         return su, sv, {
             "improved": 0.0,
             "score_before": score_before,
@@ -132,6 +145,7 @@ def select_low_kurtosis_hadamard_signs(
             "best_trial": 0.0,
         }
 
+    best_sign_u, best_sign_v = cand_signs[best_trial - 1]
     su_out = (su.detach().reshape(k_dim) * best_sign_u.to(dtype=su.dtype)).reshape(su_orig_shape)
     sv_out = (sv.detach().reshape(n_dim) * best_sign_v.to(dtype=sv.dtype)).reshape(sv_orig_shape)
     return su_out, sv_out, {
@@ -196,16 +210,19 @@ class CholeskyCache:
 
     def _make_key(self, H: torch.Tensor, sigma_reg: float, extra_key: Any = None) -> tuple[Any, ...]:
         diag = torch.diagonal(H)
+        stats = torch.stack(
+            (diag.sum(), diag.square().sum(), H[0, 0], H[-1, -1])
+        ).to(torch.float64).tolist()
         return (
             H.data_ptr(),
             tuple(H.shape),
             str(H.dtype),
             str(H.device),
             round(float(sigma_reg), 12),
-            float(diag.sum().item()),
-            float(diag.square().sum().item()),
-            float(H[0, 0].item()),
-            float(H[-1, -1].item()),
+            float(stats[0]),
+            float(stats[1]),
+            float(stats[2]),
+            float(stats[3]),
             extra_key,
         )
 
@@ -860,11 +877,12 @@ def refit_scales_kronecker_fp16(
     su_max_abs: torch.Tensor | float | None = None,
     zero_v: torch.Tensor | None = None,
     enable_ulp_quadratic_refit: bool = True,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    return_losses: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, float, float, float]:
     """Exact multi-round H_out-coupled FP16 scale refit (one-way post-LDLQ boundary).
 
     Minimizes tr((diag(su) Q diag(sv) - W_tgt)^T H_in (diag(su) Q diag(sv) - W_tgt) H_out)
-    in FP64, enforces `su_max_abs` and `zero_v`, casts to FP16, and guarantees monotonic
+    in FP64/FP32, enforces `su_max_abs` and `zero_v`, casts to FP16, and guarantees monotonic
     non-increase of the exact Kronecker objective.
     """
     device = W_tgt.device
@@ -879,12 +897,15 @@ def refit_scales_kronecker_fp16(
         hin_w = torch.diag(hin_w)
     hin_w = 0.5 * (hin_w + hin_w.T)
 
+    hout_sqrt: torch.Tensor | None = None
     if H_out is None:
         hout_w = None
     else:
         hout_w = H_out.detach().to(device=device, dtype=work_dtype)
         if hout_w.ndim == 2:
             hout_w = 0.5 * (hout_w + hout_w.T)
+        elif hout_w.ndim == 1:
+            hout_sqrt = hout_w.clamp(min=0.0).sqrt()
 
     if su_max_abs is None:
         su_cap = None
@@ -918,7 +939,8 @@ def refit_scales_kronecker_fp16(
         sv.detach().to(device=device, dtype=work_dtype).reshape(out_dim),
     )
     hw = hin_w @ w_w
-    best_loss = _kronecker_loss(w_w, q_w, hin_w, hout_w, best_su16.to(work_dtype), best_sv16.to(work_dtype))
+    init_loss = _kronecker_loss(w_w, q_w, hin_w, hout_w, best_su16.to(work_dtype), best_sv16.to(work_dtype))
+    best_loss = init_loss
 
     cur_su = best_su16.to(work_dtype)
     cur_sv = best_sv16.to(work_dtype)
@@ -928,10 +950,10 @@ def refit_scales_kronecker_fp16(
         if hout_w is None:
             b_ho = q_w * cur_sv.unsqueeze(0)
             g_b = b_ho @ b_ho.T
-        elif hout_w.ndim == 1:
-            b_s = q_w * (cur_sv * hout_w.clamp(min=0.0).sqrt()).unsqueeze(0)
+        elif hout_sqrt is not None:
+            b_s = q_w * (cur_sv * hout_sqrt).unsqueeze(0)
             g_b = b_s @ b_s.T
-            b_ho = b_s * hout_w.clamp(min=0.0).sqrt().unsqueeze(0)
+            b_ho = b_s * hout_sqrt.unsqueeze(0)
             del b_s
         else:
             b_mat = q_w * cur_sv.unsqueeze(0)
@@ -1014,7 +1036,149 @@ def refit_scales_kronecker_fp16(
             cur_su = best_su16.to(work_dtype)
             cur_sv = best_sv16.to(work_dtype)
 
+    if return_losses:
+        if hout_w is None:
+            den_loss = float((w_w * hw).sum().item())
+        elif hout_w.ndim == 1:
+            den_loss = float(((w_w * hw) * hout_w.unsqueeze(0)).sum().item())
+        else:
+            den_loss = float((hw * (w_w @ hout_w)).sum().item())
+        return best_su16, best_sv16, float(init_loss), float(best_loss), float(den_loss)
     return best_su16, best_sv16
+
+
+def refit_scales_kronecker_batch_fp16(
+    W_batch: torch.Tensor,
+    Q_batch: torch.Tensor,
+    H_in_batch: torch.Tensor,
+    H_out_diag_batch: torch.Tensor,
+    su_batch: torch.Tensor,
+    sv_batch: torch.Tensor,
+    *,
+    rounds: int = 2,
+    su_max_abs_batch: torch.Tensor | None = None,
+    enable_ulp_quadratic_refit: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, list[float], list[float], list[float]]:
+    """Batched exact 1D-H_out FP16 Kronecker scale refit using batched bmm + batched cholesky_ex.
+
+    Algebraically identical to calling `refit_scales_kronecker_fp16` per tensor for 1D `out_hessian_diag`.
+    Accepts `W_batch, Q_batch: [B, K, N]`, `H_in_batch: [B, K, K]` or `[1, K, K]`,
+    `H_out_diag_batch: [B, N]`, `su_batch: [B, K]`, `sv_batch: [B, N]`.
+    Returns `(best_su16 [B, K], best_sv16 [B, N], init_losses, best_losses, den_losses)`.
+    """
+    device = W_batch.device
+    bsz, in_dim, out_dim = W_batch.shape
+    work_dtype = torch.float32 if device.type == "cuda" else torch.float64
+
+    w_b = W_batch.detach().to(device=device, dtype=work_dtype)
+    q_b = Q_batch.detach().to(device=device, dtype=work_dtype)
+    h_b = H_in_batch.detach().to(device=device, dtype=work_dtype)
+    if h_b.ndim == 2:
+        h_b = h_b.unsqueeze(0)
+    h_b = 0.5 * (h_b + h_b.transpose(-1, -2))
+    ho_b = H_out_diag_batch.detach().to(device=device, dtype=work_dtype).reshape(bsz, out_dim)
+    ho_sqrt = ho_b.clamp(min=0.0).sqrt()
+
+    su_cap = (
+        None
+        if su_max_abs_batch is None
+        else su_max_abs_batch.detach().to(device=device, dtype=work_dtype).reshape(bsz, in_dim).abs()
+    )
+
+    def _project_fp16_b(u_vec: torch.Tensor, v_vec: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        u_c = u_vec if su_cap is None else torch.clamp(u_vec, min=-su_cap, max=su_cap)
+        u16 = u_c.to(torch.float16)
+        v16 = v_vec.to(torch.float16)
+        if su_cap is not None:
+            over = u16.abs().to(work_dtype) > su_cap
+            if bool(over.any()):
+                clipped = (torch.sign(u_c) * (su_cap * 0.999)).to(torch.float16)
+                u16 = torch.where(over, clipped, u16)
+        return u16, v16
+
+    def _batch_loss(u_w: torch.Tensor, v_w: torch.Tensor) -> torch.Tensor:
+        e = (u_w.unsqueeze(2) * q_b) * v_w.unsqueeze(1) - w_b
+        he = torch.matmul(h_b, e)
+        return ((e * he) * ho_b.unsqueeze(1)).sum(dim=(1, 2))
+
+    best_su16, best_sv16 = _project_fp16_b(
+        su_batch.detach().to(device=device, dtype=work_dtype).reshape(bsz, in_dim),
+        sv_batch.detach().to(device=device, dtype=work_dtype).reshape(bsz, out_dim),
+    )
+    hw_b = torch.matmul(h_b, w_b)
+    den_loss_b = ((w_b * hw_b) * ho_b.unsqueeze(1)).sum(dim=(1, 2))
+    init_loss_b = _batch_loss(best_su16.to(work_dtype), best_sv16.to(work_dtype))
+    best_loss_b = init_loss_b.clone()
+
+    cur_su = best_su16.to(work_dtype)
+    cur_sv = best_sv16.to(work_dtype)
+
+    for _ in range(max(0, int(rounds))):
+        # Step A: batched exact closed-form su update.
+        b_s = q_b * (cur_sv * ho_sqrt).unsqueeze(1)
+        g_b = torch.bmm(b_s, b_s.transpose(1, 2))
+        b_ho = b_s * ho_sqrt.unsqueeze(1)
+        del b_s
+        a_u = h_b * g_b
+        del g_b
+        a_u = 0.5 * (a_u + a_u.transpose(1, 2))
+        rhs_u = (b_ho * hw_b).sum(dim=2)
+        del b_ho
+        ridge_u = (1e-6 * a_u.diagonal(dim1=1, dim2=2).abs().mean(dim=1)).clamp(min=1e-12)
+        a_u.diagonal(dim1=1, dim2=2).add_(ridge_u.unsqueeze(1))
+
+        l_u, info_u = torch.linalg.cholesky_ex(a_u)
+        su_next = torch.cholesky_solve(rhs_u.unsqueeze(-1), l_u).squeeze(-1)
+        if bool((info_u != 0).any()):
+            bad_idxs = torch.nonzero(info_u != 0, as_tuple=False).reshape(-1).tolist()
+            for bi in bad_idxs:
+                try:
+                    su_next[bi] = torch.linalg.solve(a_u[bi], rhs_u[bi])
+                except RuntimeError:
+                    su_next[bi] = cur_su[bi]
+        del l_u, info_u, a_u, rhs_u
+        if su_cap is not None:
+            su_next = torch.clamp(su_next, min=-su_cap, max=su_cap)
+        cur_su = su_next
+
+        # Step B: exact decoupled closed-form sv update + FP16 ULP snap.
+        c_mat = cur_su.unsqueeze(2) * q_b
+        hc = torch.matmul(h_b, c_mat)
+        num_v = (c_mat * hw_b).sum(dim=1)
+        den_v = (c_mat * hc).sum(dim=1)
+        sv_next = torch.where(den_v > 1e-12, num_v / den_v.clamp(min=1e-12), cur_sv)
+        sv_ulp_cand = (
+            _select_optimal_fp16_ulp_1d(sv_next, den_v, num_v)
+            if enable_ulp_quadratic_refit
+            else None
+        )
+        cur_sv = sv_next
+
+        cand_su16, cand_sv16 = _project_fp16_b(cur_su, cur_sv)
+        cand_loss = _batch_loss(cand_su16.to(work_dtype), cand_sv16.to(work_dtype))
+        if sv_ulp_cand is not None:
+            ulp_loss = _batch_loss(cand_su16.to(work_dtype), sv_ulp_cand.to(work_dtype))
+            use_ulp = ulp_loss < cand_loss
+            cand_sv16 = torch.where(use_ulp.unsqueeze(1), sv_ulp_cand, cand_sv16)
+            cand_loss = torch.where(use_ulp, ulp_loss, cand_loss)
+        del c_mat, hc
+
+        improved = cand_loss <= best_loss_b
+        best_loss_b = torch.where(improved, cand_loss, best_loss_b)
+        best_su16 = torch.where(improved.unsqueeze(1), cand_su16, best_su16)
+        best_sv16 = torch.where(improved.unsqueeze(1), cand_sv16, best_sv16)
+        cur_su = torch.where(improved.unsqueeze(1), best_su16.to(work_dtype), cur_su)
+        cur_sv = torch.where(improved.unsqueeze(1), best_sv16.to(work_dtype), cur_sv)
+
+    # Single host sync for all B loss triples.
+    packed_losses = torch.stack((init_loss_b, best_loss_b, den_loss_b), dim=0).to(torch.float64).tolist()
+    return (
+        best_su16,
+        best_sv16,
+        [float(v) for v in packed_losses[0]],
+        [float(v) for v in packed_losses[1]],
+        [float(v) for v in packed_losses[2]],
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1137,19 +1301,12 @@ def _try_kron_refit_single(
     r_ones = torch.ones((k_dim,), dtype=work_dt, device=q_t.device)
     c_ones = torch.ones((n_dim,), dtype=work_dt, device=q_t.device)
     try:
-        r_16, c_16 = refit_scales_kronecker_fp16(
-            w_t, q_t, h_t, ho, r_ones, c_ones, rounds=rounds, su_max_abs=su_max_abs
+        res_refit = refit_scales_kronecker_fp16(
+            w_t, q_t, h_t, ho, r_ones, c_ones, rounds=rounds, su_max_abs=su_max_abs, return_losses=True
         )
-        ho_w = ho.detach().to(device=q_t.device, dtype=work_dt)
-        w_w = w_t.detach().to(device=q_t.device, dtype=work_dt)
-        q_w = q_t.detach().to(device=q_t.device, dtype=work_dt)
-        h_w = h_t.detach().to(device=q_t.device, dtype=work_dt)
-        e_before = _kronecker_loss(w_w, q_w, h_w, ho_w, r_ones, c_ones)
-        r_w = r_16.to(work_dt)
-        c_w = c_16.to(work_dt)
-        e_after = _kronecker_loss(w_w, q_w, h_w, ho_w, r_w, c_w)
+        r_16, c_16, e_before, e_after, den_raw = res_refit  # type: ignore[misc]
         if e_after <= e_before:
-            den_e = max(_kronecker_loss(w_w, torch.zeros_like(q_w), h_w, ho_w, r_ones, c_ones), 1e-30)
+            den_e = max(den_raw, 1e-30)
             q_new = (
                 q_t
                 * r_16.to(device=q_t.device, dtype=q_t.dtype).view(k_dim, 1)
@@ -1257,8 +1414,15 @@ def install_exl3_hooks(
                     _TLS.x_max_abs = quant_args.get("x_max_abs")
 
                     if not q_fallback and H_diag.numel() == weight.shape[0]:
-                        h_chk = H_diag.detach().to(torch.float32).clamp(min=1e-12)
-                        h_cond = float((h_chk.max() / h_chk.median().clamp(min=1e-12)).item())
+                        hc_cache: dict[tuple[Any, ...], float] = entry.setdefault("h_cond_cache", {})
+                        hc_key = (int(H_diag.data_ptr()), tuple(H_diag.shape), str(H_diag.device), int(H_diag._version))
+                        h_cond = hc_cache.get(hc_key)
+                        if h_cond is None:
+                            h_chk = H_diag.detach().to(torch.float32).clamp(min=1e-12)
+                            h_cond = float((h_chk.max() / h_chk.median().clamp(min=1e-12)).item())
+                            if len(hc_cache) >= 64:
+                                hc_cache.clear()
+                            hc_cache[hc_key] = h_cond
                         use_eh14 = _is_gdn_out_role(role) or (h_cond >= active_cfg.eh14_cond_threshold)
                     else:
                         use_eh14 = False
@@ -1520,9 +1684,8 @@ def install_exl3_hooks(
                 active_cfg: Exl3HookConfig = entry["config"]
                 # Stock exllamav3 v1.7.5 signature:
                 # refit_scales_batch(W_list, Q_list, H_list, su_list, sv_list, shared_H, rounds=2, damping=0.0)
-                base_res = orig_refit_batch(*args, **kwargs)
                 if not active_cfg.enable_kron_refit or len(args) < 5:
-                    return base_res
+                    return orig_refit_batch(*args, **kwargs)
                 w_list, q_list, h_list, su_list, sv_list = args[0], args[1], args[2], args[3], args[4]
                 if not (
                     isinstance(w_list, list)
@@ -1532,34 +1695,115 @@ def install_exl3_hooks(
                     and isinstance(sv_list, list)
                     and len(w_list) > 0
                 ):
-                    return base_res
-                if not (isinstance(base_res, tuple) and len(base_res) == 3):
-                    return base_res
+                    return orig_refit_batch(*args, **kwargs)
+
                 shared_H = bool(args[5]) if len(args) >= 6 else bool(kwargs.get("shared_H", False))
                 rounds = int(args[6]) if len(args) >= 7 else int(kwargs.get("rounds", active_cfg.refit_rounds))
-                su_out = list(base_res[0])
-                sv_out = list(base_res[1])
-                err_out = list(base_res[2])
-                replaced = 0
-                for idx in range(len(w_list)):
+                n_tot = len(w_list)
+
+                kron_1d_groups: dict[tuple[Any, ...], list[tuple[int, torch.Tensor, Any]]] = {}
+                kron_single: list[tuple[int, torch.Tensor, Any]] = []
+                plain_idx: list[int] = []
+
+                for idx in range(n_tot):
                     w_t = w_list[idx]
                     q_t = q_list[idx]
                     su_t = su_list[idx]
                     sv_t = sv_list[idx]
-                    if not all(isinstance(t, torch.Tensor) for t in (w_t, q_t, su_t, sv_t)):
+                    h_t = h_list[0] if shared_H else (h_list[idx] if idx < len(h_list) else None)
+                    if not all(isinstance(t, torch.Tensor) for t in (w_t, q_t, su_t, sv_t, h_t)):
+                        plain_idx.append(idx)
                         continue
                     ho_i, x_max_i = _pop_su_meta(su_t, w_t.shape[0], w_t.shape[1])
-                    if not isinstance(ho_i, torch.Tensor):
+                    if (
+                        not isinstance(ho_i, torch.Tensor)
+                        or ho_i.shape[0] != w_t.shape[1]
+                        or w_t.numel() * 4 > 1_500_000_000
+                    ):
+                        plain_idx.append(idx)
                         continue
+                    if ho_i.ndim == 1:
+                        has_xm = (
+                            active_cfg.enable_overflow_guard
+                            and isinstance(x_max_i, torch.Tensor)
+                            and x_max_i.numel() == w_t.shape[0]
+                        )
+                        gkey = (tuple(w_t.shape), str(q_t.device), has_xm)
+                        kron_1d_groups.setdefault(gkey, []).append((idx, ho_i, x_max_i if has_xm else None))
+                    else:
+                        kron_single.append((idx, ho_i, x_max_i))
+
+                if not kron_1d_groups and not kron_single:
+                    return orig_refit_batch(*args, **kwargs)
+
+                su_out: list[Any] = [None] * n_tot
+                sv_out: list[Any] = [None] * n_tot
+                err_out: list[Any] = [0.0] * n_tot
+                replaced = 0
+
+                # Fast batched Kronecker refit for same-shape 1D out_hessian_diag tensors (e.g. MoE expert batches).
+                for (_shape, _dev_s, has_xm), items in kron_1d_groups.items():
+                    if len(items) == 1:
+                        kron_single.append(items[0])
+                        continue
+                    g_idxs = [it[0] for it in items]
+                    dev_g = q_list[g_idxs[0]].device
+                    k_dim, n_dim = w_list[g_idxs[0]].shape
+                    work_dt = torch.float32 if (dev_g.type == "cuda" and max(k_dim, n_dim) > 512) else torch.float64
+                    try:
+                        w_b = torch.stack([w_list[i].detach().to(device=dev_g, dtype=work_dt) for i in g_idxs], dim=0)
+                        q_b = torch.stack([q_list[i].detach().to(device=dev_g, dtype=work_dt) for i in g_idxs], dim=0)
+                        if shared_H:
+                            h_b = h_list[0].detach().to(device=dev_g, dtype=work_dt).unsqueeze(0)
+                        else:
+                            h_b = torch.stack([h_list[i].detach().to(device=dev_g, dtype=work_dt) for i in g_idxs], dim=0)
+                        ho_b = torch.stack([it[1].detach().to(device=dev_g, dtype=work_dt).reshape(n_dim) for it in items], dim=0)
+                        su_cap_b: torch.Tensor | None = None
+                        if has_xm:
+                            caps = []
+                            for i, _ho, xm in items:
+                                xmax_f = xm.detach().to(device=dev_g, dtype=work_dt).reshape(k_dim).abs()
+                                su_abs = su_list[i].detach().to(device=dev_g, dtype=work_dt).reshape(k_dim).abs().clamp(min=1e-12)
+                                caps.append(((active_cfg.overflow_limit * 0.995) / xmax_f.clamp(min=1e-12)) / su_abs)
+                            su_cap_b = torch.stack(caps, dim=0)
+                        r_ones_b = torch.ones((len(g_idxs), k_dim), dtype=work_dt, device=dev_g)
+                        c_ones_b = torch.ones((len(g_idxs), n_dim), dtype=work_dt, device=dev_g)
+                        r16_b, c16_b, e_bef_l, e_aft_l, den_l = refit_scales_kronecker_batch_fp16(
+                            w_b,
+                            q_b,
+                            h_b,
+                            ho_b,
+                            r_ones_b,
+                            c_ones_b,
+                            rounds=rounds,
+                            su_max_abs_batch=su_cap_b,
+                        )
+                        for bi, idx in enumerate(g_idxs):
+                            if e_aft_l[bi] <= e_bef_l[bi]:
+                                den_e = max(den_l[bi], 1e-30)
+                                su_t = su_list[idx]
+                                sv_t = sv_list[idx]
+                                su_out[idx] = (
+                                    su_t.float().reshape(-1) * r16_b[bi].to(device=su_t.device, dtype=torch.float32)
+                                ).to(su_t.dtype).view(su_t.shape)
+                                sv_out[idx] = (
+                                    sv_t.float().reshape(-1) * c16_b[bi].to(device=sv_t.device, dtype=torch.float32)
+                                ).to(sv_t.dtype).view(sv_t.shape)
+                                err_out[idx] = float(e_aft_l[bi] / den_e)
+                                replaced += 1
+                            else:
+                                plain_idx.append(idx)
+                    except RuntimeError:
+                        kron_single.extend(items)
+
+                for idx, ho_i, x_max_i in kron_single:
                     h_t = h_list[0] if shared_H else h_list[idx]
-                    if not isinstance(h_t, torch.Tensor):
-                        continue
                     kron_res = _try_kron_refit_single(
-                        w_t,
-                        q_t,
+                        w_list[idx],
+                        q_list[idx],
                         h_t,
-                        su_t,
-                        sv_t,
+                        su_list[idx],
+                        sv_list[idx],
                         ho_i,
                         x_max_i,
                         rounds=rounds,
@@ -1571,6 +1815,40 @@ def install_exl3_hooks(
                         sv_out[idx] = sv_new
                         err_out[idx] = e_aft
                         replaced += 1
+                    else:
+                        plain_idx.append(idx)
+
+                if plain_idx:
+                    plain_idx.sort()
+                    p_w = [w_list[i] for i in plain_idx]
+                    p_q = [q_list[i] for i in plain_idx]
+                    p_h = [h_list[0]] if shared_H else [h_list[i] for i in plain_idx]
+                    p_su = [su_list[i] for i in plain_idx]
+                    p_sv = [sv_list[i] for i in plain_idx]
+                    plain_res = orig_refit_batch(p_w, p_q, p_h, p_su, p_sv, *args[5:], **kwargs)
+                    if isinstance(plain_res, tuple) and len(plain_res) == 3:
+                        r_su, r_sv, r_err = plain_res
+                        if len(r_su) == len(plain_idx):
+                            for k_i, idx in enumerate(plain_idx):
+                                su_out[idx] = r_su[k_i]
+                                sv_out[idx] = r_sv[k_i]
+                                err_out[idx] = r_err[k_i]
+                        elif len(r_su) == n_tot:
+                            for idx in plain_idx:
+                                su_out[idx] = r_su[idx]
+                                sv_out[idx] = r_sv[idx]
+                                err_out[idx] = r_err[idx]
+                        else:
+                            for idx in plain_idx:
+                                su_out[idx] = su_list[idx]
+                                sv_out[idx] = sv_list[idx]
+                                err_out[idx] = 0.0
+                    else:
+                        for idx in plain_idx:
+                            su_out[idx] = su_list[idx]
+                            sv_out[idx] = sv_list[idx]
+                            err_out[idx] = 0.0
+
                 if replaced > 0:
                     entry["calls"]["kron_refit_batch"] = entry["calls"].get("kron_refit_batch", 0) + replaced
                 return su_out, sv_out, err_out
@@ -1614,15 +1892,29 @@ def install_exl3_hooks(
                                     sig = float(qa_arg["sigma_reg"])
                                 if isinstance(su_arg, torch.Tensor) and su_arg.numel() > 0:
                                     su_f = su_arg.detach().reshape(-1)
+                                    # Pack all su stats into 1 GPU-CPU sync; bypass cache when su is non-constant
+                                    # (per-tensor in_channel_scales have ~0% hit rate and would pin dead VRAM).
+                                    su_stats = torch.stack(
+                                        (
+                                            su_f.min(),
+                                            su_f.max(),
+                                            su_f.sum(),
+                                            su_f.square().sum(),
+                                            su_f[0],
+                                            su_f[-1],
+                                        )
+                                    ).to(torch.float64).tolist()
+                                    if abs(float(su_stats[1]) - float(su_stats[0])) > 1e-6:
+                                        return fn(*args, **kwargs)
                                     extra_key = (
                                         fn_name,
                                         su_f.data_ptr(),
                                         tuple(su_f.shape),
                                         str(su_f.dtype),
-                                        float(su_f.sum().item()),
-                                        float(su_f.square().sum().item()),
-                                        float(su_f[0].item()),
-                                        float(su_f[-1].item()),
+                                        float(su_stats[2]),
+                                        float(su_stats[3]),
+                                        float(su_stats[4]),
+                                        float(su_stats[5]),
                                     )
                                 else:
                                     return fn(*args, **kwargs)

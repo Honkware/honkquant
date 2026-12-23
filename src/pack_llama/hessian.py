@@ -86,24 +86,26 @@ def unpack_upper_tri(packed: torch.Tensor, dim: int) -> torch.Tensor:
 def _adaptive_neff_quadratic_weights(router_w: torch.Tensor, min_neff_frac: float = 0.5) -> torch.Tensor:
     """Compute winsorized p_{t,e}^2 weights preserving Kish n_eff >= min_neff_frac * n_e."""
     n = router_w.numel()
+    orig_dev = router_w.device
     if n == 0:
-        return torch.empty(0, dtype=torch.float64, device=router_w.device)
-    p = router_w.detach().to(torch.float64).clamp(min=0.0)
+        return torch.empty(0, dtype=torch.float64, device=orig_dev)
+    # Run the tiny 1D binary search on CPU to avoid 48 GPU-CPU syncs per expert.
+    p = router_w.detach().to(device="cpu", dtype=torch.float64).clamp(min=0.0)
     w = p * p
     w_sum = float(w.sum().item())
     if w_sum <= 1e-18:
-        return torch.ones(n, dtype=torch.float64, device=router_w.device)
+        return torch.ones(n, dtype=torch.float64, device=orig_dev)
     w_sq_sum = float((w * w).sum().item())
     neff = (w_sum * w_sum) / max(w_sq_sum, 1e-30)
     target = min_neff_frac * float(n)
     if neff >= target:
-        return w
+        return w.to(device=orig_dev)
 
     # Binary search winsorization cap c so Kish n_eff(clamp(w, max=c)) >= target.
     lo = float(w.min().item())
     hi = float(w.max().item())
     if hi <= lo + 1e-18:
-        return torch.ones(n, dtype=torch.float64, device=router_w.device)
+        return torch.ones(n, dtype=torch.float64, device=orig_dev)
     for _ in range(24):
         mid = 0.5 * (lo + hi)
         wc = w.clamp(max=mid)
@@ -114,7 +116,7 @@ def _adaptive_neff_quadratic_weights(router_w: torch.Tensor, min_neff_frac: floa
             lo = mid
         else:
             hi = mid
-    return w.clamp(max=lo)
+    return w.clamp(max=lo).to(device=orig_dev)
 
 
 def _unpack_router_output(

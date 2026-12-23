@@ -2104,10 +2104,22 @@ def run_exl3_block_ridge_polish(
         else torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     )
 
-    def _clear() -> None:
+    def _clear(*, force: bool = False) -> None:
+        if not force:
+            if dev.type != "cuda" or not torch.cuda.is_available():
+                return
+            free_b, total_b = torch.cuda.mem_get_info(dev)
+            if total_b > 0 and free_b * 4 >= total_b:
+                return
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+    def _keep_cap_on_gpu() -> bool:
+        if dev.type != "cuda" or not torch.cuda.is_available():
+            return False
+        free_b, _total_b = torch.cuda.mem_get_info(dev)
+        return free_b >= 4 * 1024**3
 
     def _find_targets(module: Any) -> dict[str, Any]:
         targets: dict[str, Any] = {}
@@ -2129,6 +2141,8 @@ def run_exl3_block_ridge_polish(
         params_rows: list[dict[str, Any]],
         instance: Any,
         capture_keys: set[str] | None,
+        *,
+        cap_on_gpu: bool = False,
     ) -> tuple[list[Any], dict[str, list[torch.Tensor]]]:
         captured: dict[str, list[torch.Tensor]] = (
             {k: [] for k in capture_keys} if capture_keys else {}
@@ -2143,7 +2157,7 @@ def run_exl3_block_ridge_polish(
                 orig_fwd = lin.forward
                 orig_fwds.append((lin, orig_fwd))
 
-                def _make_wrap(fn: Any, k_name: str) -> Any:
+                def _make_wrap(fn: Any, k_name: str, keep_gpu: bool) -> Any:
                     def _wrap(
                         x: torch.Tensor,
                         params: dict[str, Any],
@@ -2155,12 +2169,15 @@ def run_exl3_block_ridge_polish(
                             if y.dtype in (torch.float32, torch.bfloat16)
                             else torch.float16
                         )
-                        captured[k_name].append(y.detach().to(cap_dt).cpu())
+                        y_cap = y.detach().to(cap_dt)
+                        if not keep_gpu and y_cap.device.type != "cpu":
+                            y_cap = y_cap.cpu()
+                        captured[k_name].append(y_cap)
                         return y
 
                     return _wrap
 
-                lin.forward = _make_wrap(orig_fwd, key)
+                lin.forward = _make_wrap(orig_fwd, key, cap_on_gpu)
 
         next_states: list[Any] = []
         try:
@@ -2171,7 +2188,7 @@ def run_exl3_block_ridge_polish(
                 x = module.prepare_for_device(states[r], params)
                 y = module.forward(x, params)
                 if torch.is_tensor(y):
-                    y = y.detach().to("cpu").clone()
+                    y = y.detach().cpu() if y.device.type != "cpu" else y.detach().clone()
                 next_states.append(y)
                 del x
         finally:
@@ -2232,11 +2249,14 @@ def run_exl3_block_ridge_polish(
                     k for k in ref_targets if k in q_targets and f"{k}.svh" in shard_map
                 )
                 cap_set = set(common_keys) if common_keys else None
+                cap_gpu = _keep_cap_on_gpu() if cap_set else False
 
                 ref_cfg.stc.begin_deferred_load()
                 ref_mod.load(dev if not ref_mod.caps.get("prefer_cpu") else "cpu")
                 ref_cfg.stc.end_deferred_load()
-                ref_states, ref_cap = _run_rows(ref_mod, ref_states, ref_params, ref_inst, cap_set)
+                ref_states, ref_cap = _run_rows(
+                    ref_mod, ref_states, ref_params, ref_inst, cap_set, cap_on_gpu=cap_gpu
+                )
                 ref_mod.unload()
                 ref_cfg.stc.close()
                 _clear()
@@ -2245,7 +2265,9 @@ def run_exl3_block_ridge_polish(
                 q_mod.load(dev if not q_mod.caps.get("prefer_cpu") else "cpu")
                 q_cfg.stc.end_deferred_load()
                 q_params_before = [dict(p) for p in q_params]
-                new_q_states, q_cap = _run_rows(q_mod, q_states, q_params, q_inst, cap_set)
+                new_q_states, q_cap = _run_rows(
+                    q_mod, q_states, q_params, q_inst, cap_set, cap_on_gpu=cap_gpu
+                )
 
                 layer_changed = False
                 for key in common_keys:
@@ -2316,7 +2338,7 @@ def run_exl3_block_ridge_polish(
                     cfg_obj.stc.close()
         ref_states.clear()
         q_states.clear()
-        _clear()
+        _clear(force=True)
 
     by_shard: dict[str, dict[str, torch.Tensor]] = {}
     for tkey, tensor in accepted_updates.items():
