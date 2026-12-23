@@ -795,13 +795,23 @@ def compile_recipe_from_sc_measure(
             pinned = float(default_head_bits)
             allowed = (pinned,)
         else:
-            allowed = _apply_hybrid_full_attn_floor(key, base_allowed, float(target_bpw), topo)
-            for mname in members:
-                m_allowed = _apply_hybrid_full_attn_floor(
-                    mname, base_allowed, float(target_bpw), topo
-                )
-                if m_allowed and (not allowed or min(m_allowed) > min(allowed)):
-                    allowed = m_allowed
+            key_allowed = _apply_hybrid_full_attn_floor(key, base_allowed, float(target_bpw), topo)
+            if key_allowed != base_allowed:
+                allowed = key_allowed
+            elif members:
+                tightened = [
+                    m_allowed
+                    for mname in members
+                    if (
+                        m_allowed := _apply_hybrid_full_attn_floor(
+                            mname, base_allowed, float(target_bpw), topo
+                        )
+                    )
+                    != base_allowed
+                ]
+                allowed = min(tightened, key=min) if tightened else key_allowed
+            else:
+                allowed = key_allowed
 
         kl_map = {b: sens * ((ref_rfn * (bit_ratio ** (b - ref_k))) ** alpha_t) for b in allowed}
 

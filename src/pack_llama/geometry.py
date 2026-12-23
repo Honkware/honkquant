@@ -117,7 +117,7 @@ def classify_tensor_role(name: str) -> tuple[str, int]:
     if any(k in low for k in ("self_attn.", ".attn.")):
         if "gate_proj" in low or "o_gate_proj" in low or "g_proj" in low:
             return "attn_gate", layer_idx
-        if "qkv_proj" in low:
+        if "qkv_proj" in low or low.endswith(".qkv"):
             return "attn_qkv", layer_idx
         if "q_proj" in low:
             return "attn_q", layer_idx

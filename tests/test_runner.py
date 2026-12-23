@@ -1025,7 +1025,7 @@ def test_compile_recipe_sc_measure_eb_alpha_nope_and_members_expansion(tmp_path:
         head_dim=64,
         num_q_heads=4,
         num_kv_heads=2,
-        nope_layers=(3,),
+        nope_layers=(1, 3),
     )
     sc_json = tmp_path / "shaped_sens.json"
     sc_json.write_text(
@@ -1042,8 +1042,26 @@ def test_compile_recipe_sc_measure_eb_alpha_nope_and_members_expansion(tmp_path:
                         "qbits_key": "bits",
                         "numel": 3 * 256 * 256,
                         "levels": [
-                            {"rfn_actual": 0.25, "kld": 0.005},
-                            {"rfn_actual": 0.125, "kld": 0.002},
+                            {"rfn_actual": 0.25, "kld": 0.0005},
+                            {"rfn_actual": 0.125, "kld": 0.0002},
+                        ],
+                    },
+                    {
+                        "key": "model.layers.1.self_attn.k_proj",
+                        "qbits_key": "bits",
+                        "numel": 256 * 128,
+                        "levels": [
+                            {"rfn_actual": 0.25, "kld": 0.0002},
+                            {"rfn_actual": 0.125, "kld": 0.00005},
+                        ],
+                    },
+                    {
+                        "key": "model.layers.2.mlp.down_proj",
+                        "qbits_key": "bits",
+                        "numel": 5 * 256 * 128,
+                        "levels": [
+                            {"rfn_actual": 0.25, "kld": 0.05},
+                            {"rfn_actual": 0.125, "kld": 0.0125},
                         ],
                     },
                     {
@@ -1086,10 +1104,16 @@ def test_compile_recipe_sc_measure_eb_alpha_nope_and_members_expansion(tmp_path:
     assert "model.layers.3.self_attn.v_proj" in ov
     assert "model.layers.0.mlp.experts.0.w1" in ov
     assert "model.layers.3.self_attn.qkv" not in ov
-    # Hybrid NoPE k/v member floor (>= target + 1.0 = 5.0) propagated to the group.
-    assert ov["model.layers.3.self_attn.k_proj"] >= 5
-    assert ov["model.layers.3.self_attn.v_proj"] >= 5
-    assert bits_map["model.layers.3.self_attn.q_proj"] >= 5.0
+    # Fused NoPE qkv floors at target_bpw (4.0) instead of escalating large q/gate to 5.0.
+    assert (
+        ov["model.layers.3.self_attn.q_proj"]
+        == ov["model.layers.3.self_attn.k_proj"]
+        == ov["model.layers.3.self_attn.v_proj"]
+        == 4
+    )
+    assert bits_map["model.layers.3.self_attn.q_proj"] == 4.0
+    # Standalone NoPE k_proj retains its full >= target_bpw + 1.0 (5.0) floor.
+    assert ov["model.layers.1.self_attn.k_proj"] >= 5
     assert "med_alpha=" in yaml_text
 
 
