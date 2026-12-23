@@ -292,109 +292,113 @@ def ribbon_ldlq_2hess(
         weight = weight.to(device)
         M = max(1, min(int(ribbon_width), tiles_k, tiles_n))
 
-        Lk = L_in.clone()
+        Lk = L_in
+        Ln = L_out
         Lk.diagonal().fill_(1.0)
-        Ln = L_out.clone()
         Ln.diagonal().fill_(1.0)
 
-        G = torch.zeros((size_k, size_n), dtype=torch.float32, device=device)
-        weight_q = torch.zeros_like(weight)
-        E_rib = torch.zeros((size_k, size_n), dtype=torch.float32, device=device)
-        F_ext = torch.zeros((size_k, size_n), dtype=torch.float32, device=device)
-        G_rib = torch.zeros((tiles_k, M, 16, 16), dtype=torch.float32, device=device)
-        encoded = torch.zeros((tiles_k, tiles_n, 256), dtype=torch.short, device=device)
+        try:
+            G = torch.zeros((size_k, size_n), dtype=torch.float32, device=device)
+            weight_q = torch.zeros_like(weight)
+            E_rib = torch.zeros((size_k, size_n), dtype=torch.float32, device=device)
+            F_ext = torch.zeros((size_k, size_n), dtype=torch.float32, device=device)
+            G_rib = torch.zeros((tiles_k, M, 16, 16), dtype=torch.float32, device=device)
+            encoded = torch.zeros((tiles_k, tiles_n, 256), dtype=torch.short, device=device)
 
-        W4 = weight.view(tiles_k, 16, tiles_n, 16)
-        Q4 = weight_q.view(tiles_k, 16, tiles_n, 16)
-        E4 = E_rib.view(tiles_k, 16, tiles_n, 16)
-        F4 = F_ext.view(tiles_k, 16, tiles_n, 16)
+            W4 = weight.view(tiles_k, 16, tiles_n, 16)
+            Q4 = weight_q.view(tiles_k, 16, tiles_n, 16)
+            E4 = E_rib.view(tiles_k, 16, tiles_n, 16)
+            F4 = F_ext.view(tiles_k, 16, tiles_n, 16)
 
-        perm = quant_mod.tensor_core_perm(device)
-        perm_i = quant_mod.tensor_core_perm_i(device)
+            perm = quant_mod.tensor_core_perm(device)
+            perm_i = quant_mod.tensor_core_perm_i(device)
 
-        # Pre-extract M-tile lower bands of Lk^T and Ln once (L2-resident)
-        Lk_band = torch.zeros((tiles_k, M, 16, 16), dtype=torch.float32, device=device)
-        Ln_band = torch.zeros((tiles_n, M, 16, 16), dtype=torch.float32, device=device)
-        Lk4 = Lk.view(tiles_k, 16, tiles_k, 16)
-        Ln4 = Ln.view(tiles_n, 16, tiles_n, 16)
-        for r in range(M):
-            idx_k = torch.arange(tiles_k - r, device=device)
-            Lk_band[idx_k, r] = Lk4[idx_k + r, :, idx_k, :].transpose(-1, -2)
-            idx_n = torch.arange(r, tiles_n, device=device)
-            Ln_band[idx_n, r] = Ln4[idx_n, :, idx_n - r, :]
+            # Pre-extract M-tile lower bands of Lk^T and Ln once (L2-resident)
+            Lk_band = torch.zeros((tiles_k, M, 16, 16), dtype=torch.float32, device=device)
+            Ln_band = torch.zeros((tiles_n, M, 16, 16), dtype=torch.float32, device=device)
+            Lk4 = Lk.view(tiles_k, 16, tiles_k, 16)
+            Ln4 = Ln.view(tiles_n, 16, tiles_n, 16)
+            for r in range(M):
+                idx_k = torch.arange(tiles_k - r, device=device)
+                Lk_band[idx_k, r] = Lk4[idx_k + r, :, idx_k, :].transpose(-1, -2)
+                idx_n = torch.arange(r, tiles_n, device=device)
+                Ln_band[idx_n, r] = Ln4[idx_n, :, idx_n - r, :]
 
-        ar_tk = torch.arange(tiles_k, device=device)
-        ar_m = torch.arange(M, device=device)
-        steps = tiles_k + tiles_n - 1
-        step_idx = 0
+            ar_tk = torch.arange(tiles_k, device=device)
+            ar_m = torch.arange(M, device=device)
+            steps = tiles_k + tiles_n - 1
+            step_idx = 0
 
-        for s_hi in range(steps - 1, -1, -M):
-            s_lo = max(0, s_hi - M + 1)
+            for s_hi in range(steps - 1, -1, -M):
+                s_lo = max(0, s_hi - M + 1)
 
-            # Phase 1: Outer READ from global G into F_ext via BLAS-3 GEMMs (once per M steps)
-            if s_hi < steps - 1:
-                c_min_all = max(0, s_lo - (tiles_k - 1))
-                c_max_all = min(tiles_n - 1, s_hi)
-                for c0 in range(c_min_all, c_max_all + 1, M):
-                    c1 = min(c_max_all + 1, c0 + M)
-                    a0 = max(0, s_lo - (c1 - 1))
-                    a1 = min(tiles_k, s_hi - c0 + 1)
-                    if a0 < a1:
-                        r0, r1, k0, k1 = a0 * 16, a1 * 16, c0 * 16, c1 * 16
-                        torch.mm(Lk[r0:, r0:r1].T, G[r0:, k0:k1], out=F_ext[r0:r1, k0:k1])
+                # Phase 1: Outer READ from global G into F_ext via BLAS-3 GEMMs (once per M steps)
+                if s_hi < steps - 1:
+                    c_min_all = max(0, s_lo - (tiles_k - 1))
+                    c_max_all = min(tiles_n - 1, s_hi)
+                    for c0 in range(c_min_all, c_max_all + 1, M):
+                        c1 = min(c_max_all + 1, c0 + M)
+                        a0 = max(0, s_lo - (c1 - 1))
+                        a1 = min(tiles_k, s_hi - c0 + 1)
+                        if a0 < a1:
+                            r0, r1, k0, k1 = a0 * 16, a1 * 16, c0 * 16, c1 * 16
+                            torch.mm(Lk[r0:, r0:r1].T, G[r0:, k0:k1], out=F_ext[r0:r1, k0:k1])
 
-            # Phase 2: M anti-diagonal steps (zero .item() syncs, full wave T, L2-resident)
-            G_rib.zero_()
-            for u, s in enumerate(range(s_hi, s_lo - 1, -1)):
-                a_min = max(0, s - (tiles_n - 1))
-                a_max = min(tiles_k - 1, s)
-                a = ar_tk[a_min : a_max + 1]
-                c = s - a
-                T = a_max - a_min + 1
+                # Phase 2: M anti-diagonal steps (zero .item() syncs, full wave T, L2-resident)
+                G_rib.zero_()
+                for u, s in enumerate(range(s_hi, s_lo - 1, -1)):
+                    a_min = max(0, s - (tiles_n - 1))
+                    a_max = min(tiles_k - 1, s)
+                    a = ar_tk[a_min : a_max + 1]
+                    c = s - a
+                    T = a_max - a_min + 1
 
-                if u > 0:
-                    cnt = u + 1
-                    r_vec = ar_m[:cnt]
-                    a_grid = (a.unsqueeze(1) + r_vec.unsqueeze(0)).clamp(max=tiles_k - 1)
-                    u_grid = (u - r_vec).unsqueeze(0).expand(T, cnt)
-                    L_win = Lk_band[a_min : a_max + 1, :cnt].permute(0, 2, 1, 3).reshape(T, 16, 16 * cnt)
-                    G_win = G_rib[a_grid, u_grid].reshape(T, 16 * cnt, 16)
-                    fb_rib = torch.bmm(L_win, G_win)
-                else:
-                    fb_rib = 0.0
+                    if u > 0:
+                        cnt = u + 1
+                        r_vec = ar_m[:cnt]
+                        a_grid = (a.unsqueeze(1) + r_vec.unsqueeze(0)).clamp(max=tiles_k - 1)
+                        u_grid = (u - r_vec).unsqueeze(0).expand(T, cnt)
+                        L_win = Lk_band[a_min : a_max + 1, :cnt].permute(0, 2, 1, 3).reshape(T, 16, 16 * cnt)
+                        G_win = G_rib[a_grid, u_grid].reshape(T, 16 * cnt, 16)
+                        fb_rib = torch.bmm(L_win, G_win)
+                    else:
+                        fb_rib = 0.0
 
-                tiles = (W4[a, :, c, :] + F4[a, :, c, :] + fb_rib).reshape(-1, 256)
-                quant_w, quant_i = quant_mod.quantize_tiles_multigpu(tiles[:, perm].contiguous(), quant_args)
-                quant_w = quant_w[:, perm_i].view(-1, 16, 16)
-                Q4[a, :, c, :] = quant_w
-                encoded[a, c] = quant_i
+                    tiles = (W4[a, :, c, :] + F4[a, :, c, :] + fb_rib).reshape(-1, 256)
+                    quant_w, quant_i = quant_mod.quantize_tiles_multigpu(tiles[:, perm].contiguous(), quant_args)
+                    quant_w = quant_w[:, perm_i].view(-1, 16, 16)
+                    Q4[a, :, c, :] = quant_w
+                    encoded[a, c] = quant_i
 
-                dE = W4[a, :, c, :] - quant_w
-                E4[a, :, c, :] = dE
+                    dE = W4[a, :, c, :] - quant_w
+                    E4[a, :, c, :] = dE
 
-                rem = s - s_lo
-                if rem > 0:
-                    w_len = rem + 1
-                    Ln_win = Ln_band[c, :w_len].permute(0, 2, 1, 3).reshape(T, 16, 16 * w_len)
-                    upd = torch.bmm(dE, Ln_win).view(T, 16, w_len, 16).permute(0, 2, 1, 3)
-                    G_rib[a_min : a_max + 1, u : u + w_len].add_(upd)
+                    rem = s - s_lo
+                    if rem > 0:
+                        w_len = rem + 1
+                        Ln_win = Ln_band[c, :w_len].permute(0, 2, 1, 3).reshape(T, 16, 16 * w_len)
+                        upd = torch.bmm(dE, Ln_win).view(T, 16, w_len, 16).permute(0, 2, 1, 3)
+                        G_rib[a_min : a_max + 1, u : u + w_len].add_(upd)
 
-                if pb and step_idx % 4 == 0:
-                    pb.update(min(tiles_k, step_idx * tiles_k // steps))
-                step_idx += 1
+                    if pb and step_idx % 4 == 0:
+                        pb.update(min(tiles_k, step_idx * tiles_k // steps))
+                    step_idx += 1
 
-            # Phase 3: Outer WRITE flush E_rib into global G via BLAS-3 GEMMs
-            if s_lo > 0:
-                a_min_all = max(0, s_lo - (tiles_n - 1))
-                a_max_all = min(tiles_k - 1, s_hi)
-                for a0 in range(a_min_all, a_max_all + 1, M):
-                    a1 = min(a_max_all + 1, a0 + M)
-                    c0 = max(0, s_lo - (a1 - 1))
-                    c1 = min(tiles_n, s_hi - a0 + 1)
-                    if c0 < c1:
-                        r0, r1, k0, k1 = a0 * 16, a1 * 16, c0 * 16, c1 * 16
-                        G[r0:r1, :k1].addmm_(E_rib[r0:r1, k0:k1], Ln[k0:k1, :k1])
-                        E_rib[r0:r1, k0:k1].zero_()
+                # Phase 3: Outer WRITE flush E_rib into global G via BLAS-3 GEMMs
+                if s_lo > 0:
+                    a_min_all = max(0, s_lo - (tiles_n - 1))
+                    a_max_all = min(tiles_k - 1, s_hi)
+                    for a0 in range(a_min_all, a_max_all + 1, M):
+                        a1 = min(a_max_all + 1, a0 + M)
+                        c0 = max(0, s_lo - (a1 - 1))
+                        c1 = min(tiles_n, s_hi - a0 + 1)
+                        if c0 < c1:
+                            r0, r1, k0, k1 = a0 * 16, a1 * 16, c0 * 16, c1 * 16
+                            G[r0:r1, :k1].addmm_(E_rib[r0:r1, k0:k1], Ln[k0:k1, :k1])
+                            E_rib[r0:r1, k0:k1].zero_()
+        finally:
+            Lk.diagonal().fill_(0.0)
+            Ln.diagonal().fill_(0.0)
 
         if use_cuda:
             for d in devices:
@@ -418,6 +422,7 @@ def install_fast_2sided_hooks(
     *,
     ribbon_width: int = 16,
     lout_cache_dir: str | Path | None = None,
+    vision_cache_dir: str | Path | None = None,
     refit_chunk: int = 32768,
 ) -> dict[str, Any]:
     """Install bit-exact 2-sided YAQA acceleration hooks onto EXL3 modules.
@@ -429,6 +434,9 @@ def install_fast_2sided_hooks(
     cache_root = Path(lout_cache_dir) if lout_cache_dir else None
     if cache_root is not None:
         cache_root.mkdir(parents=True, exist_ok=True)
+    vis_root = Path(vision_cache_dir) if vision_cache_dir else None
+    if vis_root is not None:
+        vis_root.mkdir(parents=True, exist_ok=True)
 
     # 1. Hook ldlq_2hess -> ribbon_ldlq_2hess
     if hasattr(exl3_quant_mod, "ldlq_2hess"):
@@ -615,6 +623,92 @@ def install_fast_2sided_hooks(
             return hd, hout
 
         convert_mod.get_H_data = _fast_get_H_data
+
+    # 7. Hook convert_mod vision_tower quantization for exact cross-bitrate reuse
+    if (
+        vis_root is not None
+        and convert_mod is not None
+        and hasattr(convert_mod, "save_tensor")
+        and hasattr(convert_mod, "quantize_linears_single")
+        and hasattr(convert_mod, "quantize_linears_parallel")
+    ):
+        import shutil
+
+        conv_originals["save_tensor"] = convert_mod.save_tensor
+        conv_originals["quantize_linears_single"] = convert_mod.quantize_linears_single
+        conv_originals["quantize_linears_parallel"] = convert_mod.quantize_linears_parallel
+        orig_save_tensor = convert_mod.save_tensor
+        orig_ql_single = convert_mod.quantize_linears_single
+        orig_ql_parallel = convert_mod.quantize_linears_parallel
+        skipped_vision_files: set[str] = set()
+
+        def _vision_cache_file(args: dict[str, Any], mod_key: str) -> Path:
+            vb = int(args.get("vision_bits", 0) or 0)
+            cb = str(args.get("codebook", "mul1"))
+            sub = vis_root / f"vb{vb}_{cb}"
+            sub.mkdir(parents=True, exist_ok=True)
+            return sub / f"{mod_key}.safetensors"
+
+        def _maybe_skip_vision(args, linears, capture_H, state):
+            if capture_H is not None or state is not None or not linears:
+                return False
+            first_key = str(getattr(linears[0], "key", ""))
+            if "vision_" not in first_key:
+                return False
+            # Determine module key from shared prefix (e.g. model.vision_tower.layers.0)
+            parts = first_key.split(".")
+            mod_key = ".".join(parts[:-2]) if "layers" in parts and len(parts) >= 4 else ".".join(parts[:-1])
+            # Match any cached vision file whose stem is a prefix of first_key
+            vb = int(args.get("vision_bits", 0) or 0)
+            cb = str(args.get("codebook", "mul1"))
+            sub = vis_root / f"vb{vb}_{cb}"
+            if sub.is_dir():
+                for candidate in sub.glob("*.safetensors"):
+                    stem = candidate.stem
+                    if all(str(getattr(ln, "key", "")).startswith(stem + ".") or str(getattr(ln, "key", "")) == stem for ln in linears):
+                        skipped_vision_files.add(f"qtensors/{stem}.safetensors")
+                        return True
+            cf = _vision_cache_file(args, mod_key)
+            if cf.is_file():
+                skipped_vision_files.add(f"qtensors/{mod_key}.safetensors")
+                return True
+            return False
+
+        def _fast_ql_single(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state, out_sens=None):
+            if _maybe_skip_vision(args, linears, capture_H, state):
+                return
+            return orig_ql_single(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state, out_sens=out_sens)
+
+        def _fast_ql_parallel(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state, out_sens=None):
+            if _maybe_skip_vision(args, linears, capture_H, state):
+                return
+            return orig_ql_parallel(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state, out_sens=out_sens)
+
+        def _fast_save_tensor(tensor, filename: str, args):
+            if isinstance(filename, str) and filename.startswith("qtensors/") and "vision_" in filename:
+                mod_key = filename[len("qtensors/") : -len(".safetensors")] if filename.endswith(".safetensors") else filename[len("qtensors/") :]
+                cf = _vision_cache_file(args, mod_key)
+                dst = os.path.join(args["work_dir"], filename)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                if filename in skipped_vision_files and cf.is_file():
+                    shutil.copy2(cf, dst)
+                    skipped_vision_files.discard(filename)
+                    return
+                res = orig_save_tensor(tensor, filename, args)
+                if not cf.is_file() and os.path.isfile(dst):
+                    tmp_cf = cf.with_name(f"{cf.name}.tmp.{os.getpid()}")
+                    try:
+                        shutil.copy2(dst, tmp_cf)
+                        os.replace(tmp_cf, cf)
+                    except Exception:
+                        if tmp_cf.exists():
+                            tmp_cf.unlink(missing_ok=True)
+                return res
+            return orig_save_tensor(tensor, filename, args)
+
+        convert_mod.quantize_linears_single = _fast_ql_single
+        convert_mod.quantize_linears_parallel = _fast_ql_parallel
+        convert_mod.save_tensor = _fast_save_tensor
 
     return {
         "exl3_quant_mod": exl3_quant_mod,

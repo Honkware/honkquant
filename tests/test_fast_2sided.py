@@ -119,6 +119,52 @@ def test_ribbon_ldlq_2hess_matches_stock_exact(k: int, n: int, ribbon_m: int) ->
     max_diff = (q_ref - q_rib).abs().max().item()
     assert max_diff < 1e-5, f"ribbon_ldlq_2hess diverged: max_diff={max_diff}"
     assert torch.equal(enc_ref, enc_rib), "encoded trellis indices must match exactly"
+    assert torch.all(L_in.diagonal() == 0.0), "L_in diagonal must be restored to 0.0"
+    assert torch.all(L_out.diagonal() == 0.0), "L_out diagonal must be restored to 0.0"
+
+
+def test_vision_cache_populates_and_skips(tmp_path) -> None:
+    calls = {"ql": 0, "save": 0}
+
+    def orig_ql_single(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state, out_sens=None):
+        calls["ql"] += 1
+
+    def orig_ql_parallel(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state, out_sens=None):
+        calls["ql"] += 1
+
+    def orig_save(tensor, filename, args):
+        calls["save"] += 1
+        out_p = tmp_path / "work" / filename
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(b"QUANTIZED_VISION_BYTES")
+
+    qmod = SimpleNamespace()
+    cmod = SimpleNamespace(
+        quantize_linears_single=orig_ql_single,
+        quantize_linears_parallel=orig_ql_parallel,
+        save_tensor=orig_save,
+    )
+    vcache = tmp_path / "vis_cache"
+    handle = install_fast_2sided_hooks(qmod, cmod, vision_cache_dir=vcache)
+    try:
+        args1 = {"work_dir": str(tmp_path / "work"), "vision_bits": 6, "codebook": "mul1"}
+        linears = [SimpleNamespace(key="model.vision_tower.layers.0.attn.q_proj")]
+        # First pass: quantizes and populates cache
+        cmod.quantize_linears_single(args1, linears, None, None, 0, [0], None, None, None)
+        cmod.save_tensor({}, "qtensors/model.vision_tower.layers.0.safetensors", args1)
+        assert calls["ql"] == 1 and calls["save"] == 1
+
+        # Second pass (different work_dir): skips quantization and copies cached bytes verbatim
+        w2 = tmp_path / "work2"
+        args2 = {"work_dir": str(w2), "vision_bits": 6, "codebook": "mul1"}
+        cmod.quantize_linears_single(args2, linears, None, None, 0, [0], None, None, None)
+        cmod.save_tensor({"fp16": 1}, "qtensors/model.vision_tower.layers.0.safetensors", args2)
+        assert calls["ql"] == 1 and calls["save"] == 1
+        assert (w2 / "qtensors/model.vision_tower.layers.0.safetensors").read_bytes() == b"QUANTIZED_VISION_BYTES"
+    finally:
+        remove_fast_2sided_hooks(handle)
+    assert cmod.quantize_linears_single is orig_ql_single
+    assert cmod.save_tensor is orig_save
 
 
 def test_unpack_sym_fast_matches_stock_and_scales() -> None:

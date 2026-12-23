@@ -23,6 +23,7 @@ def main() -> None:
 
     ribbon_m = int(os.environ.get("PACK_LLAMA_RIBBON_M", "16"))
     lout_cache = os.environ.get("PACK_LLAMA_LOUT_CACHE") or None
+    vision_cache = os.environ.get("PACK_LLAMA_VISION_CACHE") or None
     refit_chunk = int(os.environ.get("PACK_LLAMA_REFIT_CHUNK", "32768"))
 
     handle = install_fast_2sided_hooks(
@@ -30,11 +31,13 @@ def main() -> None:
         convert_model,
         ribbon_width=ribbon_m,
         lout_cache_dir=lout_cache,
+        vision_cache_dir=vision_cache,
         refit_chunk=refit_chunk,
     )
     print(
         f" -- [pack-llama] fast_2sided hooks active (ribbon_M={ribbon_m}, "
-        f"refit_chunk={refit_chunk}, lout_cache={lout_cache or 'off'})",
+        f"refit_chunk={refit_chunk}, lout_cache={lout_cache or 'off'}, "
+        f"vision_cache={vision_cache or 'off'})",
         flush=True,
     )
     try:
