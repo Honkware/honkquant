@@ -1415,7 +1415,8 @@ def install_exl3_hooks(
 
                     if not q_fallback and H_diag.numel() == weight.shape[0]:
                         hc_cache: dict[tuple[Any, ...], float] = entry.setdefault("h_cond_cache", {})
-                        hc_key = (int(H_diag.data_ptr()), tuple(H_diag.shape), str(H_diag.device), int(H_diag._version))
+                        hc_ver = -1 if H_diag.is_inference() else int(H_diag._version)
+                        hc_key = (int(H_diag.data_ptr()), tuple(H_diag.shape), str(H_diag.device), hc_ver, id(H_diag))
                         h_cond = hc_cache.get(hc_key)
                         if h_cond is None:
                             h_chk = H_diag.detach().to(torch.float32).clamp(min=1e-12)
