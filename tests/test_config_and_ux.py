@@ -262,7 +262,13 @@ def test_preflight_auto_degrade_and_dry_run_quant_and_sc(tmp_path: Path, capsys)
     )
     big_fp = {**fp, "bf16_gb": 56.0, "est_exl3_gb": 12.0}
     plan = plan_preflight(
-        QuantJobConfig(in_dir=in_dir, work_dir=tmp_path / "w", out_dir=tmp_path / "o", target_bpw=3.5),
+        QuantJobConfig(
+            in_dir=in_dir,
+            work_dir=tmp_path / "w",
+            out_dir=tmp_path / "o",
+            target_bpw=3.5,
+            enable_adjoint_alloc=True,
+        ),
         topo,
         tiny_host,
         big_fp,
@@ -408,7 +414,14 @@ def test_receipt_reports_real_encode_call_keys_when_target_mod_resolved(tmp_path
             entry["calls"]["kron_refit_batch"] = 3
 
     summary = run_quant_job(
-        QuantJobConfig(in_dir=in_dir, work_dir=work_dir, out_dir=out_dir, target_bpw=3.5),
+        QuantJobConfig(
+            in_dir=in_dir,
+            work_dir=work_dir,
+            out_dir=out_dir,
+            target_bpw=3.5,
+            enable_salience_suh=True,
+            enable_two_sided_refit=True,
+        ),
         convert_mod=SimpleNamespace(parser=mock_parser, prepare=lambda a: (a, {}, True, ""), main=_mock_main),
         exl3_quant_mod=q_mod,
         exl3_linear_mod=SimpleNamespace(),
@@ -479,6 +492,7 @@ def test_effort_max_auto_builds_and_reuses_probe_cache(tmp_path: Path, monkeypat
             target_bpw=4.0,
             effort="max",
             alloc_mode="probe",
+            enable_adjoint_alloc=True,
         ),
         topo,
         host,
@@ -544,6 +558,7 @@ def test_effort_max_auto_builds_and_reuses_probe_cache(tmp_path: Path, monkeypat
         mock_parser.add_argument(flag, f"--{dest}", dest=dest, default=None)
     mock_parser.add_argument("--out_scales", default=None)
     mock_parser.add_argument("-h1", action="store_true")
+    mock_parser.add_argument("-hreg", "--hessians_reg", default=None)
 
     def _mock_main(in_args, _state):
         o_p = Path(in_args.out_dir)
@@ -584,6 +599,7 @@ def test_effort_max_auto_builds_and_reuses_probe_cache(tmp_path: Path, monkeypat
             target_bpw=4.0,
             effort="max",
             polish_mode="off",
+            enable_adjoint_alloc=True,
         ),
         convert_mod=mock_conv,
         exl3_quant_mod=SimpleNamespace(),
@@ -604,6 +620,7 @@ def test_effort_max_auto_builds_and_reuses_probe_cache(tmp_path: Path, monkeypat
             target_bpw=3.5,
             effort="max",
             polish_mode="off",
+            enable_adjoint_alloc=True,
         ),
         convert_mod=mock_conv,
         exl3_quant_mod=SimpleNamespace(),
@@ -683,7 +700,12 @@ def test_preflight_and_runner_select_layer_streamed_on_24gb_30b_model(
     }
     plan = plan_preflight(
         QuantJobConfig(
-            in_dir=in_dir, work_dir=work_dir, out_dir=out_dir, target_bpw=4.0, effort="max"
+            in_dir=in_dir,
+            work_dir=work_dir,
+            out_dir=out_dir,
+            target_bpw=4.0,
+            effort="max",
+            enable_adjoint_alloc=True,
         ),
         topo,
         host_4090,
@@ -763,6 +785,7 @@ def test_preflight_and_runner_select_layer_streamed_on_24gb_30b_model(
         mock_parser.add_argument(flag, f"--{dest}", dest=dest, default=None)
     mock_parser.add_argument("--out_scales", default=None)
     mock_parser.add_argument("-h1", action="store_true")
+    mock_parser.add_argument("-hreg", "--hessians_reg", default=None)
 
     def _mock_main(in_args, _state):
         o_p = Path(in_args.out_dir)
@@ -800,6 +823,7 @@ def test_preflight_and_runner_select_layer_streamed_on_24gb_30b_model(
             target_bpw=4.0,
             effort="max",
             polish_mode="off",
+            enable_adjoint_alloc=True,
         ),
         convert_mod=SimpleNamespace(
             parser=mock_parser, prepare=lambda a: (a, {}, True, ""), main=_mock_main

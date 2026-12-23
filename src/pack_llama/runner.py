@@ -80,7 +80,9 @@ class QuantJobConfig:
     cal_data: Path | None = None
     stock_cal: bool = False
     hessians_dir: Path | None = None
-    hessians_one_sided: bool = True
+    hessians_one_sided: bool = False
+    out_scales: str = "auto"
+    hessians_reg: float | None = 0.10
     recipe_path: Path | None = None
     prep_dir: Path | None = None
     devices: str = "0"
@@ -91,18 +93,18 @@ class QuantJobConfig:
     resume: bool = False
     effort: str = "standard"
     polish_mode: str = "auto"
-    enable_salience_suh: bool = True
+    enable_salience_suh: bool = False
     enable_slab_out_scales: bool = True
     enable_quadratic_moe_h: bool = True
     enable_hot_first: bool = True
-    enable_two_sided_refit: bool = True
+    enable_two_sided_refit: bool = False
     enable_fp16_gauge_balance: bool = True
     enable_viterbi_v2: bool = True
     enable_ungated_moe_affinity: bool = True
-    enable_adjoint_alloc: bool = True
+    enable_adjoint_alloc: bool = False
     enable_sinkhorn_fisher: bool = True
-    enable_sign_search: bool = True
-    sign_search_trials: int = 6
+    enable_sign_search: bool = False
+    sign_search_trials: int = 0
     kron_refit_rounds: int = 2
     enable_cholesky_cache: bool = True
     enable_eptp: bool = False
@@ -814,10 +816,10 @@ def _load_rfn_probe_map(
 
 
 def _sc_allowed_bits(target_bpw: float) -> tuple[float, ...]:
-    """Widened EXL3 candidate bitrates matching EXL3-SCP headroom up to 8.0 bpw."""
+    """Widened EXL3 candidate bitrates matching EXL3-SCP headroom (2.0..8.0 at 4.0 bpw)."""
     tb = float(target_bpw)
     pool = (1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0) if tb <= 1.85 else (2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0)
-    lo = max(pool[0], round((tb - 1.5) * 2.0) / 2.0)
+    lo = max(pool[0], round((tb - 2.0) * 2.0) / 2.0)
     bits = tuple(b for b in pool if lo <= b <= 8.0)
     return bits if len(bits) >= 2 else default_allowed_bits(tb)
 
@@ -972,7 +974,7 @@ def compile_recipe_from_sc_measure(
         kl_map: dict[float, float] = {}
         for b in allowed:
             rfn_b = ref_rfn * (bit_ratio ** (b - ref_k))
-            if b < ref_k:
+            if b < 2.0 and b < ref_k:
                 kl_map[b] = sens * (ref_rfn**alpha_t) * ((rfn_b / max(ref_rfn, 1e-12)) ** alpha_low)
             else:
                 kl_map[b] = sens * (rfn_b**alpha_t)
@@ -1229,11 +1231,13 @@ def build_convert_argv(cfg: QuantJobConfig, topo: ModelTopology) -> list[str]:
     if cfg.cal_data is not None:
         argv.extend(["-cd", str(cfg.cal_data)])
     if cfg.hessians_dir is not None:
-        argv.extend(["-hess", str(cfg.hessians_dir), "--out_scales", "yaqa"])
+        argv.extend(["-hess", str(cfg.hessians_dir), "--out_scales", str(cfg.out_scales or "auto")])
         if cfg.hessians_one_sided:
             argv.append("-h1")
+        elif cfg.hessians_reg is not None:
+            argv.extend(["-hreg", f"{float(cfg.hessians_reg):g}"])
     else:
-        argv.extend(["--out_scales", "auto"])
+        argv.extend(["--out_scales", str(cfg.out_scales or "auto")])
     if topo.is_moe and cfg.moe_affinity_eps > 0.0:
         argv.extend(["-mae", f"{cfg.moe_affinity_eps:g}", "-mar", str(cfg.moe_affinity_rows)])
     return argv
@@ -1636,7 +1640,6 @@ def plan_preflight(
             recipe_action = f"two-level Block-KL MILP (cached {prep_root})"
         elif (
             alloc_mode in ("auto", "shaped")
-            and cfg.enable_adjoint_alloc
             and bf16_fits
             and footprint.get("has_weights")
             and (alloc_mode == "shaped" or not (prep_root / f"probe_{cfg.probe_bpw:g}bpw").is_dir())
@@ -1646,7 +1649,7 @@ def plan_preflight(
             )
         elif (prep_root / f"probe_{cfg.probe_bpw:g}bpw").is_dir() and bf16_fits:
             recipe_action = f"two-level Block-KL MILP{stream_tag} (probe={prep_root / f'probe_{cfg.probe_bpw:g}bpw'})"
-        elif cfg.enable_adjoint_alloc and bf16_fits and footprint.get("has_weights"):
+        elif bf16_fits and footprint.get("has_weights"):
             recipe_action = (
                 f"two-level Block-KL MILP{stream_tag} (auto-builds probe_{cfg.probe_bpw:g}bpw once -> {prep_root})"
             )
@@ -2254,7 +2257,7 @@ def run_quant_job(
 
             if (
                 not built_recipe
-                and allow_auto_hout
+                and bool(plan["bf16_fits"])
                 and has_base_weights
                 and alloc_mode in ("auto", "shaped")
                 and (alloc_mode == "shaped" or not (prep_root / f"probe_{cfg.probe_bpw:g}bpw").is_dir())
@@ -2273,7 +2276,7 @@ def run_quant_job(
                         eval_batches_s = all_s_rows
                         cal_batches_s = None
                     dev_list = parse_device_indices(cfg.devices)
-                    need_hout = eff_hessians_dir is None and not has_valid_cached_hout
+                    need_hout = allow_auto_hout and eff_hessians_dir is None and not has_valid_cached_hout
 
                     def _run_hout_task() -> None:
                         h_batches_local = _load_auto_cal_rows(
@@ -2586,6 +2589,8 @@ def run_quant_job(
         stock_cal=cfg.stock_cal,
         hessians_dir=eff_hessians_dir,
         hessians_one_sided=cfg.hessians_one_sided,
+        out_scales=cfg.out_scales,
+        hessians_reg=cfg.hessians_reg,
         recipe_path=recipe_path,
         prep_dir=cfg.prep_dir,
         devices=cfg.devices,
@@ -3161,12 +3166,23 @@ def run_sc_job(
             ]
             subprocess.run(cmd_trace, check=True, env=env_m, cwd=str(exl3_root))
 
+        meas_cal_st = trace_st
+        if cfg.sc_general_mix > 0.0 and trace_st.is_file():
+            mix_tag = int(round(cfg.sc_general_mix * 100))
+            mix_path = cache_dir / f"cal_trace_mix{mix_tag}.safetensors"
+            try:
+                meas_cal_st = _build_mixed_sc_cal_pack(
+                    cfg.in_dir, trace_st, mix_path, general_fraction=cfg.sc_general_mix
+                )
+            except Exception:
+                meas_cal_st = trace_st
+
         if not meas_cached:
             assert exl3_root is not None
             cmd_meas = _build_sc_measure_cmd(
                 exl3_root,
                 cfg.in_dir,
-                trace_st,
+                meas_cal_st,
                 meas_json,
                 meas_dev_arg,
                 streaming=use_streaming,

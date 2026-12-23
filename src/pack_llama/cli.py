@@ -83,6 +83,8 @@ def _build_quant_config_from_args(args: argparse.Namespace, *, require_bits_or_r
         "cal_data": args.cal_data,
         "recipe": getattr(args, "recipe", None),
         "hessians_dir": args.hessians,
+        "out_scales": args.out_scales,
+        "hessians_reg": args.hessians_reg,
         "prep_dir": args.prep_dir,
         "devices": args.devices,
         "effort": args.effort,
@@ -95,6 +97,8 @@ def _build_quant_config_from_args(args: argparse.Namespace, *, require_bits_or_r
         cli_overrides["stock_cal"] = True
     if args.two_sided_hout:
         cli_overrides["one_sided_hout"] = False
+    if args.one_sided_hout:
+        cli_overrides["one_sided_hout"] = True
     if args.no_auto_hout:
         cli_overrides["auto_hout"] = False
     elif args.adjoint_alloc:
@@ -154,6 +158,10 @@ def _build_quant_config_from_args(args: argparse.Namespace, *, require_bits_or_r
         stock_cal=bool(resolved["stock_cal"]),
         hessians_dir=Path(resolved["hessians_dir"]) if resolved.get("hessians_dir") else None,
         hessians_one_sided=bool(resolved["one_sided_hout"]),
+        out_scales=str(resolved.get("out_scales", "auto")),
+        hessians_reg=(
+            float(resolved["hessians_reg"]) if resolved.get("hessians_reg") is not None else None
+        ),
         recipe_path=Path(recipe_val) if recipe_val else None,
         prep_dir=Path(resolved["prep_dir"]) if resolved.get("prep_dir") else None,
         devices=str(resolved["devices"]),
@@ -411,10 +419,13 @@ def _add_shared_quant_args(p: argparse.ArgumentParser, *, include_recipe: bool) 
     p.add_argument("-cc", "--cal-cols", dest="cal_cols", type=int, default=None, help="Calibration sequence width (default: 2048)")
     p.add_argument("-cd", "--cal-data", dest="cal_data", default=None, help="Calibration safetensors file (e.g. cal_trace.safetensors)")
     p.add_argument("--stock-cal", action="store_true", help="Record stock calibration mode in provenance metadata")
-    p.add_argument("-hess", "--hessians", dest="hessians", default=None, help="Precomputed exllamav3 --hessians directory")
-    p.add_argument("--two-sided-hout", action="store_true", help="Use full two-sided H_out instead of diagonal -h1 hout_diag")
-    p.add_argument("--adjoint-alloc", action="store_true", help="Enable auto hout_diag + Fisher MILP (default on for standard/max)")
-    p.add_argument("--no-auto-hout", action="store_true", help="Disable auto hout_diag measurement and MILP recipe generation")
+    p.add_argument("-hess", "--hessians", dest="hessians", default=None, help="Precomputed exllamav3 --hessians directory (e.g. from util/yaqa_hessians.py)")
+    p.add_argument("--two-sided-hout", action="store_true", help="Use full two-sided H_out LDLQ (default when -hess is provided)")
+    p.add_argument("--one-sided-hout", action="store_true", help="Pass -h1 to keep one-sided LDLQ with -hess")
+    p.add_argument("--out-scales", "--out_scales", dest="out_scales", choices=("auto", "yaqa", "always", "never"), default=None, help="exllamav3 --out_scales mode (default: auto)")
+    p.add_argument("-hreg", "--hessians-reg", dest="hessians_reg", type=float, default=None, help="Two-sided output Hessian regularization (default: 0.10)")
+    p.add_argument("--adjoint-alloc", action="store_true", help="Opt-in auto heuristic hout_diag measurement")
+    p.add_argument("--no-auto-hout", action="store_true", help="Disable auto hout_diag measurement")
     p.add_argument("--eptp", action="store_true", help="Enable selective EPTP trellis re-packing after conversion")
     p.add_argument("--eptp-max-tensors", type=int, default=None, help="Max tensors for selective EPTP re-packing (default: 48)")
     p.add_argument("--no-ulp-snap", action="store_true", help="Disable FP16 ULP snapping after gradient polish")

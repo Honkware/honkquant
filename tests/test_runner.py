@@ -280,8 +280,25 @@ def test_recipes_inspect_doctor_and_mocked_quant_job(tmp_path: Path) -> None:
         ),
         topo,
     )
-    assert "--out_scales" in argv_h and argv_h[argv_h.index("--out_scales") + 1] == "yaqa"
-    assert "-h1" in argv_h
+    assert "--out_scales" in argv_h and argv_h[argv_h.index("--out_scales") + 1] == "auto"
+    assert "-hreg" in argv_h and argv_h[argv_h.index("-hreg") + 1] == "0.1"
+    assert "-h1" not in argv_h
+
+    argv_h1 = build_convert_argv(
+        QuantJobConfig(
+            in_dir=in_dir,
+            work_dir=work_dir,
+            out_dir=out_dir,
+            target_bpw=2.80,
+            hessians_dir=tmp_path / "hout",
+            hessians_one_sided=True,
+            out_scales="yaqa",
+            devices="0",
+        ),
+        topo,
+    )
+    assert "--out_scales" in argv_h1 and argv_h1[argv_h1.index("--out_scales") + 1] == "yaqa"
+    assert "-h1" in argv_h1
 
     mock_parser = argparse.ArgumentParser()
     mock_parser.add_argument("-i", "--in_dir")
