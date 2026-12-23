@@ -1718,6 +1718,34 @@ def run_quant_job(
     else:
         topo = inspect_model_topology(cfg.in_dir)
 
+    if topo.is_dflash_draft:
+        from .draft import DraftJobConfig, run_draft_job
+
+        print(
+            f"[pack-llama] auto-routing standalone DFlash draft ({topo.arch}) to draft pipeline",
+            file=sys.stderr,
+        )
+        d_cfg = DraftJobConfig(
+            draft_dir=cfg.in_dir,
+            work_dir=cfg.work_dir,
+            out_dir=cfg.out_dir,
+            target_bpw=cfg.target_bpw,
+            target_dir=None,
+            no_target=bool(cfg.dry_run),
+            cal_data=cfg.cal_data,
+            cal_rows=cfg.cal_rows,
+            cal_cols=cfg.cal_cols,
+            devices=cfg.devices,
+            effort=effort,
+            polish_mode=cfg.polish_mode,
+            run_bench=not cfg.dry_run,
+            shard_size_mb=cfg.shard_size_mb,
+            no_swap=cfg.no_swap,
+            resume=cfg.resume,
+            dry_run=cfg.dry_run,
+        )
+        return run_draft_job(d_cfg, convert_mod=convert_mod)
+
     eff_hb_val = 6.0 if cfg.head_bits is None else float(cfg.head_bits)
     footprint = estimate_model_footprint(
         cfg.in_dir,

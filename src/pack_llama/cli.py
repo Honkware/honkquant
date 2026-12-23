@@ -234,6 +234,45 @@ def _cmd_sc(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_draft(args: argparse.Namespace) -> int:
+    configure_xet_env()
+    from .draft import DraftJobConfig, run_draft_batch, run_draft_job
+
+    try:
+        rates = parse_bits_spec(args.bits)
+    except ValueError as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 2
+
+    cfg = DraftJobConfig(
+        draft_dir=Path(args.model),
+        work_dir=Path(args.work_dir),
+        out_dir=Path(args.out_dir),
+        target_bpw=rates[0],
+        target_dir=Path(args.target) if args.target else None,
+        no_target=bool(args.no_target),
+        cal_data=Path(args.cal_data) if args.cal_data else None,
+        cal_rows=int(args.cal_rows),
+        cal_cols=int(args.cal_cols),
+        devices=str(args.devices),
+        effort=str(args.effort),
+        polish_mode=str(args.polish),
+        run_bench=not bool(args.no_bench),
+        compare_draft=Path(args.compare_draft) if args.compare_draft else None,
+        shard_size_mb=int(args.shard_size),
+        no_swap=bool(args.no_swap),
+        resume=bool(args.resume),
+        dry_run=bool(args.dry_run),
+    )
+    try:
+        summary = run_draft_batch(cfg, rates) if len(rates) > 1 else run_draft_job(cfg)
+    except ValueError as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
 def _cmd_polish(args: argparse.Namespace) -> int:
     mode = str(args.mode)
     bits = float(args.bits)
@@ -418,6 +457,30 @@ def build_parser() -> argparse.ArgumentParser:
     sc_p.add_argument("--exllamav3-dir", default=None, help="Path to exllamav3 repo containing sc_trace.py/sc_measure.py/sc_optimize.py")
     sc_p.add_argument("--remeasure", action="store_true", help="Re-run sc_measure.py even if noise_attrib.json is cached")
     sc_p.set_defaults(fn=_cmd_sc)
+
+    drf = sub.add_parser(
+        "draft",
+        help="Quantize a standalone DFlash-2 drafter with target-coupled cache, 16-bit glue, polish, and tau bench",
+    )
+    drf.add_argument("-i", "--model", "--in-dir", dest="model", required=True, help="BF16/FP16 DFlash draft model directory")
+    drf.add_argument("-w", "--work-dir", dest="work_dir", required=True, help="Scratch and reusable draft_cache directory")
+    drf.add_argument("-o", "--out-dir", dest="out_dir", required=True, help="Output EXL3 draft checkpoint directory")
+    drf.add_argument("--target", dest="target", default=None, help="Target BF16 or EXL3 model directory for aux hidden states and tau bench")
+    drf.add_argument("--no-target", action="store_true", help="Allow uncalibrated draft quantization without --target (lower low-bit tau)")
+    drf.add_argument("-b", "--bits", dest="bits", type=str, default="6.0", help="Target draft bitrate or batch list (default: 6.0; e.g. 3.0,4.0,6.0,8.0)")
+    drf.add_argument("-cd", "--cal-data", dest="cal_data", default=None, help="Optional calibration safetensors file")
+    drf.add_argument("-cr", "--cal-rows", dest="cal_rows", type=int, default=32, help="Calibration row count (default: 32)")
+    drf.add_argument("-cc", "--cal-cols", dest="cal_cols", type=int, default=1024, help="Calibration sequence width (default: 1024)")
+    drf.add_argument("-ss", "--shard-size", dest="shard_size", type=int, default=8192, help="Output shard size in MB (default: 8192)")
+    drf.add_argument("-d", "--devices", dest="devices", default="0", help="CUDA device index list (default: 0)")
+    drf.add_argument("--effort", choices=EFFORT_CHOICES, default="max", help="Quality/memory preset (default: max)")
+    drf.add_argument("--polish", choices=("off", "ridge"), default="ridge", help="Draft polish mode (default: ridge)")
+    drf.add_argument("--no-bench", action="store_true", help="Skip the built-in 8-prompt tau/tok/s benchmark")
+    drf.add_argument("--compare-draft", default=None, help="Optional baseline EXL3 drafter to compare tau/tok/s against")
+    drf.add_argument("--no-swap", action="store_true", help="Keep Hessians on GPU instead of swapping to CPU RAM")
+    drf.add_argument("-r", "--resume", dest="resume", action="store_true", help="Resume an interrupted draft conversion job")
+    drf.add_argument("--dry-run", action="store_true", help="Print draft preflight plan and exit without touching the GPU")
+    drf.set_defaults(fn=_cmd_draft)
 
     pol = sub.add_parser("polish", help="Polish an existing stock EXL3 checkpoint against its BF16 teacher")
     pol.add_argument("-o", "--out-dir", dest="out_dir", required=True, help="Quantized EXL3 checkpoint directory")
