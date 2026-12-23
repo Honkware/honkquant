@@ -4,16 +4,31 @@ from __future__ import annotations
 
 import math
 import re
+from collections import defaultdict
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
 from safetensors import safe_open
 
+from .contract import read_safetensors_header
 from .specs import LayerGeometry, ModelTopology
 from .traits import inspect_topology
 
 _LAYER_IDX_RE = re.compile(r"(?:^|\.)(?:layers|blocks|h|blk)\.(\d+)\.")
+_EXPERT_IDX_RE = re.compile(r"(?:^|\.)experts\.(\d+)\.")
+_ROUTED_EXPERT_ROLES: frozenset[str] = frozenset({"expert_gate", "expert_up", "expert_down"})
+_METADATA_KEY_SUFFIXES: tuple[str, ...] = (
+    ".weight_scale",
+    ".qscale_weight",
+    ".weight_scale_inv",
+    ".scale_inv",
+    ".input_scale",
+    ".activation_scale",
+    ".qzeros",
+    ".g_idx",
+)
 _FORCE_BF16_ROLES: frozenset[str] = frozenset(
     {
         "norm",
@@ -324,27 +339,174 @@ def compute_tensor_geometry(
     )
 
 
+def _is_metadata_tensor(key: str, dtype: str) -> bool:
+    """Return True for uint8/packed/scale metadata keys that should be skipped from numerical geometry."""
+    low = key.lower()
+    dt = dtype.upper()
+    if low.endswith(_METADATA_KEY_SUFFIXES):
+        return True
+    if dt in ("U8", "UINT8"):
+        return True
+    return dt in ("F8_E4M3", "F8_E5M2") and (
+        "scale" in low or "meta" in low or "packed" in low or "qscale" in low
+    )
+
+
+def _is_routed_expert_key(key: str, role: str) -> bool:
+    """Return True if key belongs to a per-expert routed MoE tensor."""
+    return role in _ROUTED_EXPERT_ROLES or _EXPERT_IDX_RE.search(key) is not None
+
+
+def _select_stratified_expert_keys(
+    expert_entries: list[tuple[Path, str, str, int]],
+    *,
+    experts_per_layer: int = 4,
+    max_sampled_expert_tensors: int = 256,
+) -> set[str]:
+    """Deterministically pick up to experts_per_layer routed experts per MoE layer, capped globally."""
+    if not expert_entries or experts_per_layer <= 0 or max_sampled_expert_tensors <= 0:
+        return set()
+
+    by_layer_expert: dict[int, dict[int, list[str]]] = defaultdict(lambda: defaultdict(list))
+    fallback_idx = 0
+    for _shard, key, _role, layer_idx in expert_entries:
+        m = _EXPERT_IDX_RE.search(key)
+        if m is not None:
+            eid = int(m.group(1))
+        else:
+            eid = fallback_idx
+            fallback_idx += 1
+        by_layer_expert[layer_idx][eid].append(key)
+
+    chosen_per_layer: dict[int, list[list[str]]] = {}
+    for layer_idx in sorted(by_layer_expert):
+        eids = sorted(by_layer_expert[layer_idx])
+        k = min(experts_per_layer, len(eids))
+        if k == len(eids):
+            picked_eids = eids
+        elif k == 1:
+            picked_eids = [eids[0]]
+        else:
+            picked_eids = [eids[round(i * (len(eids) - 1) / (k - 1))] for i in range(k)]
+        chosen_per_layer[layer_idx] = [by_layer_expert[layer_idx][eid] for eid in picked_eids]
+
+    selected: set[str] = set()
+    max_rounds = max((len(v) for v in chosen_per_layer.values()), default=0)
+    for r in range(max_rounds):
+        for layer_idx in sorted(chosen_per_layer):
+            groups = chosen_per_layer[layer_idx]
+            if r >= len(groups):
+                continue
+            for key in groups[r]:
+                if len(selected) >= max_sampled_expert_tensors:
+                    return selected
+                selected.add(key)
+    return selected
+
+
 def inspect_checkpoint(
     model_dir: Path | str,
     sample_limit: int | None = None,
+    *,
+    full_scan: bool = False,
+    max_keys_full_scan: int = 2000,
+    experts_per_layer: int = 4,
+    max_sampled_expert_tensors: int = 256,
+    summary_out: dict[str, int] | None = None,
 ) -> tuple[ModelTopology, list[LayerGeometry]]:
-    """Inspect safetensors checkpoint on CPU (0 GPU VRAM) and return (topology, geometries)."""
+    """Inspect safetensors checkpoint on CPU (0 GPU VRAM) and return (topology, geometries).
+
+    Scans safetensors JSON headers first without mapping tensor payloads. Checkpoints with at most
+    `max_keys_full_scan` keys (or when `sample_limit` / `full_scan=True` is requested) preserve
+    exact full scanning; massive MoE checkpoints (> `max_keys_full_scan` keys) skip packed/scale
+    metadata tensors and run full numerical geometry on all non-routed-expert backbone tensors plus
+    a deterministic stratified sample of routed experts.
+    """
     path = Path(model_dir)
     topo = inspect_topology(path)
     geometries: list[LayerGeometry] = []
 
     shards = sorted(path.glob("*.safetensors"))
-    count = 0
+    # Phase 1: header-only scan (0 tensor bytes loaded).
+    shard_headers: list[tuple[Path, list[tuple[str, str, tuple[int, ...]]]]] = []
+    total_tensors = 0
     for shard in shards:
-        if sample_limit is not None and count >= sample_limit:
-            break
+        hdr, _ = read_safetensors_header(shard)
+        entries: list[tuple[str, str, tuple[int, ...]]] = []
+        for key, meta in hdr.items():
+            if key == "__metadata__" or not isinstance(meta, dict):
+                continue
+            dtype = str(meta.get("dtype", ""))
+            raw_shape: Any = meta.get("shape", ())
+            shape = tuple(int(d) for d in raw_shape) if isinstance(raw_shape, (list, tuple)) else ()
+            entries.append((key, dtype, shape))
+        shard_headers.append((shard, entries))
+        total_tensors += len(entries)
+
+    use_stratified = (
+        sample_limit is None and not full_scan and total_tensors > max_keys_full_scan
+    )
+
+    if not use_stratified:
+        count = 0
+        sampled_experts = 0
+        for shard in shards:
+            if sample_limit is not None and count >= sample_limit:
+                break
+            with safe_open(str(shard), framework="pt", device="cpu") as f:
+                for key in f.keys():  # noqa: SIM118
+                    if sample_limit is not None and count >= sample_limit:
+                        break
+                    role, layer_idx = classify_tensor_role(key)
+                    if _is_routed_expert_key(key, role):
+                        sampled_experts += 1
+                    tensor = f.get_tensor(key)
+                    geometries.append(compute_tensor_geometry(key, tensor, role, layer_idx))
+                    count += 1
+        if summary_out is not None:
+            summary_out["total_tensors"] = total_tensors
+            summary_out["sampled_expert_tensors"] = sampled_experts
+            summary_out["skipped_metadata_tensors"] = 0
+        return topo, geometries
+
+    skipped_metadata = 0
+    backbone_keys: set[str] = set()
+    expert_entries: list[tuple[Path, str, str, int]] = []
+    role_cache: dict[str, tuple[str, int]] = {}
+
+    for shard, entries in shard_headers:
+        for key, dtype, _shape in entries:
+            if _is_metadata_tensor(key, dtype):
+                skipped_metadata += 1
+                continue
+            role, layer_idx = classify_tensor_role(key)
+            role_cache[key] = (role, layer_idx)
+            if _is_routed_expert_key(key, role):
+                expert_entries.append((shard, key, role, layer_idx))
+            else:
+                backbone_keys.add(key)
+
+    sampled_expert_keys = _select_stratified_expert_keys(
+        expert_entries,
+        experts_per_layer=experts_per_layer,
+        max_sampled_expert_tensors=max_sampled_expert_tensors,
+    )
+    selected_keys = backbone_keys | sampled_expert_keys
+
+    for shard, entries in shard_headers:
+        shard_selected = [key for key, _dtype, _shape in entries if key in selected_keys]
+        if not shard_selected:
+            continue
         with safe_open(str(shard), framework="pt", device="cpu") as f:
-            for key in f.keys():  # noqa: SIM118
-                if sample_limit is not None and count >= sample_limit:
-                    break
-                role, layer_idx = classify_tensor_role(key)
+            for key in shard_selected:
+                role, layer_idx = role_cache[key]
                 tensor = f.get_tensor(key)
                 geometries.append(compute_tensor_geometry(key, tensor, role, layer_idx))
-                count += 1
+
+    if summary_out is not None:
+        summary_out["total_tensors"] = total_tensors
+        summary_out["sampled_expert_tensors"] = len(sampled_expert_keys)
+        summary_out["skipped_metadata_tensors"] = skipped_metadata
 
     return topo, geometries
+
