@@ -4394,7 +4394,7 @@ def measure_shaped_noise_sensitivities(
                                 )
                                 direct_head_kls.append(kl_direct)
                             else:
-                                p_eval_rows = [{"attn_mode": "flash_attn"} for _ in eval_seqs]
+                                p_eval_rows = [{} for _ in eval_seqs]
                                 out_b = _run_rows(
                                     mod,
                                     inst,
