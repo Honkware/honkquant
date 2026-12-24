@@ -352,26 +352,26 @@ def collect_yaqa_1pass(
             out = model(input_ids=ids, use_cache=False)
             logits = out.logits
             gen = torch.Generator(device=logits.device).manual_seed(seed + r)
-            bsz, seqlen, vocab = logits.shape
+            vocab = int(logits.shape[-1])
+            logits_flat = logits.detach().reshape(-1, vocab)
+            n_toks = int(logits_flat.shape[0])
             for k in range(samples):
                 cur_step[0] = r
                 cur_step[1] = k
                 seen_bwd.clear()
                 # Chunk FP32 softmax + multinomial + grad over token slices to avoid a
                 # multi-GB [seqlen, vocab] FP32 allocation on the final GPU.
-                grad = torch.empty_like(logits)
-                logits_det = logits.detach()
-                for t0_idx in range(0, seqlen, chunk_t):
-                    t1_idx = min(seqlen, t0_idx + chunk_t)
-                    probs_c = torch.softmax(logits_det[:, t0_idx:t1_idx, :].float() / temperature, dim=-1)
-                    probs_flat = probs_c.reshape(-1, vocab)
-                    toks = torch.multinomial(probs_flat, 1, generator=gen).reshape(bsz, t1_idx - t0_idx, 1)
+                grad_flat = torch.empty_like(logits_flat)
+                for t0_idx in range(0, n_toks, chunk_t):
+                    t1_idx = min(n_toks, t0_idx + chunk_t)
+                    probs_c = torch.softmax(logits_flat[t0_idx:t1_idx].float() / temperature, dim=-1)
+                    toks = torch.multinomial(probs_c, 1, generator=gen)
                     probs_c.scatter_add_(-1, toks, torch.full_like(toks, -1.0, dtype=probs_c.dtype))
-                    grad[:, t0_idx:t1_idx, :] = probs_c.to(logits.dtype)
-                    del probs_c, probs_flat, toks
-                logits.backward(grad, retain_graph=(k < samples - 1))
-                del grad
-            del out, logits
+                    grad_flat[t0_idx:t1_idx] = probs_c.to(logits.dtype)
+                    del probs_c, toks
+                logits.backward(grad_flat.reshape(logits.shape), retain_graph=(k < samples - 1))
+                del grad_flat
+            del out, logits, logits_flat
 
             if (r + 1) % flush_rows == 0 or (r + 1) == len(cal_rows):
                 dt = time.time() - t0
