@@ -1726,12 +1726,17 @@ def _capture_target_states_live(
     from transformers import AutoModelForCausalLM
 
     dev = torch.device(device if torch.cuda.is_available() else "cpu")
-    model = AutoModelForCausalLM.from_pretrained(
-        str(target_dir),
-        torch_dtype=torch.bfloat16,
-        trust_remote_code=True,
-        device_map="auto" if dev.type == "cuda" else None,
-    )
+    load_kw: dict[str, Any] = {
+        "dtype": torch.bfloat16,
+        "trust_remote_code": True,
+        "device_map": "auto" if dev.type == "cuda" else None,
+    }
+    try:
+        model = AutoModelForCausalLM.from_pretrained(str(target_dir), **load_kw)
+    except ValueError:
+        from transformers import AutoModelForImageTextToText
+
+        model = AutoModelForImageTextToText.from_pretrained(str(target_dir), **load_kw)
     model.eval()
     taps_all: list[torch.Tensor] = []
     probs_all: list[torch.Tensor] = []
