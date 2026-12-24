@@ -145,19 +145,38 @@ if _HAS_TRITON:
 class _PackedSymHandle:
     """Deferred packed upper-triangular Hessian holder for GPU-direct unpacking."""
 
-    def __init__(self, packed_1d: torch.Tensor, n: int, key: str = "") -> None:
+    def __init__(
+        self,
+        packed_1d: torch.Tensor,
+        n: int,
+        key: str = "",
+        diag_1d: torch.Tensor | None = None,
+    ) -> None:
         self.packed_1d = packed_1d
         self.n = int(n)
         self.key = key
         self.shape = (self.n, self.n)
         self.dtype = torch.float32
         self._dense_cache: torch.Tensor | None = None
+        self._diag_cache: torch.Tensor | None = diag_1d
 
     def dim(self) -> int:
         return 2
 
     def numel(self) -> int:
         return self.n * self.n
+
+    def diag(self) -> torch.Tensor:
+        """Return 1D diagonal of the symmetric matrix without dense unpacking."""
+        if self._diag_cache is not None:
+            return self._diag_cache
+        if self.packed_1d.dim() == 2:
+            self._diag_cache = torch.diagonal(self.packed_1d).to(torch.float32).contiguous()
+            return self._diag_cache
+        idx = torch.arange(self.n, device=self.packed_1d.device, dtype=torch.long)
+        offsets = idx * self.n - (idx * (idx - 1)) // 2
+        self._diag_cache = self.packed_1d.index_select(0, offsets).to(torch.float32).contiguous()
+        return self._diag_cache
 
     def to(self, device: Any = None, dtype: Any = None) -> torch.Tensor:
         target_dev = torch.device(device) if device is not None else torch.device("cpu")
@@ -607,8 +626,11 @@ def install_fast_2sided_hooks(
                         hin = orig_unpack_sym(t_in, linear.in_features) if orig_unpack_sym else t_in
                     if "hout" in keys and two_sided:
                         t_out = f.get_tensor("hout")
+                        t_diag = f.get_tensor("hout_diag") if "hout_diag" in keys else None
                         if t_out.dim() == 1 and linear.out_features >= 2048:
-                            hout = _PackedSymHandle(t_out, linear.out_features, key=linear.key)
+                            hout = _PackedSymHandle(
+                                t_out, linear.out_features, key=linear.key, diag_1d=t_diag
+                            )
                         else:
                             hout = orig_unpack_sym(t_out, linear.out_features) if orig_unpack_sym else t_out
                 assert hin is None or hin.shape == (linear.in_features, linear.in_features), f"{linear.key}: hin shape"

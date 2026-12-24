@@ -233,3 +233,97 @@ def test_install_and_remove_fast_2sided_hooks_restores_originals() -> None:
     assert qmod.original_H is orig_orig_h
     assert qmod.refit_scales is orig_refit
     assert cmod.get_H_data is orig_get_h
+
+
+def test_packed_sym_handle_diag_matches_dense() -> None:
+    torch.manual_seed(11)
+    n = 192
+    A = torch.randn((n, n), dtype=torch.float32)
+    S = A @ A.T + torch.eye(n)
+    mask = torch.ones((n, n), dtype=torch.bool).triu_()
+    packed = S[mask].contiguous()
+
+    h_computed = _PackedSymHandle(packed, n, key="layers.0.mlp.down_proj")
+    assert torch.allclose(h_computed.diag(), torch.diagonal(S), atol=1e-6)
+
+    pre_diag = torch.diagonal(S).clone()
+    h_pre = _PackedSymHandle(packed, n, key="layers.0.mlp.down_proj", diag_1d=pre_diag)
+    assert h_pre.diag() is pre_diag
+
+
+def test_encode_hooks_stack_kron_refit_and_sign_search_with_packed_2sided_hout() -> None:
+    from pack_llama import encode as enc_mod
+    from pack_llama.config import BUILT_IN_DEFAULTS, EFFORT_PRESETS
+
+    assert BUILT_IN_DEFAULTS["kron_refit"] is True
+    assert BUILT_IN_DEFAULTS["salience_suh"] is False
+    assert EFFORT_PRESETS["max"]["enable_sign_search"] is True
+    assert EFFORT_PRESETS["max"]["sign_search_trials"] == 8
+    assert EFFORT_PRESETS["max"]["kron_refit_rounds"] == 3
+
+    torch.manual_seed(13)
+    k_dim, n_dim = 128, 128
+    W = torch.randn((k_dim, n_dim), dtype=torch.float32) * 0.1
+    Q = W + torch.randn_like(W) * 0.01
+    A = torch.randn((k_dim, k_dim), dtype=torch.float32) * 0.1
+    H_in = A @ A.T + torch.eye(k_dim)
+    B = torch.randn((n_dim, n_dim), dtype=torch.float32) * 0.1
+    H_out_dense = B @ B.T + torch.eye(n_dim)
+    packed_hout = H_out_dense[torch.ones((n_dim, n_dim), dtype=torch.bool).triu_()].contiguous()
+    hout_handle = _PackedSymHandle(packed_hout, n_dim, key="layers.0.self_attn.q_proj")
+
+    su_init = torch.ones((k_dim,), dtype=torch.float32)
+    sv_init = torch.ones((n_dim,), dtype=torch.float32)
+
+    def orig_regularize(weight, su, sv, quant_args, verbose, H_diag, pb=None, *a, **kw):
+        return True, weight, 1.0, su.clone(), sv.clone()
+
+    def orig_refit(weight, weight_q, H, su, sv, *a, **kw):
+        return weight_q, su, sv, 1.0, 1.0
+
+    def orig_refit_batch(w_l, q_l, h_l, su_l, sv_l, *a, **kw):
+        return su_l, sv_l, [1.0] * len(w_l)
+
+    qmod = SimpleNamespace(
+        had_k=128,
+        had_n=128,
+        regularize=orig_regularize,
+        refit_scales=orig_refit,
+        refit_scales_batch=orig_refit_batch,
+    )
+    f_handle = install_fast_2sided_hooks(qmod)
+    enc_cfg = enc_mod.Exl3HookConfig(
+        enable_eh14=False,
+        enable_kron_refit=True,
+        enable_sign_search=True,
+        sign_search_trials=4,
+        refit_rounds=2,
+    )
+    enc_mod.install_exl3_hooks(enc_cfg, target_module=qmod)
+    try:
+        qa = {"H_out": hout_handle, "seed": 0, "scaled_hessian": True}
+        _aos, _w, _gs, su_out, sv_out = qmod.regularize(
+            W, su_init, sv_init, qa, False, torch.diagonal(H_in), None
+        )
+        # Single refit path with _PackedSymHandle
+        res_single = qmod.refit_scales(W, Q, H_in, su_out, sv_out, 2)
+        assert res_single is not None
+
+        # Batched refit path with _PackedSymHandle (2 identical-shape tensors)
+        _aos2, _w2, _gs2, su_b1, sv_b1 = qmod.regularize(
+            W, su_init, sv_init, qa, False, torch.diagonal(H_in), None
+        )
+        _aos3, _w3, _gs3, su_b2, sv_b2 = qmod.regularize(
+            W, su_init, sv_init, qa, False, torch.diagonal(H_in), None
+        )
+        qmod.refit_scales_batch([W, W], [Q, Q], [H_in], [su_b1, su_b2], [sv_b1, sv_b2], True, 2)
+
+        calls = enc_mod._ACTIVE_HOOKS[id(qmod)]["calls"]
+        assert calls.get("sign_search", 0) == 3
+        assert calls.get("regularize_eh14", 0) == 0
+        assert calls.get("kron_refit", 0) >= 1
+        assert calls.get("kron_refit_batch", 0) >= 2
+    finally:
+        enc_mod.remove_exl3_hooks(target_module=qmod)
+        remove_fast_2sided_hooks(f_handle)
+

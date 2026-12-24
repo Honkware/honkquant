@@ -174,7 +174,7 @@ def collect_yaqa_1pass(
         temperature=temperature,
         seed=seed,
         tf32=tf32,
-        pattern=None,
+        pattern=".*",
         key_prefix=None,
         dry_run=False,
         log_interval=16,

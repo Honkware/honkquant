@@ -1236,6 +1236,23 @@ def _enforce_gate_up_lockstep(bpw_map: dict[str, float]) -> dict[str, float]:
     return out
 
 
+def _coerce_hout_tensor(ho: Any) -> torch.Tensor | None:
+    """Coerce packed 2-sided Hessian handles or oversized 2D H_out into a torch.Tensor for kron_refit."""
+    if ho is None:
+        return None
+    if not isinstance(ho, torch.Tensor):
+        diag_fn = getattr(ho, "diag", None)
+        if callable(diag_fn):
+            ho = diag_fn()
+        else:
+            return None
+    if not isinstance(ho, torch.Tensor):
+        return None
+    if ho.ndim == 2 and ho.shape[0] > 4096:
+        return torch.diagonal(ho).detach().to(torch.float32).contiguous()
+    return ho
+
+
 def _record_su_meta(
     su_t: torch.Tensor,
     quant_args: dict[str, Any],
@@ -1244,8 +1261,10 @@ def _record_su_meta(
     n_dim: int,
 ) -> None:
     """Stash per-tensor H_out / out_hessian_diag / x_max_abs keyed by su data_ptr for batched refit."""
-    h_out = quant_args.get("H_out")
-    ho_diag = quant_args.get("out_hessian_diag")
+    h_out = _coerce_hout_tensor(quant_args.get("H_out"))
+    ho_diag = _coerce_hout_tensor(quant_args.get("out_hessian_diag"))
+    if h_out is None and ho_diag is None:
+        h_out = _coerce_hout_tensor(getattr(_TLS, "H_out", None))
     x_max = quant_args.get("x_max_abs")
     if h_out is None and ho_diag is None:
         return
@@ -1273,7 +1292,7 @@ def _pop_su_meta(su_t: torch.Tensor, k_dim: int, n_dim: int) -> tuple[Any, Any]:
     if rec_k != int(k_dim) or rec_n != int(n_dim):
         return None, None
     ho = h_out if h_out is not None else ho_diag
-    return ho, x_max
+    return _coerce_hout_tensor(ho), x_max
 
 
 def _try_kron_refit_single(
@@ -1282,15 +1301,17 @@ def _try_kron_refit_single(
     h_t: torch.Tensor,
     su_t: torch.Tensor,
     sv_t: torch.Tensor,
-    ho: torch.Tensor,
+    ho: Any,
     x_max: Any,
     *,
     rounds: int,
     active_cfg: Exl3HookConfig,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, float] | None:
     """Try multiplicative Kronecker FP16 scale refit on one tensor; return None on skip/no-gain."""
-    if ho.shape[0] != w_t.shape[1] or w_t.numel() * 4 > 1_500_000_000:
+    ho_t = _coerce_hout_tensor(ho)
+    if ho_t is None or ho_t.shape[0] != w_t.shape[1] or w_t.numel() * 4 > 1_500_000_000:
         return None
+    ho = ho_t
     k_dim, n_dim = w_t.shape
     work_dt = torch.float32 if (q_t.device.type == "cuda" and max(k_dim, n_dim) > 512) else torch.float64
     su_max_abs: torch.Tensor | None = None
@@ -1401,29 +1422,23 @@ def install_exl3_hooks(
 
                 # Real stock exllamav3 v1.7.5 positional signature:
                 # regularize(weight, su, sv, quant_args, verbose, H_diag, pb, skip_g_scale=False, q_fallback=False)
-                if (
-                    active_cfg.enable_eh14
-                    and len(args) >= 6
+                is_pos_exl3 = (
+                    len(args) >= 6
                     and isinstance(args[0], torch.Tensor)
                     and isinstance(args[3], dict)
                     and isinstance(args[5], torch.Tensor)
-                    and hasattr(mod, "block_rms")
-                    and hasattr(mod, "blockwise_preapply_had_r_")
-                    and hasattr(mod, "blockwise_preapply_had_l_")
-                ):
+                )
+                if is_pos_exl3:
                     weight = args[0]
                     su_in = args[1]
                     sv_in = args[2]
                     quant_args = args[3]
-                    verbose = bool(args[4])
-                    H_diag = args[5]
-                    pb = args[6] if len(args) >= 7 else kwargs.get("pb")
-                    skip_g_scale = bool(args[7]) if len(args) >= 8 else bool(kwargs.get("skip_g_scale", False))
-                    q_fallback = bool(args[8]) if len(args) >= 9 else bool(kwargs.get("q_fallback", False))
-
-                    _TLS.out_hessian_diag = quant_args.get("out_hessian_diag")
-                    _TLS.H_out = quant_args.get("H_out")
-                    _TLS.x_max_abs = quant_args.get("x_max_abs")
+                    if quant_args.get("out_hessian_diag") is not None:
+                        _TLS.out_hessian_diag = quant_args.get("out_hessian_diag")
+                    if quant_args.get("H_out") is not None:
+                        _TLS.H_out = quant_args.get("H_out")
+                    if quant_args.get("x_max_abs") is not None:
+                        _TLS.x_max_abs = quant_args.get("x_max_abs")
 
                     had_k = int(getattr(mod, "had_k", 128))
                     had_n = int(getattr(mod, "had_n", 128))
@@ -1454,6 +1469,25 @@ def install_exl3_hooks(
                         # Propagate sign-searched su_in/sv_in even if falling through to orig_regularize.
                         args = (args[0], su_in, sv_in, *args[3:])
                         entry["calls"]["sign_search"] = entry["calls"].get("sign_search", 0) + 1
+
+                if (
+                    active_cfg.enable_eh14
+                    and is_pos_exl3
+                    and hasattr(mod, "block_rms")
+                    and hasattr(mod, "blockwise_preapply_had_r_")
+                    and hasattr(mod, "blockwise_preapply_had_l_")
+                ):
+                    weight = args[0]
+                    su_in = args[1]
+                    sv_in = args[2]
+                    quant_args = args[3]
+                    verbose = bool(args[4])
+                    H_diag = args[5]
+                    pb = args[6] if len(args) >= 7 else kwargs.get("pb")
+                    skip_g_scale = bool(args[7]) if len(args) >= 8 else bool(kwargs.get("skip_g_scale", False))
+                    q_fallback = bool(args[8]) if len(args) >= 9 else bool(kwargs.get("q_fallback", False))
+                    had_k = int(getattr(mod, "had_k", 128))
+                    had_n = int(getattr(mod, "had_n", 128))
 
                     if not q_fallback and H_diag.numel() == weight.shape[0]:
                         hc_cache: dict[tuple[Any, ...], float] = entry.setdefault("h_cond_cache", {})
