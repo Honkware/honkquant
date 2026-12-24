@@ -320,6 +320,8 @@ def collect_yaqa_1pass(
                 n_tok += int(sub.shape[0])
                 syrk_upper_cublas_add_(sub, mat)
                 del sub
+            # Ensure all async H2D copies from pinned host buffers complete before freeing bufs
+            torch.cuda.current_stream(dev).synchronize()
             bufs.clear()
             packed_delta = pack_sym_gpu(mat).cpu()
             diag_delta = mat.diagonal().contiguous().cpu()
