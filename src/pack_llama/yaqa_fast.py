@@ -211,6 +211,13 @@ def collect_yaqa_1pass(
                 gc_active = False
         except Exception:
             gc_active = False
+    if gc_active:
+        # HuggingFace GradientCheckpointingLayer only checkpoints when module.training is True.
+        # Keep any Dropout submodules in eval() so forward/backward remains 100% deterministic.
+        model.train()
+        for sub_m in model.modules():
+            if isinstance(sub_m, torch.nn.Dropout):
+                sub_m.eval()
     targets, first, _last, _head = yh.find_targets(ns, model)
     targets = {k: v for k, v in targets.items() if v[0] != "lm_head"}
     if not targets:
