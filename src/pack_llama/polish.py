@@ -1044,6 +1044,73 @@ def _collect_pre_head_hidden(
     return hiddens
 
 
+def _teacher_cache_fingerprint(
+    ref_dir: Any,
+    train_batches: list[torch.Tensor],
+    val_batches: list[torch.Tensor],
+) -> str:
+    """Deterministic fingerprint for cached Stage-5 teacher pre-head hidden states."""
+    import hashlib
+
+    h = hashlib.sha256()
+    h.update(str(Path(ref_dir).resolve()).encode("utf-8"))
+    h.update(f"|tr={len(train_batches)}|va={len(val_batches)}|".encode())
+    for group_name, batches in (("tr", train_batches), ("va", val_batches)):
+        h.update(group_name.encode())
+        for b in batches:
+            t = b.detach().cpu().contiguous()
+            h.update(f"{tuple(t.shape)}:{t.dtype}:".encode())
+            h.update(t.numpy().tobytes())
+    return h.hexdigest()[:16]
+
+
+def _load_teacher_cache(
+    cache_file: Path,
+    n_train: int,
+    n_val: int,
+) -> tuple[torch.Tensor, list[torch.Tensor], list[torch.Tensor]] | None:
+    """Load cached `(lm_head_w, teacher_train, teacher_val)` from a safetensors file if valid."""
+    if not cache_file.is_file():
+        return None
+    from safetensors.torch import load_file
+
+    data = load_file(str(cache_file), device="cpu")
+    if "lm_head" not in data:
+        return None
+    tr = [data[f"tr_{i}"] for i in range(n_train) if f"tr_{i}" in data]
+    va = [data[f"va_{i}"] for i in range(n_val) if f"va_{i}" in data]
+    if len(tr) != n_train or len(va) != n_val:
+        return None
+    return data["lm_head"], tr, va
+
+
+def _save_teacher_cache(
+    cache_file: Path,
+    lm_head_w: torch.Tensor,
+    teacher_train: list[torch.Tensor],
+    teacher_val: list[torch.Tensor],
+) -> None:
+    """Atomically save `(lm_head_w, teacher_train, teacher_val)` to disk."""
+    import os
+
+    from safetensors.torch import save_file
+
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    tensors: dict[str, torch.Tensor] = {"lm_head": lm_head_w.detach().to(torch.float16).cpu().contiguous()}
+    for i, h in enumerate(teacher_train):
+        tensors[f"tr_{i}"] = h.detach().to(torch.float16).cpu().contiguous()
+    for i, h in enumerate(teacher_val):
+        tensors[f"va_{i}"] = h.detach().to(torch.float16).cpu().contiguous()
+    tmp = cache_file.with_name(f"{cache_file.name}.tmp.{os.getpid()}")
+    try:
+        save_file(tensors, str(tmp))
+        os.replace(tmp, cache_file)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+
+
 def run_exl3_polish(
     out_dir: Any,
     ref_dir: Any,
@@ -1060,14 +1127,17 @@ def run_exl3_polish(
     force: bool = False,
     alpha: float = 0.1,
     chunk_size: int = 2048,
+    teacher_cache_dir: Any = None,
 ) -> dict[str, Any]:
     """Live Stage 5 end-to-end KL polish for an exported stock EXL3 directory (svh + optional FP16 RMSNorms).
 
-    Streams BF16 reference once to cache pre-lm_head hidden states, then optimizes FP16 svh
-    (and optionally RMSNorm gamma) against ChunkedSkewedFKL with DiagonalFisherTrustRegion
-    and strict held-out Mean/Med/p99 rollback.
+    Streams BF16 reference once to cache pre-lm_head hidden states (optionally persisted on disk via
+    `teacher_cache_dir` or `PACK_LLAMA_TEACHER_CACHE` for zero-BF16-VRAM reuse across bitrates),
+    then optimizes FP16 svh (and optionally RMSNorm gamma) against ChunkedSkewedFKL with
+    DiagonalFisherTrustRegion and strict held-out Mean/Med/p99 rollback.
     """
     import gc
+    import os
 
     if mode == "off" or not should_run_polish(bits, force=force):
         return {
@@ -1088,25 +1158,41 @@ def run_exl3_polish(
 
     shard_map = load_shard_map(out_dir)
 
-    # Pass 1: cache teacher pre-lm_head hidden states and lm_head weight, then free BF16 model.
-    ref_cfg = Config.from_directory(str(ref_dir))
-    ref_model = Model.from_config(ref_cfg)
-    ref_model.load(progressbar=False)
-    lm_head_w: torch.Tensor | None = None
-    for mod in ref_model.modules:
-        if getattr(mod, "key", "") == "lm_head" and hasattr(mod, "inner"):
-            w = getattr(mod.inner, "weight", None)
-            if w is not None:
-                lm_head_w = w.detach().to(torch.float16).cpu()
-                break
-    with torch.no_grad():
-        teacher_train = [h.detach().to(torch.float16).cpu() for h in _collect_pre_head_hidden(ref_model, train_batches)]
-        teacher_val = [h.detach().to(torch.float16).cpu() for h in _collect_pre_head_hidden(ref_model, val_batches)]
-    ref_model.unload()
-    del ref_model, ref_cfg
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    # Pass 1: load cached teacher pre-lm_head hidden states + lm_head weight, or compute once from BF16.
+    t_cache_root = teacher_cache_dir or os.environ.get("PACK_LLAMA_TEACHER_CACHE")
+    cache_file: Path | None = None
+    cached: tuple[torch.Tensor, list[torch.Tensor], list[torch.Tensor]] | None = None
+    if t_cache_root:
+        fp = _teacher_cache_fingerprint(ref_dir, train_batches, val_batches)
+        cache_file = Path(t_cache_root) / f"teacher_fkl.{fp}.safetensors"
+        cached = _load_teacher_cache(cache_file, len(train_batches), len(val_batches))
+
+    if cached is not None:
+        lm_head_w, teacher_train, teacher_val = cached
+    else:
+        ref_cfg = Config.from_directory(str(ref_dir))
+        ref_model = Model.from_config(ref_cfg)
+        ref_model.load(progressbar=False)
+        lm_head_w = None
+        for mod in ref_model.modules:
+            mkey = str(getattr(mod, "key", ""))
+            if (mkey == "lm_head" or mkey.endswith(".lm_head")) and hasattr(mod, "inner"):
+                w = getattr(mod.inner, "weight", None)
+                if w is not None:
+                    lm_head_w = w.detach().to(torch.float16).cpu()
+                    break
+        with torch.no_grad():
+            teacher_train = [
+                h.detach().to(torch.float16).cpu() for h in _collect_pre_head_hidden(ref_model, train_batches)
+            ]
+            teacher_val = [h.detach().to(torch.float16).cpu() for h in _collect_pre_head_hidden(ref_model, val_batches)]
+        ref_model.unload()
+        del ref_model, ref_cfg
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        if lm_head_w is not None and cache_file is not None:
+            _save_teacher_cache(cache_file, lm_head_w, teacher_train, teacher_val)
 
     if lm_head_w is None:
         return {
