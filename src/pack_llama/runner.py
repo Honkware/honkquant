@@ -9,6 +9,7 @@ import math
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -1241,6 +1242,84 @@ def build_convert_argv(cfg: QuantJobConfig, topo: ModelTopology) -> list[str]:
     if topo.is_moe and cfg.moe_affinity_eps > 0.0:
         argv.extend(["-mae", f"{cfg.moe_affinity_eps:g}", "-mar", str(cfg.moe_affinity_rows)])
     return argv
+
+
+def _detect_existing_convert_ckpt(work_dir: Path) -> bool:
+    """Return True if work_dir holds a resumable exllamav3 convert.py checkpoint."""
+    args_path = work_dir / "args.json"
+    if not args_path.is_file():
+        return False
+    for sub in ("ckpt", "ckpt_new", "ckpt_old"):
+        job_path = work_dir / sub / "job.json"
+        if not job_path.is_file():
+            continue
+        try:
+            data = json.loads(job_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and int(data.get("next_module_idx", 0)) > 0:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _build_resume_convert_argv(cfg: QuantJobConfig) -> list[str]:
+    """Build minimal convert.py -r argv so exllamav3 loads frozen args.json without override errors."""
+    argv = [
+        "-w",
+        str(cfg.work_dir),
+        "-r",
+        "-d",
+        cfg.devices,
+        "-ss",
+        str(cfg.shard_size_mb),
+    ]
+    if cfg.no_swap:
+        argv.append("--no_swap")
+    return argv
+
+
+def _resolve_cached_ngram_file(prep_dir: Path | None, target_bpw: float, ngram_bits: int | None) -> Path | None:
+    """Look up a previously quantized Engram table in prep_dir/ngram_cache for the same K."""
+    if prep_dir is None:
+        return None
+    k = int(ngram_bits) if ngram_bits is not None else int(round(float(target_bpw)))
+    cand = Path(prep_dir) / "ngram_cache" / f"ngram_K{k}.safetensors"
+    return cand if cand.is_file() and cand.stat().st_size > 0 else None
+
+
+def _store_cached_ngram_file(out_dir: Path, prep_dir: Path | None, target_bpw: float, ngram_bits: int | None) -> Path | None:
+    """Hardlink (or copy) out_dir/ngram_embedding.safetensors into prep_dir/ngram_cache for cross-bitrate reuse."""
+    if prep_dir is None:
+        return None
+    src = Path(out_dir) / "ngram_embedding.safetensors"
+    if not src.is_file() or src.stat().st_size == 0:
+        return None
+    k = int(ngram_bits) if ngram_bits is not None else int(round(float(target_bpw)))
+    cache_dir = Path(prep_dir) / "ngram_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    dst = cache_dir / f"ngram_K{k}.safetensors"
+    if dst.is_file() and dst.stat().st_size == src.stat().st_size:
+        return dst
+    tmp = cache_dir / f".ngram_K{k}.{os.getpid()}.tmp"
+    try:
+        os.link(src, tmp)
+    except OSError:
+        shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+    return dst
+
+
+def _cleanup_convert_work_scratch(work_dir: Path, out_dir: Path) -> list[str]:
+    """Delete dead convert.py qtensors/ and ckpt* scratch after out_dir is verified."""
+    if not (out_dir / "config.json").is_file() or not any(out_dir.glob("*.safetensors")):
+        return []
+    removed: list[str] = []
+    for sub in ("qtensors", "ckpt", "ckpt_old", "ckpt_new"):
+        p = work_dir / sub
+        if p.exists():
+            shutil.rmtree(p, ignore_errors=True)
+            removed.append(sub)
+    return removed
 
 
 def _load_auto_cal_rows(
@@ -2571,6 +2650,12 @@ def run_quant_job(
         else 0
     )
 
+    eff_ngram_file = cfg.ngram_file
+    if eff_ngram_file is None:
+        eff_ngram_file = _resolve_cached_ngram_file(cfg.prep_dir, cfg.target_bpw, cfg.ngram_bits)
+        if eff_ngram_file is not None:
+            print(f"[pack-llama] reusing cached Engram table: {eff_ngram_file}", file=sys.stderr)
+
     cal_mode = "stock" if cfg.stock_cal else "zero_gen_80_20_cold_supplement"
     eff_cfg = QuantJobConfig(
         in_dir=cfg.in_dir,
@@ -2581,7 +2666,7 @@ def run_quant_job(
         vision_bits=cfg.vision_bits,
         mtp_bits=cfg.mtp_bits,
         ngram_bits=cfg.ngram_bits,
-        ngram_file=cfg.ngram_file,
+        ngram_file=eff_ngram_file,
         embed_bits=cfg.embed_bits,
         cal_rows=cfg.cal_rows,
         cal_cols=cfg.cal_cols,
@@ -2627,10 +2712,27 @@ def run_quant_job(
         explicit_bits=cfg.explicit_bits,
         config_path=cfg.config_path,
     )
-    argv = build_convert_argv(eff_cfg, topo)
+    has_existing_ckpt = _detect_existing_convert_ckpt(convert_work_dir)
+    auto_resume = has_existing_ckpt and os.environ.get("PACK_LLAMA_NO_AUTO_RESUME") != "1"
+    if eff_cfg.resume and has_existing_ckpt:
+        argv = _build_resume_convert_argv(eff_cfg)
+    elif auto_resume:
+        print(
+            f"[pack-llama] resuming convert.py from existing checkpoint in {convert_work_dir}",
+            file=sys.stderr,
+        )
+        argv = _build_resume_convert_argv(eff_cfg)
+    else:
+        argv = build_convert_argv(eff_cfg, topo)
 
     if convert_mod is None:
         from exllamav3.conversion import convert_model as convert_mod  # type: ignore[no-redef]
+
+    prev_side_cache_env = os.environ.get("EXL3_SIDE_QTENSORS_CACHE")
+    set_side_cache_env = False
+    if prev_side_cache_env is None and cfg.prep_dir is not None:
+        os.environ["EXL3_SIDE_QTENSORS_CACHE"] = str(Path(cfg.prep_dir) / "side_qtensors_cache")
+        set_side_cache_env = True
 
     encode_mod = _optional_import("encode")
     resolved_quant_mod = exl3_quant_mod
@@ -2694,6 +2796,7 @@ def run_quant_job(
     encode_calls: dict[str, Any] = {}
     cholesky_cache_stats: dict[str, Any] = {}
     vo_applied = 0
+    convert_ok = False
     try:
         with install_pack_llama_hooks(
             exl3_quant_mod=resolved_quant_mod,
@@ -2714,7 +2817,10 @@ def run_quant_job(
             if not ok:
                 raise RuntimeError(f"exllamav3 prepare failed: {err}")
             convert_mod.main(in_args, job_state)
+            convert_ok = True
     finally:
+        if set_side_cache_env:
+            os.environ.pop("EXL3_SIDE_QTENSORS_CACHE", None)
         if encode_mod is not None and resolved_quant_mod is not None:
             active_hooks = getattr(encode_mod, "_ACTIVE_HOOKS", None)
             if isinstance(active_hooks, dict):
@@ -2732,6 +2838,11 @@ def run_quant_job(
             encode_mod.remove_exl3_hooks(target_module=resolved_quant_mod)
         if fast_2sided_handle is not None and fast_2sided_mod is not None:
             fast_2sided_mod.remove_fast_2sided_hooks(fast_2sided_handle)
+
+    if convert_ok:
+        _store_cached_ngram_file(cfg.out_dir, cfg.prep_dir, cfg.target_bpw, cfg.ngram_bits)
+        if os.environ.get("PACK_LLAMA_KEEP_WORK") != "1":
+            _cleanup_convert_work_scratch(convert_work_dir, cfg.out_dir)
 
     def _load_polish_split(
         *, max_rows: int | None = None
@@ -3044,15 +3155,15 @@ def _build_sc_measure_cmd(
     max_sys_gb: int | None = None,
     rfn_probe: Path | None = None,
 ) -> list[str]:
-    """Build sc_measure.py argv using a single integer GPU index and optional streaming mode."""
-    primary_idx = str(parse_device_indices(devices)[0])
+    """Build sc_measure.py argv using comma-separated GPU indices and optional streaming mode."""
+    dev_str = ",".join(str(i) for i in parse_device_indices(devices))
     cmd = [
         sys.executable,
         str(exl3_root / "sc_measure.py"),
         "-m",
         str(in_dir),
         "-d",
-        primary_idx,
+        dev_str,
         "--shaped",
         "-tr",
         str(trace_st),
@@ -3114,7 +3225,7 @@ def run_sc_job(
 
     steps = [
         f"[1/4] trace    : {'[cached] ' + str(trace_st) if trace_cached else f'sc_trace.py -cc {trace_cc} -> {trace_st}'}",
-        f"[2/4] measure  : {'[cached] ' + str(meas_json) if meas_cached else f'sc_measure.py -d {primary_idx} --shaped{stream_lbl} -> {meas_json}'}",
+        f"[2/4] measure  : {'[cached] ' + str(meas_json) if meas_cached else f'sc_measure.py -d {cfg.devices} --shaped{stream_lbl} -> {meas_json}'}",
         f"[3/4] optimize : {opt_lbl}",
         f"[4/4] quant    : pack-llama quant -rcp {recipe_yaml} -cd {trace_st} -> {cfg.out_dir}",
     ]
@@ -3164,6 +3275,8 @@ def run_sc_job(
 
     def _run_trace_and_measure() -> None:
         env_m = dict(env)
+        if use_streaming:
+            env_m.setdefault("EXL3_CAL_BATCH", "16")
         if need_overlap_hout:
             env_m["CUDA_VISIBLE_DEVICES"] = str(primary_idx)
         meas_dev_arg = "0" if need_overlap_hout else cfg.devices

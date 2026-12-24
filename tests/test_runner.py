@@ -1155,7 +1155,7 @@ def test_sc_measure_cmd_batch_helpers_and_shaped_preflight(tmp_path: Path) -> No
         max_sys_gb=24,
     )
     d_idx = cmd.index("-d")
-    assert cmd[d_idx + 1] == "0"
+    assert cmd[d_idx + 1] == "0,1"
     assert "--load-mode" in cmd and "streaming" in cmd
     assert "-ms" in cmd and "24" in cmd
 

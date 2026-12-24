@@ -139,6 +139,8 @@ def collect_yaqa_1pass(
     seed: int = 0,
     tf32: bool = True,
     save_workers: int = 8,
+    grad_ckpt: bool = True,
+    logit_chunk_tokens: int = 256,
 ) -> int:
     """Collect full FP32 unweighted `Hout` for ALL decoder layers in a single pass.
 
@@ -154,13 +156,26 @@ def collect_yaqa_1pass(
     out_path.mkdir(parents=True, exist_ok=True)
     torch.backends.cuda.matmul.allow_tf32 = bool(tf32)
 
+    if reserve_vram is None:
+        # With gradient checkpointing enabled, peak activation VRAM is ~2-4 GB/GPU,
+        # so keeping reserve_vram low (8 GB, 10 GB on last GPU) keeps 30B BF16 100%
+        # resident on 2x 48 GB GPUs without accelerate CPU/disk offload.
+        if grad_ckpt:
+            eff_reserve = [8.0] * len(devices)
+            if eff_reserve:
+                eff_reserve[-1] = 10.0
+        else:
+            eff_reserve = [24.0] * len(devices)
+    else:
+        eff_reserve = list(reserve_vram)
+
     ns = argparse.Namespace(
         model_dir=str(model_dir),
         cal_data=str(cal_data),
         out_dir=str(out_path),
         device=",".join(str(d) for d in devices),
         hessian_device=None,
-        reserve_vram=reserve_vram or [24.0] * len(devices),
+        reserve_vram=eff_reserve,
         layers=None,
         head=False,
         rows=rows,
@@ -183,6 +198,19 @@ def collect_yaqa_1pass(
     t0 = time.time()
     cal_rows = yh.load_rows(ns)
     model = yh.load_model(ns, devices)
+    gc_active = False
+    if grad_ckpt and hasattr(model, "gradient_checkpointing_enable"):
+        try:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            gc_active = True
+        except TypeError:
+            try:
+                model.gradient_checkpointing_enable()
+                gc_active = True
+            except Exception:
+                gc_active = False
+        except Exception:
+            gc_active = False
     targets, first, _last, _head = yh.find_targets(ns, model)
     targets = {k: v for k, v in targets.items() if v[0] != "lm_head"}
     if not targets:
@@ -216,11 +244,19 @@ def collect_yaqa_1pass(
         tok_counts[key] = 0
         d_buffers[key] = []
 
+    # Belt-and-suspenders dedup guard so gradient checkpointing recomputation can never double-count.
+    cur_step = [0, 0]
+    seen_bwd: set[tuple[int, int, str]] = set()
+
     def _make_fwd_hook(key: str):
         def _fwd(_mod, _inp, out):
             if out.requires_grad:
 
                 def _bwd(grad: torch.Tensor):
+                    tag = (cur_step[0], cur_step[1], key)
+                    if tag in seen_bwd:
+                        return
+                    seen_bwd.add(tag)
                     # Async D2H copy of BF16 gradient on dedicated copy stream
                     g2 = grad.detach().reshape(-1, grad.shape[-1]).to(torch.bfloat16)
                     if g2.is_cuda:
@@ -271,14 +307,12 @@ def collect_yaqa_1pass(
             mat = scratch[:n, :n]
             mat.zero_()
             n_tok = 0
-            # Stream 4-row BF16 sub-chunks H2D (pinned) -> cast FP32 -> block-upper cuBLAS TF32 SYRK
-            step = 4
-            for i in range(0, len(bufs), step):
-                sub_cpu = torch.cat(bufs[i : i + step], dim=0)
-                sub = sub_cpu.to(dev, dtype=torch.bfloat16, non_blocking=True).float()
+            # Stream each pinned BF16 host buffer directly H2D (avoiding pageable torch.cat copies)
+            for buf in bufs:
+                sub = buf.to(dev, dtype=torch.bfloat16, non_blocking=True).float()
                 n_tok += int(sub.shape[0])
                 syrk_upper_cublas_add_(sub, mat)
-                del sub, sub_cpu
+                del sub
             bufs.clear()
             packed_delta = pack_sym_gpu(mat).cpu()
             diag_delta = mat.diagonal().contiguous().cpu()
@@ -299,26 +333,38 @@ def collect_yaqa_1pass(
 
     print(
         f" -- [yaqa_fast] 1-pass collection: {len(targets)} tensors across GPUs {devices}, "
-        f"{len(cal_rows)} rows, flush_rows={flush_rows}",
+        f"{len(cal_rows)} rows, flush_rows={flush_rows}, grad_ckpt={gc_active}, "
+        f"reserve_vram={eff_reserve}",
         flush=True,
     )
 
     try:
+        chunk_t = max(1, int(logit_chunk_tokens))
         for r, row in enumerate(cal_rows):
             ids = row.to(in_device).unsqueeze(0)
             out = model(input_ids=ids, use_cache=False)
             logits = out.logits
             gen = torch.Generator(device=logits.device).manual_seed(seed + r)
-            probs = torch.softmax(logits.detach().float() / temperature, dim=-1)
-            probs_flat = probs.reshape(-1, probs.shape[-1])
+            bsz, seqlen, vocab = logits.shape
             for k in range(samples):
-                targets_tok = torch.multinomial(probs_flat, 1, generator=gen).reshape(logits.shape[:-1])
-                grad = probs.clone()
-                grad.scatter_add_(-1, targets_tok.unsqueeze(-1), torch.full_like(targets_tok.unsqueeze(-1), -1.0, dtype=grad.dtype))
-                grad = grad.to(logits.dtype)
+                cur_step[0] = r
+                cur_step[1] = k
+                seen_bwd.clear()
+                # Chunk FP32 softmax + multinomial + grad over token slices to avoid a
+                # multi-GB [seqlen, vocab] FP32 allocation on the final GPU.
+                grad = torch.empty_like(logits)
+                logits_det = logits.detach()
+                for t0_idx in range(0, seqlen, chunk_t):
+                    t1_idx = min(seqlen, t0_idx + chunk_t)
+                    probs_c = torch.softmax(logits_det[:, t0_idx:t1_idx, :].float() / temperature, dim=-1)
+                    probs_flat = probs_c.reshape(-1, vocab)
+                    toks = torch.multinomial(probs_flat, 1, generator=gen).reshape(bsz, t1_idx - t0_idx, 1)
+                    probs_c.scatter_add_(-1, toks, torch.full_like(toks, -1.0, dtype=probs_c.dtype))
+                    grad[:, t0_idx:t1_idx, :] = probs_c.to(logits.dtype)
+                    del probs_c, probs_flat, toks
                 logits.backward(grad, retain_graph=(k < samples - 1))
-                del targets_tok, grad
-            del out, logits, probs, probs_flat
+                del grad
+            del out, logits
 
             if (r + 1) % flush_rows == 0 or (r + 1) == len(cal_rows):
                 dt = time.time() - t0
@@ -365,7 +411,7 @@ def _cli() -> None:
     p_col.add_argument("-c", "--cal-data", required=True)
     p_col.add_argument("-o", "--out-dir", required=True)
     p_col.add_argument("-d", "--devices", default="0,1,2,3")
-    p_col.add_argument("-rv", "--reserve-vram", default="24,24,24,24")
+    p_col.add_argument("-rv", "--reserve-vram", default="auto")
     p_col.add_argument("-r", "--rows", type=int, default=128)
     p_col.add_argument("-cc", "--cols", type=int, default=2048)
     p_col.add_argument("--flush-rows", type=int, default=16)
@@ -373,6 +419,8 @@ def _cli() -> None:
     p_col.add_argument("-t", "--temperature", type=float, default=1.0)
     p_col.add_argument("--seed", type=int, default=0)
     p_col.add_argument("--tf32", action="store_true", default=True)
+    p_col.add_argument("--no-grad-ckpt", action="store_true", default=False)
+    p_col.add_argument("--logit-chunk-tokens", type=int, default=256)
 
     p_mix = sub.add_parser("mix", help="Linearly blend two unweighted YAQA Hessian directories")
     p_mix.add_argument("--a", required=True)
@@ -385,7 +433,8 @@ def _cli() -> None:
     args = parser.parse_args()
     if args.cmd == "collect":
         devs = [int(x) for x in args.devices.split(",")]
-        rvs = [float(x) for x in args.reserve_vram.split(",")]
+        rv_str = str(args.reserve_vram).strip().lower()
+        rvs = None if rv_str in ("", "auto") else [float(x) for x in rv_str.split(",")]
         collect_yaqa_1pass(
             args.model_dir,
             args.cal_data,
@@ -399,6 +448,8 @@ def _cli() -> None:
             temperature=args.temperature,
             seed=args.seed,
             tf32=args.tf32,
+            grad_ckpt=not bool(args.no_grad_ckpt),
+            logit_chunk_tokens=int(args.logit_chunk_tokens),
         )
     elif args.cmd == "mix":
         n = mix_hessians(args.a, args.wa, args.b, args.wb, args.out_dir, workers=args.workers)

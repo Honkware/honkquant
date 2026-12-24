@@ -696,6 +696,53 @@ def chunked_skewed_fkl(
     )
 
 
+def topk_cakld_loss(
+    logits_student: torch.Tensor,
+    logits_teacher: torch.Tensor,
+    *,
+    topk: int = 1000,
+    temperature: float = 1.0,
+    mode: str = "cakld",
+    target_ids: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Top-k truncated KL or Contextual Asymmetric KL (CAKLD) on teacher top-k support.
+
+    When `mode == "fkl"`, computes exact renormalized forward KL `D_KL(p_top || q_top)`.
+    When `mode == "cakld"`, computes `conf * D_KL(q_top || p_top) + (1 - conf) * D_KL(p_top || q_top)`,
+    where `conf` is the teacher probability of the gold token (or max teacher prob if `target_ids` is None).
+    """
+    t_f = logits_teacher.detach().float() / float(temperature)
+    s_f = logits_student.float() / float(temperature)
+    vocab = int(t_f.shape[-1])
+    k = min(vocab, max(1, int(topk)))
+    if k < vocab:
+        t_vals, idx = torch.topk(t_f, k, dim=-1)
+        s_vals = torch.gather(s_f, -1, idx)
+    else:
+        t_vals = t_f
+        s_vals = s_f
+
+    log_p = torch.log_softmax(t_vals, dim=-1)
+    log_q = torch.log_softmax(s_vals, dim=-1)
+    p = log_p.exp()
+    fkl = (p * (log_p - log_q)).sum(dim=-1)
+    if mode == "fkl":
+        return fkl.mean()
+    if mode != "cakld":
+        raise ValueError(f"Unsupported mode {mode!r}; expected 'fkl' or 'cakld'")
+
+    q = log_q.exp()
+    rkl = (q * (log_q - log_p)).sum(dim=-1)
+    if target_ids is not None:
+        # Teacher probability on gold token over full vocab (computed cheaply via logsumexp)
+        lse = torch.logsumexp(t_f, dim=-1)
+        gold_logit = torch.gather(t_f, -1, target_ids.unsqueeze(-1)).squeeze(-1)
+        conf = (gold_logit - lse).exp().clamp(0.0, 1.0)
+    else:
+        conf = p.max(dim=-1).values.clamp(0.0, 1.0)
+    return (conf * rkl + (1.0 - conf) * fkl).mean()
+
+
 class DiagonalFisherTrustRegion(torch.optim.Optimizer):
     """Synergy X3 Diagonal-Fisher Trust-Region optimizer with STE FP16 rounding.
 
