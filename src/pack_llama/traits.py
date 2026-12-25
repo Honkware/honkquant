@@ -41,6 +41,7 @@ _DFLASH_TENSOR_RE = re.compile(
 )
 _QSA_TENSOR_RE = re.compile(r"(?:^|\.)(?:index_qk_proj|indexer)(?:\.|$)")
 _MTP_TENSOR_RE = re.compile(r"(?:^|\.)(?:mtp|eh_proj)(?:\.|$)")
+_DFLY_TENSOR_RE = re.compile(r"(?:^|\.)(?:dfly_layers|dfly)(?:\.|$)")
 _THINK_TOKEN_MARKERS = ("<think>", "</think>", "<thought>", "</thought>", "<|thought|>")
 _DFLASH_DRAFT_ARCH_VERSION: dict[str, int] = {
     "DFlashDraftModel": 1,
@@ -84,6 +85,18 @@ def detect_dflash_draft(
         )
         return True, (2 if is_v2 else 1)
     return False, 0
+
+
+def detect_dfly_mtp(
+    raw: dict[str, Any],
+    cfg: dict[str, Any],
+    names: Iterable[str] = (),
+) -> bool:
+    """Detect whether DFly2 / DFly2-LC MTP is active (respecting dfly_num_hidden_layers=0)."""
+    dfly_layers_cfg = cfg.get("dfly_num_hidden_layers", raw.get("dfly_num_hidden_layers"))
+    if dfly_layers_cfg is not None:
+        return int(dfly_layers_cfg or 0) > 0
+    return any(_DFLY_TENSOR_RE.search(n) for n in names)
 
 
 def read_safetensors_header(shard_path: Path | str) -> tuple[dict[str, Any], int]:
@@ -328,12 +341,14 @@ def detect_traits(
     # SPECULATIVE_HEAD: MTP or DFlash-2 draft heads (or standalone DFlash draft models).
     archs = config.get("architectures") or cfg.get("architectures") or []
     is_dflash_draft, _ = detect_dflash_draft(config, cfg, archs, names)
+    has_dfly_mtp = detect_dfly_mtp(config, cfg, names)
     has_spec = (
         is_dflash_draft
+        or has_dfly_mtp
         or int(cfg.get("num_nextn_predict_layers", 0) or 0) > 0
         or int(cfg.get("mtp_num_hidden_layers", 0) or 0) > 0
         or bool(cfg.get("mtp") or cfg.get("has_mtp") or cfg.get("dflash_config") or config.get("dflash_config"))
-        or any(_SPEC_TENSOR_RE.search(n) for n in names)
+        or any(_SPEC_TENSOR_RE.search(n) and not _DFLY_TENSOR_RE.search(n) for n in names)
     )
     if has_spec:
         traits |= ArchTrait.SPECULATIVE_HEAD
@@ -571,12 +586,13 @@ def inspect_topology(
         or cfg.get("sparse_attention")
         or any(_QSA_TENSOR_RE.search(n) for n in names)
     )
-    has_mtp = bool(
+    has_dfly_mtp = detect_dfly_mtp(raw, cfg, names)
+    has_mtp = has_dfly_mtp or bool(
         int(cfg.get("num_nextn_predict_layers", 0) or 0) > 0
         or int(cfg.get("mtp_num_hidden_layers", 0) or 0) > 0
         or cfg.get("mtp")
         or cfg.get("has_mtp")
-        or any(_MTP_TENSOR_RE.search(n) for n in names)
+        or any(_MTP_TENSOR_RE.search(n) and not _DFLY_TENSOR_RE.search(n) for n in names)
     )
     has_vision = bool(traits & ArchTrait.SPIKY_VIT) or num_vision_layers > 0
     has_think = bool(traits & ArchTrait.HAS_THINK_TOKENS)
@@ -615,6 +631,7 @@ def inspect_topology(
         has_mhc=has_mhc,
         has_qsa_indexer=has_qsa,
         has_mtp=has_mtp,
+        has_dfly_mtp=has_dfly_mtp,
         has_vision=has_vision,
         num_vision_layers=num_vision_layers,
         has_think_tokens=has_think,

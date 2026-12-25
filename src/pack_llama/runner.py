@@ -1552,7 +1552,7 @@ def estimate_model_footprint(
                 b_bf16 = numel * 2
             _ = b_raw
             m = _LAYER_IDX_HDR_RE.search(key)
-            if m and not any(s in key for s in ("vision_encoder", "vision_tower", "visual.", "mtp")):
+            if m and not any(s in key for s in ("vision_encoder", "vision_tower", "visual.", "mtp", "dfly_layers", "dfly.")):
                 l_idx = int(m.group(1))
                 layer_bytes[l_idx] = layer_bytes.get(l_idx, 0) + b_bf16
             if "lm_head" in key or key in ("output.weight", "output.bias"):
@@ -1570,6 +1570,8 @@ def estimate_model_footprint(
                         "multi_modal_projector",
                         "mtp_layers",
                         "mtp.",
+                        "dfly_layers",
+                        "dfly.",
                         ".beta_proj.",
                         ".decay_proj.",
                         ".indexer_weights_proj.",
@@ -1889,6 +1891,7 @@ def inspect_model(
         "is_hybrid": topo.is_hybrid,
         "has_vision": topo.has_vision,
         "has_mtp": topo.has_mtp,
+        "has_dfly_mtp": topo.has_dfly_mtp,
         "has_qsa_indexer": topo.has_qsa_indexer,
         "has_gdn_or_mamba": topo.has_gdn_or_mamba,
         "nope_layers": list(topo.nope_layers),

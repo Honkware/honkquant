@@ -13,7 +13,7 @@ from typing import Any
 import torch
 
 from .specs import ModelTopology
-from .traits import detect_dflash_draft
+from .traits import detect_dflash_draft, detect_dfly_mtp
 
 METHOD_ID = "pack_llama_v2"
 LEGACY_METHOD_IDS: frozenset[str] = frozenset({"honkquant_v1"})
@@ -228,7 +228,8 @@ def inspect_model_topology(config_source: Path | str | dict[str, Any]) -> ModelT
         or "qwen4" in mtype
         or "qwen3_8" in mtype
     )
-    has_mtp = bool(
+    has_dfly_mtp = detect_dfly_mtp(raw, cfg, tensor_names)
+    has_mtp = has_dfly_mtp or bool(
         int(cfg.get("num_nextn_predict_layers", 0) or 0) > 0
         or cfg.get("mtp_num_hidden_layers")
         or cfg.get("mtp")
@@ -269,6 +270,7 @@ def inspect_model_topology(config_source: Path | str | dict[str, Any]) -> ModelT
         has_mhc=has_mhc,
         has_qsa_indexer=has_qsa,
         has_mtp=has_mtp,
+        has_dfly_mtp=has_dfly_mtp,
         has_vision=has_vision,
         act_limit=act_limit,
         activation_fn=act_fn,
@@ -279,10 +281,11 @@ def inspect_model_topology(config_source: Path | str | dict[str, Any]) -> ModelT
 
 
 def allow_global_r1(topo: ModelTopology) -> bool:
-    """Global R1 breaks DFlash-2 taps, PLE/AttnResidual, DSA LayerNorm, and mHC/GatedResidual."""
+    """Global R1 breaks DFlash-2 taps, DFly MTP taps, PLE/AttnResidual, DSA LayerNorm, and mHC/GatedResidual."""
     return not (
         topo.has_dflash2
         or topo.is_dflash_draft
+        or topo.has_dfly_mtp
         or topo.has_ple_or_attn_res
         or topo.has_qsa_indexer
         or topo.has_mhc
@@ -583,7 +586,11 @@ def validate_export_contract(
                     f"{idx_fp}: FP16 index_qk_proj disables stock BC_Attention CUDA graphs on QSA/DSA layers (pin to 8-bit EXL3)"
                 )
         idx_leaf = leaves.get("index_qk_proj") or layer_groups.get(f"{parent}.indexer", {}).get("index_qk_proj")
-        if idx_leaf is not None and not (parent.startswith("mtp.") or ".mtp." in parent):
+        if idx_leaf is not None and not (
+            parent.startswith(("mtp.", "dfly_layers.", "model.dfly_layers."))
+            or ".mtp." in parent
+            or ".dfly_layers." in parent
+        ):
             idx_bits = idx_leaf.get("bits", 0.0)
             if idx_bits != 8.0:
                 errors.append(

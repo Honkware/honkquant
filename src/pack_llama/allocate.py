@@ -1750,7 +1750,8 @@ def _find_decoder_layer_list(model: Any) -> tuple[str, Any] | None:
     for name, mod in model.named_modules():
         if not isinstance(mod, torch.nn.ModuleList) or len(mod) == 0:
             continue
-        if _is_non_text_module_name(name) or "mtp" in name.lower():
+        low_name = name.lower()
+        if _is_non_text_module_name(name) or "mtp" in low_name or "dfly_layers" in low_name or ".dfly." in low_name:
             continue
         if not any(isinstance(sub, torch.nn.Linear) for sub in mod[0].modules()):
             continue

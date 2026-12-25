@@ -288,6 +288,29 @@ def _cmd_draft(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_mtp(args: argparse.Namespace) -> int:
+    from .mtp_opt import MtpQuantConfig, run_mtp_job
+
+    cfg = MtpQuantConfig(
+        model_dir=Path(args.model),
+        work_dir=Path(args.work_dir),
+        out_file=Path(args.out_file),
+        target_bpw=float(args.bits),
+        min_k=int(args.min_k),
+        max_k=int(args.max_k),
+        max_new_tokens=int(args.max_new_tokens),
+        polish_svh=not bool(args.no_polish),
+        dry_run=bool(args.dry_run),
+    )
+    try:
+        summary = run_mtp_job(cfg)
+    except ValueError as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
 def _cmd_polish(args: argparse.Namespace) -> int:
     mode = str(args.mode)
     bits = float(args.bits)
@@ -509,6 +532,21 @@ def build_parser() -> argparse.ArgumentParser:
     drf.add_argument("-r", "--resume", dest="resume", action="store_true", help="Resume an interrupted draft conversion job")
     drf.add_argument("--dry-run", action="store_true", help="Print draft preflight plan and exit without touching the GPU")
     drf.set_defaults(fn=_cmd_draft)
+
+    mtp = sub.add_parser(
+        "mtp",
+        help="Calibrate, allocate, and .svh-polish an embedded DFly2/DFly2-LC MTP drafter (exllamav3 >= 1.7.6)",
+    )
+    mtp.add_argument("-i", "--model", "--in-dir", dest="model", required=True, help="Model directory containing DFly MTP weights")
+    mtp.add_argument("-w", "--work-dir", dest="work_dir", required=True, help="Scratch directory for calib_state.pt and mtp_recipe.yaml")
+    mtp.add_argument("-o", "--out-file", dest="out_file", required=True, help="Output quantized mtp.safetensors path")
+    mtp.add_argument("-b", "--bits", dest="bits", type=float, default=4.0, help="Target linear average bitrate (default: 4.0)")
+    mtp.add_argument("--min-k", dest="min_k", type=int, default=3, help="Minimum integer bitrate per tensor (default: 3)")
+    mtp.add_argument("--max-k", dest="max_k", type=int, default=8, help="Maximum integer bitrate per tensor (default: 8)")
+    mtp.add_argument("--max-new-tokens", dest="max_new_tokens", type=int, default=96, help="Max generated tokens per calibration prompt (default: 96)")
+    mtp.add_argument("--no-polish", action="store_true", help="Skip held-out zero-regression .svh ridge polish")
+    mtp.add_argument("--dry-run", action="store_true", help="Print MTP preflight plan and exit without touching the GPU")
+    mtp.set_defaults(fn=_cmd_mtp)
 
     pol = sub.add_parser("polish", help="Polish an existing stock EXL3 checkpoint against its BF16 teacher")
     pol.add_argument("-o", "--out-dir", dest="out_dir", required=True, help="Quantized EXL3 checkpoint directory")

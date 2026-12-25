@@ -44,8 +44,9 @@ _FORCE_BF16_NAME_RE = re.compile(
     r"(?:^|\.)(?:conv1d|A_log|dt_bias|D|layer_scalar|mhc|hyper_connection|"
     r"merger|mm_projector|multi_modal_projector|patch_embed|patch_embedding|"
     r"(?:attention_conv|mlp_conv|conv)\.kernel_projection|candidate_selector\.hidden_projection|"
+    r"confidence_head|slot_scale|"
     r"input_layernorm|post_attention_layernorm|pre_feedforward_layernorm|"
-    r"post_feedforward_layernorm|final_layernorm|q_norm|k_norm|v_norm|hidden_norm|aux_hidden_norms|output_norm_enc|norm|"
+    r"post_feedforward_layernorm|final_layernorm|final_norm|q_norm|k_norm|v_norm|hidden_norm|aux_hidden_norms|output_norm_enc|norm|"
     r"mlp\.gate|block_sparse_moe\.gate|router)(?:\.|$)"
 )
 
@@ -56,7 +57,12 @@ def classify_tensor_role(name: str) -> tuple[str, int]:
     layer_idx = int(m.group(1)) if m else -1
     low = name.lower()
 
-    if "conv.kernel_projection" in low or "candidate_selector" in low:
+    if (
+        "conv.kernel_projection" in low
+        or "candidate_selector" in low
+        or "confidence_head" in low
+        or "slot_scale" in low
+    ):
         return "dflash_selector", layer_idx
     if any(
         k in low
@@ -80,7 +86,7 @@ def classify_tensor_role(name: str) -> tuple[str, int]:
     if any(k in low for k in ("conv1d", "a_log", "dt_bias")) or low.endswith(".d"):
         return "conv1d", layer_idx
     if (
-        any(k in low for k in ("layernorm", "rmsnorm", "layer_scalar", "aux_hidden_norms", "ln_pre"))
+        any(k in low for k in ("layernorm", "rmsnorm", "layer_scalar", "aux_hidden_norms", "ln_pre", "final_norm"))
         or low in ("norm.weight", "norm.bias", "hidden_norm.weight", "hidden_norm.bias")
         or low.endswith(
             (

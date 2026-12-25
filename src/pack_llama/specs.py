@@ -109,6 +109,7 @@ class ModelTopology:
     has_mhc: bool = False
     has_qsa_indexer: bool = False
     has_mtp: bool = False
+    has_dfly_mtp: bool = False
     has_vision: bool = False
     num_vision_layers: int = 0
     has_think_tokens: bool = False

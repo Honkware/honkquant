@@ -12,7 +12,7 @@ DEFAULT_HF_ORG = "PackLlama"
 _EMBED_PATTERNS = ("embed_tokens", "wte", "tok_embeddings")
 _HEAD_PATTERNS = ("lm_head",)
 _VISION_PATTERNS = ("vision_tower", "visual.", "vision_model")
-_MTP_PATTERNS = (".mtp.", "mtp_")
+_MTP_PATTERNS = (".mtp.", "mtp_", ".dfly_layers.", "dfly_layers.", ".dfly.", "dfly_")
 
 TEXT_CAPABILITY_BENCHMARKS: tuple[str, ...] = (
     "GPQA-Diamond",
@@ -327,7 +327,7 @@ def render_model_card(
     languages: list[str] | None = None,
     tags: list[str] | None = None,
     crayon_asset_path: str | None = None,
-    min_exl3_version: str = "1.7.5",
+    min_exl3_version: str = "1.7.6",
 ) -> str:
     """Render the pack-llama v2 two-table Hugging Face model card.
 
