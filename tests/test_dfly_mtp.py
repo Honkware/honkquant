@@ -12,7 +12,8 @@ from safetensors.torch import save_file
 
 from pack_llama.allocate import _find_decoder_layer_list
 from pack_llama.cli import main as cli_main
-from pack_llama.contract import allow_global_r1, inspect_model_topology as detect_topology
+from pack_llama.contract import allow_global_r1
+from pack_llama.contract import inspect_model_topology as detect_topology
 from pack_llama.geometry import _FORCE_BF16_ROLES, classify_tensor_role
 from pack_llama.mtp_opt import (
     DEFAULT_MTP_CAL_PROMPTS,
@@ -192,7 +193,7 @@ def test_mtp_opt_cpu_primitives() -> None:
     assert recipe["min_k"] == 3
     assert recipe["max_k"] == 8
     assert recipe["achieved_linear_bpw"] <= 4.05
-    for k, bit_k in recipe["tensors"].items():
+    for _k, bit_k in recipe["tensors"].items():
         assert 3 <= bit_k <= 8
     # Critical high-KL small projections should receive strictly more bits than large low-KL gate_proj.
     assert recipe["tensors"]["model.dfly_layers.eh_proj"] > recipe["tensors"]["model.dfly_layers.0.mlp.gate_proj"]

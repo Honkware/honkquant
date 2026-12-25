@@ -40,11 +40,18 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_repo_configs_load_and_precedence(tmp_path: Path) -> None:
+    from pack_llama.config import format_replay_command
+
     for name in ("glimmer_max.yaml", "low_vram_24gb.yaml", "sc_stack.yaml"):
         cfg_path = REPO_ROOT / "configs" / name
         assert cfg_path.is_file(), f"missing {cfg_path}"
         flat = load_run_config(cfg_path)
         assert flat["effort"] in ("fast", "standard", "max")
+        assert flat["salience_suh"] is False
+        assert flat["one_sided_hout"] is False
+        assert flat["auto_hout"] is False
+        assert flat["out_scales"] == "auto"
+        assert flat["hessians_reg"] == 0.10
 
     # Precedence: defaults < effort preset < YAML config < explicit CLI flags.
     yaml_cfg = load_run_config(REPO_ROOT / "configs" / "low_vram_24gb.yaml")
@@ -58,17 +65,31 @@ def test_repo_configs_load_and_precedence(tmp_path: Path) -> None:
     # Legacy alias 'high' maps to 'max'.
     assert merge_config_and_cli({"effort": "high"}, {})["effort"] == "max"
 
-    # Unknown keys rejected cleanly.
+    # Unknown keys and invalid out_scales rejected cleanly.
     with pytest.raises(ValueError, match="unknown config key"):
         validate_and_flatten_config({"bogus_key": 1})
     with pytest.raises(ValueError, match="unknown key"):
         validate_and_flatten_config({"polish": {"nonexistent": True}})
+    with pytest.raises(ValueError, match="invalid alloc.out_scales"):
+        validate_and_flatten_config({"alloc": {"out_scales": "bogus"}})
 
-    # Auto-emitted pack_llama_run.yaml round-trips through load_run_config.
+    # Auto-emitted pack_llama_run.yaml round-trips YAQA & alloc settings through load_run_config.
+    yaqa_merged = merge_config_and_cli(
+        yaml_cfg,
+        {
+            "bits": 3.5,
+            "polish_mode": "off",
+            "hessians_dir": "/tmp/hout",
+            "out_scales": "yaqa",
+            "hessians_reg": 0.05,
+            "one_sided_hout": False,
+            "salience_suh": False,
+        },
+    )
     run_yaml = write_run_config(
         tmp_path,
-        merged,
-        receipt={"recipe": "adjoint_milp", "hout_diag": 16, "eh14": 16},
+        yaqa_merged,
+        receipt={"recipe": "adjoint_milp", "hout_diag": 16, "eh14": 0},
     )
     assert run_yaml.is_file()
     text = run_yaml.read_text(encoding="utf-8")
@@ -77,6 +98,29 @@ def test_repo_configs_load_and_precedence(tmp_path: Path) -> None:
     reloaded = load_run_config(run_yaml)
     assert reloaded["bits"] == 3.5
     assert reloaded["polish_mode"] == "off"
+    assert reloaded["hessians_dir"] == "/tmp/hout"
+    assert reloaded["out_scales"] == "yaqa"
+    assert reloaded["hessians_reg"] == 0.05
+    assert reloaded["one_sided_hout"] is False
+    assert reloaded["salience_suh"] is False
+    assert reloaded["auto_hout"] is False
+
+    # Replay command omits --no-auto-hout on default False and emits non-default YAQA/alloc flags.
+    default_replay = format_replay_command(merged)
+    assert "--no-auto-hout" not in default_replay
+    assert "--adjoint-alloc" not in default_replay
+    custom_replay = format_replay_command(
+        {
+            **yaqa_merged,
+            "one_sided_hout": True,
+            "auto_hout": True,
+        }
+    )
+    assert "-hess /tmp/hout" in custom_replay
+    assert "--out-scales yaqa" in custom_replay
+    assert "-hreg 0.05" in custom_replay
+    assert "--one-sided-hout" in custom_replay
+    assert "--adjoint-alloc" in custom_replay
 
 
 def test_adjoint_no_weight_grads_and_zero_hook_warnings() -> None:

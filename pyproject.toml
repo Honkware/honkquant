@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pack-llama"
-version = "2.1.0"
+version = "2.2.0"
 description = "Stock-compatible EXL3 quantization with Fisher MILP bit allocation, Kronecker refit, scale polish, and verification"
 readme = "README.md"
 license = { text = "Apache-2.0" }

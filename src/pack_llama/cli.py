@@ -311,6 +311,40 @@ def _cmd_mtp(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_yaqa(args: argparse.Namespace) -> int:
+    from .yaqa_fast import collect_yaqa_1pass, mix_hessians
+
+    if args.yaqa_cmd == "collect":
+        devs = [int(x) for x in str(args.devices).split(",")]
+        rv_str = str(args.reserve_vram).strip().lower()
+        rvs = None if rv_str in ("", "auto") else [float(x) for x in rv_str.split(",")]
+        count = collect_yaqa_1pass(
+            args.model,
+            args.cal_data,
+            args.out_dir,
+            devices=devs,
+            reserve_vram=rvs,
+            rows=args.rows,
+            cols=args.cols,
+            flush_rows=args.flush_rows,
+            samples=args.samples,
+            temperature=args.temperature,
+            seed=args.seed,
+            grad_ckpt=not bool(args.no_grad_ckpt),
+            logit_chunk_tokens=int(args.logit_chunk_tokens),
+            max_ram_gb=args.max_ram_gb,
+            resume=not bool(args.no_resume),
+        )
+        print(json.dumps({"cmd": "collect", "out_dir": str(args.out_dir), "files": count}, indent=2))
+        return 0
+    if args.yaqa_cmd == "mix":
+        count = mix_hessians(args.a, args.wa, args.b, args.wb, args.out_dir, workers=args.workers)
+        print(json.dumps({"cmd": "mix", "out_dir": str(args.out_dir), "files": count}, indent=2))
+        return 0
+    print(f"FAIL: unknown yaqa subcommand {args.yaqa_cmd!r}", file=sys.stderr)
+    return 2
+
+
 def _cmd_polish(args: argparse.Namespace) -> int:
     mode = str(args.mode)
     bits = float(args.bits)
@@ -547,6 +581,38 @@ def build_parser() -> argparse.ArgumentParser:
     mtp.add_argument("--no-polish", action="store_true", help="Skip held-out zero-regression .svh ridge polish")
     mtp.add_argument("--dry-run", action="store_true", help="Print MTP preflight plan and exit without touching the GPU")
     mtp.set_defaults(fn=_cmd_mtp)
+
+    yqa = sub.add_parser(
+        "yaqa",
+        help="Collect RAM-auto-batched 2-sided YAQA Hout Hessians or blend two Hessian directories",
+    )
+    yqa_sub = yqa.add_subparsers(dest="yaqa_cmd", required=True)
+    ycol = yqa_sub.add_parser("collect", help="Collect unweighted Hout Hessians with host-RAM auto-batching")
+    ycol.add_argument("-i", "-m", "--model", "--model-dir", dest="model", required=True, help="BF16/FP16 model directory")
+    ycol.add_argument("-cd", "-c", "--cal-data", dest="cal_data", required=True, help="Calibration safetensors file")
+    ycol.add_argument("-o", "--out-dir", dest="out_dir", required=True, help="Output Hessian directory")
+    ycol.add_argument("-d", "--devices", dest="devices", default="0", help="CUDA device index list (default: 0)")
+    ycol.add_argument("-rv", "--reserve-vram", dest="reserve_vram", default="auto", help="Reserve VRAM per GPU or 'auto'")
+    ycol.add_argument("-r", "--rows", dest="rows", type=int, default=128, help="Calibration row count (default: 128)")
+    ycol.add_argument("-cc", "--cols", dest="cols", type=int, default=2048, help="Calibration sequence width (default: 2048)")
+    ycol.add_argument("--flush-rows", dest="flush_rows", type=int, default=16, help="Preferred rows per GPU flush (default: 16)")
+    ycol.add_argument("--max-ram-gb", dest="max_ram_gb", type=float, default=None, help="Override available host RAM budget in GiB")
+    ycol.add_argument("--no-resume", dest="no_resume", action="store_true", help="Recompute existing Hessian files")
+    ycol.add_argument("-n", "--samples", dest="samples", type=int, default=1, help="Samples per row (default: 1)")
+    ycol.add_argument("-t", "--temperature", dest="temperature", type=float, default=1.0, help="Sampling temperature (default: 1.0)")
+    ycol.add_argument("--seed", dest="seed", type=int, default=0, help="RNG seed (default: 0)")
+    ycol.add_argument("--no-grad-ckpt", dest="no_grad_ckpt", action="store_true", help="Disable gradient checkpointing")
+    ycol.add_argument("--logit-chunk-tokens", dest="logit_chunk_tokens", type=int, default=256, help="Token chunk width for softmax/grad (default: 256)")
+    ycol.set_defaults(fn=_cmd_yaqa)
+
+    ymix = yqa_sub.add_parser("mix", help="Linearly blend two unweighted YAQA Hessian directories")
+    ymix.add_argument("--a", required=True, help="First Hessian directory")
+    ymix.add_argument("--wa", type=float, default=0.85, help="Weight for directory A (default: 0.85)")
+    ymix.add_argument("--b", required=True, help="Second Hessian directory")
+    ymix.add_argument("--wb", type=float, default=0.15, help="Weight for directory B (default: 0.15)")
+    ymix.add_argument("-o", "--out-dir", dest="out_dir", required=True, help="Output blended Hessian directory")
+    ymix.add_argument("--workers", type=int, default=8, help="Parallel CPU workers (default: 8)")
+    ymix.set_defaults(fn=_cmd_yaqa)
 
     pol = sub.add_parser("polish", help="Polish an existing stock EXL3 checkpoint against its BF16 teacher")
     pol.add_argument("-o", "--out-dir", dest="out_dir", required=True, help="Quantized EXL3 checkpoint directory")

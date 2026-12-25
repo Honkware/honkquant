@@ -9,9 +9,12 @@ cal:
   rows: 128
   cols: 2048
 alloc:
+  one_sided_hout: false
+  out_scales: auto
+  hessians_reg: 0.10
   auto_hout: false
 encode:
-  salience_suh: true
+  salience_suh: false
   sinkhorn_fisher: true
   slab_out_scales: true
   kron_refit: true

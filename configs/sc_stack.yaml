@@ -3,23 +3,25 @@
 # Usage:
 #   pack-llama quant --config configs/sc_stack.yaml -i /path/to/model -w ./work -o ./out/model-sc -rcp sc.yaml -cd cal_trace.safetensors -d 0
 schema_version: 1
-effort: standard
+effort: max
 head_bits: null
 embed_bits: 16
 cal:
   rows: 250
   cols: 2048
 alloc:
-  one_sided_hout: true
-  auto_hout: true
+  one_sided_hout: false
+  out_scales: auto
+  hessians_reg: 0.10
+  auto_hout: false
 encode:
-  salience_suh: true
+  salience_suh: false
   sinkhorn_fisher: true
   slab_out_scales: true
   kron_refit: true
-  kron_refit_rounds: 2
+  kron_refit_rounds: 3
   sign_search: true
-  sign_search_trials: 6
+  sign_search_trials: 8
   cholesky_cache: true
   hot_first: true
   fp16_gauge_balance: true

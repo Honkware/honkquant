@@ -1,13 +1,14 @@
 # pack-llama
 
-`pack-llama` hooks into [ExLlamaV3](https://github.com/turboderp-org/exllamav3) conversion to push low-bitrate quality further while still exporting unmodified stock `mul1` checkpoints. Every model loads directly in stock `exllamav3`, TabbyAPI, and text-generation-webui with the same VRAM and native inference speed.
+`pack-llama` hooks into [ExLlamaV3](https://github.com/turboderp-org/exllamav3) conversion to push low-bitrate quality further while still exporting unmodified stock `mul1` checkpoints. Every model loads directly in stock `exllamav3 >= 1.7.6`, TabbyAPI, and text-generation-webui with the same VRAM and native inference speed.
 
 ## What it changes
 
-- **Bit allocation**: measures block-level KL and `H_in * W^2 * H_out` Fisher sensitivity across decoder linears, then solves a discrete HiGHS MILP under the target bitrate with SwiGLU `K_gate == K_up` lockstep and uniform MoE expert coupling.
-- **Encoder hooks**: applies pre-Hadamard Sinkhorn-Fisher `(e/h)^1/4` channel scaling, low-kurtosis sign search, trait-gated diagonal `V <-> O` whitening, `H_out`-weighted Kronecker scale refit, and FP16 gauge balancing during `convert.py`.
-- **Post-quant polish**: runs softcap-aware skewed-FKL scale polish at `<= 3.0 bpw` and `< 4 GB` closed-form block ridge `svh` polish at `> 3.0 bpw`, strictly gated on held-out validation loss.
-- **Preflight & contract check**: checks GPU VRAM + RAM from safetensors headers before loading weights, writes a reproducible `pack_llama_run.yaml`, prints a 1-line hook receipt, and verifies `mul1` shard integrity.
+- **Bit allocation & SC**: solves a two-level Block-KL / shaped Fisher HiGHS MILP under the target bitrate (with SwiGLU `K_gate == K_up` lockstep, GDP3 split coupling, uniform MoE expert coupling, and NoPE floors), plus cached `pack-llama sc` using an 85/15 SC + general calibration mix.
+- **2-sided YAQA & encoder hooks**: accelerates two-sided LDLQ with bit-exact ribbon-buffered 2-factor kernels (`fast_2sided`), provides RAM-auto-batched `pack-llama yaqa` Hessian collection and blending (`--out-scales auto -hreg 0.10`), and runs low-kurtosis sign search, trait-gated diagonal `V <-> O` whitening, `H_out`-weighted Kronecker scale refit, and FP16 gauge balancing during `convert.py`.
+- **Post-quant polish**: runs softcap-aware skewed-FKL / top-K CAKLD autograd scale polish (with optional disk teacher cache) at `<= 3.0 bpw` and `< 4 GB` closed-form block ridge `.svh` polish at `> 3.0 bpw`, strictly gated on held-out validation loss.
+- **Speculative drafters (`draft` & `mtp`)**: quantizes standalone DFlash-2 drafters (`pack-llama draft`, target-coupled cache, 16-bit selector/conv glue, post-RMSNorm subspace `.svh` polish, live `tau` bench) and embedded DFly2 / DFly2-LC MTP heads (`pack-llama mtp`, native in `exllamav3 >= 1.7.6`).
+- **Multi-bitrate ladders & preflight**: supports `-b 2.5,3.0,3.5,4.0` batch ladders sharing cached Engram tables (`ngram_K*.safetensors`), `L_out`/vision caches, and auto scratch cleanup, with 0-VRAM safetensors header preflight, reproducible `pack_llama_run.yaml`, a 1-line hook receipt, and `mul1` contract verification.
 
 ## Muse-Glimmer-1.5-30B
 
@@ -27,23 +28,28 @@ pip install -e ".[adjoint]"
 ```
 
 ```bash
-# Default standalone quant (auto hout_diag + Fisher MILP + auto polish)
+# Default standalone quant (or pass -b 2.5,3.0,3.5,4.0 for a shared-cache ladder)
 pack-llama quant -i /path/to/model -w ./work -o ./out/model-3.5bpw -b 3.5 -d 0
 
 # Preview the preflight plan without touching the GPU
 pack-llama quant -i /path/to/model -w ./work -o ./out/model-3.5bpw -b 3.5 -d 0 --dry-run
 
-# Stack on an existing stock exllamav3 SC recipe and trace (preserves recipe head_bits)
-pack-llama quant -i /path/to/model -w ./work -o ./out/model-sc -rcp sc.yaml -cd cal_trace.safetensors -d 0
+# Collect 2-sided YAQA Hessians (auto-batched to host RAM) and stack on an SC recipe
+pack-llama yaqa collect -i /path/to/model -cd cal_trace.safetensors -o ./work/hout -d 0,1
+pack-llama quant --config configs/sc_stack.yaml -i /path/to/model -w ./work -o ./out/model-sc -rcp sc.yaml -cd cal_trace.safetensors -hess ./work/hout -d 0
 
 # Full SC from scratch (caches trace + sensitivity in ./work/sc/ across bitrates)
 pack-llama sc -i /path/to/model -w ./work -o ./out/model-sc-3.5bpw -b 3.5 -d 0
+
+# Standalone DFlash-2 drafter quantization and embedded DFly2-LC MTP optimization
+pack-llama draft -i /path/to/drafter --target /path/to/target -w ./work -o ./out/draft-6bpw -b 6.0 -d 0
+pack-llama mtp -i /path/to/model_with_dfly -w ./work/mtp -o ./out/mtp.safetensors -b 4.0
 
 # Reproducible Glimmer max profile
 pack-llama quant --config configs/glimmer_max.yaml -i /path/to/model -w ./work -o ./out/glimmer-3.5bpw -b 3.5 -d 0
 ```
 
-See [GUIDE.md](GUIDE.md) for `--effort` profiles, hardware sizing, polishing existing stock quants, and reading the feature receipt. Presets live in [configs/](configs/).
+See [GUIDE.md](GUIDE.md) for `--effort` profiles, hardware sizing, YAQA Hessian collection/blending, speculative drafters, polishing existing stock quants, and reading the feature receipt. Presets live in [configs/](configs/).
 
 ## Tests
 

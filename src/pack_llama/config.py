@@ -257,6 +257,12 @@ def validate_and_flatten_config(raw: Any, *, source: str = "<config>") -> dict[s
             raise ValueError(f"{source}: invalid alloc.mode={flat['alloc_mode']!r}")
         flat["alloc_mode"] = am
 
+    if "out_scales" in flat and flat["out_scales"] is not None:
+        os_mode = str(flat["out_scales"]).strip().lower()
+        if os_mode not in ("auto", "yaqa", "always", "never"):
+            raise ValueError(f"{source}: invalid alloc.out_scales={flat['out_scales']!r}")
+        flat["out_scales"] = os_mode
+
     return flat
 
 
@@ -334,19 +340,25 @@ def flat_to_nested_config(resolved: dict[str, Any]) -> dict[str, Any]:
             "hessians_dir": (
                 str(resolved["hessians_dir"]) if resolved.get("hessians_dir") is not None else None
             ),
-            "one_sided_hout": bool(resolved.get("one_sided_hout", True)),
-            "auto_hout": bool(resolved.get("auto_hout", True)),
+            "one_sided_hout": bool(resolved.get("one_sided_hout", False)),
+            "out_scales": str(resolved.get("out_scales", "auto")),
+            "hessians_reg": (
+                float(resolved["hessians_reg"])
+                if resolved.get("hessians_reg") is not None
+                else None
+            ),
+            "auto_hout": bool(resolved.get("auto_hout", False)),
             "probe_bpw": float(resolved.get("probe_bpw", 2.5)),
             "mode": str(resolved.get("alloc_mode", "auto")),
         },
         "encode": {
-            "salience_suh": bool(resolved.get("salience_suh", True)),
+            "salience_suh": bool(resolved.get("salience_suh", False)),
             "sinkhorn_fisher": bool(resolved.get("sinkhorn_fisher", True)),
             "slab_out_scales": bool(resolved.get("slab_out_scales", True)),
             "kron_refit": bool(resolved.get("kron_refit", True)),
             "kron_refit_rounds": int(resolved.get("kron_refit_rounds", 2)),
-            "sign_search": bool(resolved.get("sign_search", True)),
-            "sign_search_trials": int(resolved.get("sign_search_trials", 6)),
+            "sign_search": bool(resolved.get("sign_search", False)),
+            "sign_search_trials": int(resolved.get("sign_search_trials", 0)),
             "cholesky_cache": bool(resolved.get("cholesky_cache", True)),
             "hot_first": bool(resolved.get("hot_first", True)),
             "fp16_gauge_balance": bool(resolved.get("fp16_gauge_balance", True)),
@@ -384,12 +396,28 @@ def format_replay_command(resolved: dict[str, Any]) -> str:
         parts.extend(["-b", f"{float(resolved['bits']):g}"])
     if resolved.get("head_bits") is not None:
         parts.extend(["-hb", f"{float(resolved['head_bits']):g}"])
+    if resolved.get("embed_bits") is not None and int(resolved["embed_bits"]) != 16:
+        parts.extend(["-eb", str(int(resolved["embed_bits"]))])
     if resolved.get("vision_bits") is not None and int(resolved["vision_bits"]) != 6:
         parts.extend(["-vb", str(int(resolved["vision_bits"]))])
+    if resolved.get("mtp_bits") is not None and float(resolved["mtp_bits"]) != 3.0:
+        parts.extend(["-mb", f"{float(resolved['mtp_bits']):g}"])
+    if resolved.get("ngram_file"):
+        parts.extend(["-ngf", str(resolved["ngram_file"])])
+    elif resolved.get("ngram_bits") is not None:
+        parts.extend(["-ngb", str(int(resolved["ngram_bits"]))])
     if resolved.get("recipe"):
         parts.extend(["-rcp", str(resolved["recipe"])])
     if resolved.get("cal_data"):
         parts.extend(["-cd", str(resolved["cal_data"])])
+    if resolved.get("hessians_dir"):
+        parts.extend(["-hess", str(resolved["hessians_dir"])])
+    if resolved.get("one_sided_hout", False):
+        parts.append("--one-sided-hout")
+    if resolved.get("out_scales") and str(resolved["out_scales"]) != "auto":
+        parts.extend(["--out-scales", str(resolved["out_scales"])])
+    if resolved.get("hessians_reg") is not None and float(resolved["hessians_reg"]) != 0.10:
+        parts.extend(["-hreg", f"{float(resolved['hessians_reg']):g}"])
     if resolved.get("prep_dir"):
         parts.extend(["--prep-dir", str(resolved["prep_dir"])])
     if resolved.get("effort") and resolved["effort"] != "standard":
@@ -398,8 +426,8 @@ def format_replay_command(resolved: dict[str, Any]) -> str:
         parts.extend(["--alloc-mode", str(resolved["alloc_mode"])])
     if resolved.get("polish_mode") and resolved["polish_mode"] != "auto":
         parts.extend(["--polish", str(resolved["polish_mode"])])
-    if not resolved.get("auto_hout", True):
-        parts.append("--no-auto-hout")
+    if resolved.get("auto_hout", False):
+        parts.append("--adjoint-alloc")
     parts.extend(["-d", str(resolved.get("devices", "0"))])
     return shlex.join(parts)
 

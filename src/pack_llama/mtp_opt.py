@@ -7,6 +7,7 @@ and hreg recommendation primitives.
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import json
 import time
@@ -242,14 +243,10 @@ def _load_target_and_mtp(model_dir: Path, *, max_num_tokens: int = 16384, max_se
 
 def _unload_all(cfg: Any, model: Any, cache: Any, mtp_model: Any, draft_cache: Any = None) -> None:
     for obj in (mtp_model, model):
-        try:
+        with contextlib.suppress(Exception):
             obj.unload()
-        except Exception:
-            pass
-    try:
+    with contextlib.suppress(Exception):
         cfg.stc.close()
-    except Exception:
-        pass
     del draft_cache, cache, mtp_model, model, cfg
     gc.collect()
     if torch.cuda.is_available():
